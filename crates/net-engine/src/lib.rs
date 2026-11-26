@@ -1,8 +1,11 @@
 #![deny(unsafe_code)]
 
+pub mod autoroute;
 pub mod bridge;
 pub mod dpi_probe;
+pub mod finder;
 pub mod pac;
+pub mod probe;
 pub mod upstream;
 pub mod xray_config;
 pub mod xray_supervisor;
@@ -41,6 +44,9 @@ pub enum NetError {
 
     #[error("Xray sidecar error: {0}")]
     Xray(String),
+
+    #[error("Auto-route failed: {0}")]
+    AutoRouteFailed(String),
 }
 
 pub type Result<T> = std::result::Result<T, NetError>;

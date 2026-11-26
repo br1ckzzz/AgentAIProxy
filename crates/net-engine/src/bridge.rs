@@ -170,6 +170,14 @@ impl LocalProxyBridge {
             .log(LogLevel::Info, "Updated active bridge DPI strategy");
     }
 
+    pub fn current_upstream(&self) -> UpstreamTarget {
+        self.state.current_upstream()
+    }
+
+    pub fn current_dpi(&self) -> DpiStrategy {
+        self.state.current_dpi()
+    }
+
     pub fn active_connections(&self) -> usize {
         self.state.active.load(Ordering::Relaxed)
     }
@@ -266,6 +274,7 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
     let head = String::from_utf8_lossy(&head_bytes);
     let mut lines = head.split("\r\n");
     let request_line = lines.next().unwrap_or("");
+    let header_lines: Vec<&str> = lines.collect();
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
@@ -291,7 +300,13 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
             send_http_error(&mut client, 400, "Bad Request").await;
             return Ok(());
         };
-        let action = state.classify(&dest_host);
+        let mut action = state.classify(&dest_host);
+        if action == RouteAction::Direct
+            && has_geo_probe_header(&header_lines)
+            && is_geo_probe_host(&dest_host)
+        {
+            action = RouteAction::Proxy;
+        }
         if action == RouteAction::BlockUpdater {
             state.log(
                 LogLevel::Info,
@@ -324,7 +339,6 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
     }
 
     // Plain HTTP proxy request (GET/POST/etc.)
-    let header_lines: Vec<&str> = lines.collect();
     let Some((dest_host, dest_port, path_and_query)) =
         parse_http_proxy_target(target, &header_lines)
     else {
@@ -674,4 +688,20 @@ fn rewrite_http_request(
     }
     out.push_str("Connection: close\r\n\r\n");
     out
+}
+
+fn has_geo_probe_header(headers: &[&str]) -> bool {
+    headers.iter().any(|line| {
+        if let Some((name, val)) = line.split_once(':') {
+            name.trim().eq_ignore_ascii_case("x-agentaiproxy-probe")
+                && val.trim().eq_ignore_ascii_case("geo")
+        } else {
+            false
+        }
+    })
+}
+
+fn is_geo_probe_host(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    lower == "www.cloudflare.com" || lower == "ipinfo.io"
 }
