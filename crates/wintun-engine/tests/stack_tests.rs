@@ -599,3 +599,155 @@ async fn large_upstream_transfer_with_immediate_eof_delivers_all_bytes_without_t
     .await
     .expect("large_upstream_transfer_with_immediate_eof_delivers_all_bytes_without_truncation timed out");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_fin_wait2_flow_is_evicted_after_timeout_and_resets_active_flows() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind mock bridge");
+        let bridge_port = listener.local_addr().expect("addr").port();
+
+        let bridge_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            loop {
+                let n = stream.read(&mut tmp).await.expect("read CONNECT");
+                assert!(n > 0, "unexpected EOF waiting for CONNECT");
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .expect("write 200");
+            stream.write_all(b"hello").await.expect("write hello");
+            stream.shutdown().await.expect("upstream EOF");
+        });
+
+        let fake_ip = Arc::new(FakeIpTable::new());
+        let dst_ip = fake_ip.assign("api.anthropic.com");
+        let stats = Arc::new(TunStatsCounters::default());
+        let rt_handle = tokio::runtime::Handle::current();
+
+        let mut stack = TunStack::with_timeouts(
+            bridge_port,
+            Arc::clone(&fake_ip),
+            None,
+            None,
+            Arc::clone(&stats),
+            None,
+            Duration::from_secs(5),
+            Duration::from_millis(80),
+        );
+
+        let mut client_dev = MockClientDevice {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        };
+        let mut client_iface = Interface::new(
+            IfaceConfig::new(HardwareAddress::Ip),
+            &mut client_dev,
+            SmolInstant::from_millis(0),
+        );
+        client_iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(
+                IpAddress::Ipv4(Ipv4Address::new(198, 18, 0, 1)),
+                15,
+            ));
+        });
+
+        let mut client_sockets = SocketSet::new(vec![]);
+        let client_sock = SmolTcpSocket::new(
+            SmolTcpBuffer::new(vec![0u8; 16384]),
+            SmolTcpBuffer::new(vec![0u8; 16384]),
+        );
+        let client_handle = client_sockets.add(client_sock);
+        client_sockets
+            .get_mut::<SmolTcpSocket>(client_handle)
+            .connect(
+                client_iface.context(),
+                (
+                    IpAddress::Ipv4(Ipv4Address::from_octets(dst_ip.octets())),
+                    443,
+                ),
+                55333,
+            )
+            .expect("client connect");
+
+        let start = Instant::now();
+        let mut received = Vec::new();
+        let mut was_established = false;
+        let mut saw_remote_eof = false;
+        let mut saw_active_flow = false;
+
+        // Intentionally never call `client_sock.close()` so TunStack's socket enters FinWait2
+        // and must be evicted by `fin_wait2_timeout` (80ms) rather than leaking forever.
+        while start.elapsed() < Duration::from_secs(5) {
+            let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
+            client_iface.poll(now, &mut client_dev, &mut client_sockets);
+
+            let mut progressed = false;
+            {
+                let sock = client_sockets.get_mut::<SmolTcpSocket>(client_handle);
+                if sock.may_recv() {
+                    was_established = true;
+                }
+                while sock.can_recv() {
+                    let _ = sock.recv(|b| {
+                        received.extend_from_slice(b);
+                        progressed = true;
+                        (b.len(), ())
+                    });
+                }
+                if was_established && !sock.can_recv() && !sock.may_recv() {
+                    saw_remote_eof = true;
+                }
+            }
+
+            while let Some(pkt) = client_dev.tx.pop_front() {
+                stack.process_inbound_packet(&pkt, &rt_handle);
+                progressed = true;
+            }
+            stack.poll_and_relay(&rt_handle);
+            for pkt in stack.drain_outbound_packets() {
+                client_dev.rx.push_back(pkt);
+                progressed = true;
+            }
+
+            let active = stats.active_flows.load(Ordering::Relaxed);
+            if active > 0 {
+                saw_active_flow = true;
+            }
+            if saw_remote_eof && active == 0 {
+                break;
+            }
+
+            if progressed {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        drop(stack);
+        tokio::time::timeout(Duration::from_secs(5), bridge_task)
+            .await
+            .expect("bridge task timed out")
+            .expect("bridge task");
+
+        assert!(saw_active_flow, "expected active_flows to reach 1");
+        assert!(saw_remote_eof, "expected client to observe server FIN");
+        assert_eq!(received, b"hello");
+        assert_eq!(
+            stats.active_flows.load(Ordering::Relaxed),
+            0,
+            "stalled FinWait2 flow must be evicted so active_flows drops to 0"
+        );
+    })
+    .await
+    .expect("stalled_fin_wait2_flow_is_evicted_after_timeout_and_resets_active_flows timed out");
+}

@@ -250,8 +250,9 @@ enum FlowAction {
     DirectBypass { domain: String, port: u16 },
 }
 
-const TCP_IDLE_TIMEOUT_SECS: u64 = 60;
-const TCP_KEEP_ALIVE_SECS: u64 = 30;
+const TCP_PEER_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_FIN_WAIT2_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct FlowEntry {
     handle: SocketHandle,
@@ -260,6 +261,8 @@ struct FlowEntry {
     from_upstream_eof: bool,
     pending_tx: Vec<u8>,
     pending_offset: usize,
+    last_activity: Instant,
+    fin_wait_since: Option<Instant>,
 }
 
 /// Virtual `smoltcp` `Medium::Ip` packet device backed by in-memory queues.
@@ -352,6 +355,8 @@ pub struct TunStack {
     sockets: SocketSet<'static>,
     flows: HashMap<FlowKey, FlowEntry>,
     start_instant: Instant,
+    idle_timeout: Duration,
+    fin_wait2_timeout: Duration,
 }
 
 impl TunStack {
@@ -362,6 +367,30 @@ impl TunStack {
         tun_if_index: Option<u32>,
         stats: Arc<TunStatsCounters>,
         logger: Option<Arc<LogRingBuffer>>,
+    ) -> Self {
+        Self::with_timeouts(
+            bridge_port,
+            fake_ip,
+            allowed_exes,
+            tun_if_index,
+            stats,
+            logger,
+            DEFAULT_FLOW_IDLE_TIMEOUT,
+            DEFAULT_FIN_WAIT2_TIMEOUT,
+        )
+    }
+
+    /// Creates a `TunStack` with explicit per-flow idle and `FIN-WAIT-2` eviction timeouts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_timeouts(
+        bridge_port: u16,
+        fake_ip: Arc<FakeIpTable>,
+        allowed_exes: Option<Vec<String>>,
+        tun_if_index: Option<u32>,
+        stats: Arc<TunStatsCounters>,
+        logger: Option<Arc<LogRingBuffer>>,
+        idle_timeout: Duration,
+        fin_wait2_timeout: Duration,
     ) -> Self {
         let mut device = VirtualTunDevice::new(TUN_MTU);
         let cfg = IfaceConfig::new(HardwareAddress::Ip);
@@ -387,6 +416,8 @@ impl TunStack {
             sockets: SocketSet::new(vec![]),
             flows: HashMap::new(),
             start_instant: Instant::now(),
+            idle_timeout,
+            fin_wait2_timeout,
         }
     }
 
@@ -484,6 +515,7 @@ impl TunStack {
         let now = self.smol_now();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
 
+        let wall_now = Instant::now();
         let mut closed_keys = Vec::new();
         for (key, flow) in &mut self.flows {
             let sock = self.sockets.get_mut::<TcpSocket>(flow.handle);
@@ -502,6 +534,10 @@ impl TunStack {
                     });
                     match recv_res {
                         Ok(n) if n > 0 => {
+                            flow.last_activity = wall_now;
+                            if flow.fin_wait_since.is_some() {
+                                flow.fin_wait_since = Some(wall_now);
+                            }
                             self.stats.bytes_rx.fetch_add(n as u64, Ordering::Relaxed);
                             permit.send(chunk);
                         }
@@ -518,7 +554,11 @@ impl TunStack {
             if !sock.can_recv()
                 && matches!(
                     sock.state(),
-                    TcpState::CloseWait | TcpState::LastAck | TcpState::Closing | TcpState::Closed
+                    TcpState::CloseWait
+                        | TcpState::LastAck
+                        | TcpState::Closing
+                        | TcpState::TimeWait
+                        | TcpState::Closed
                 )
             {
                 flow.to_upstream_tx.take();
@@ -553,6 +593,7 @@ impl TunStack {
                         && sent > 0
                     {
                         flow.pending_offset += sent;
+                        flow.last_activity = wall_now;
                         self.stats
                             .bytes_tx
                             .fetch_add(sent as u64, Ordering::Relaxed);
@@ -568,7 +609,24 @@ impl TunStack {
                 sock.close();
             }
 
-            if sock.state() == TcpState::Closed {
+            if sock.state() == TcpState::FinWait2 {
+                if flow.fin_wait_since.is_none() {
+                    flow.fin_wait_since = Some(wall_now);
+                }
+            } else {
+                flow.fin_wait_since = None;
+            }
+
+            let idle_expired = wall_now.duration_since(flow.last_activity) >= self.idle_timeout;
+            let fin_wait2_expired = flow
+                .fin_wait_since
+                .is_some_and(|since| wall_now.duration_since(since) >= self.fin_wait2_timeout);
+
+            if idle_expired || fin_wait2_expired {
+                flow.to_upstream_tx.take();
+                sock.abort();
+                closed_keys.push(*key);
+            } else if sock.state() == TcpState::Closed {
                 closed_keys.push(*key);
             }
         }
@@ -607,8 +665,7 @@ impl TunStack {
         let rx_buf = TcpSocketBuffer::new(vec![0u8; TCP_RING_CAPACITY]);
         let tx_buf = TcpSocketBuffer::new(vec![0u8; TCP_RING_CAPACITY]);
         let mut sock = TcpSocket::new(rx_buf, tx_buf);
-        sock.set_timeout(Some(SmolDuration::from_secs(TCP_IDLE_TIMEOUT_SECS)));
-        sock.set_keep_alive(Some(SmolDuration::from_secs(TCP_KEEP_ALIVE_SECS)));
+        sock.set_timeout(Some(SmolDuration::from_secs(TCP_PEER_TIMEOUT_SECS)));
         let endpoint = IpListenEndpoint {
             addr: Some(IpAddress::Ipv4(Ipv4Address::from_octets(
                 key.dst_ip.octets(),
@@ -665,6 +722,8 @@ impl TunStack {
                 from_upstream_eof: false,
                 pending_tx: Vec::new(),
                 pending_offset: 0,
+                last_activity: Instant::now(),
+                fin_wait_since: None,
             },
         );
         self.stats
