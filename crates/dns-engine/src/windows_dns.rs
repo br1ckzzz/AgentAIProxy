@@ -1,0 +1,378 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+use tokio::time::timeout;
+
+use crate::{DnsError, Result};
+
+const PS_TIMEOUT: Duration = Duration::from_secs(15);
+const NRPT_COMMENT_OWNER: &str = "AgentAIProxy";
+const NRPT_REG_KEY: &str =
+    r"HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterDnsBackup {
+    pub interface_alias: String,
+    pub ipv4_servers: Vec<String>,
+    pub ipv6_servers: Vec<String>,
+}
+
+/// Persisted snapshot of adapter DNS servers and Windows NRPT policy state prior to modification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NrptSnapshot {
+    pub id: String,
+    pub created_at_unix_ms: u64,
+    pub reg_backup_path: Option<PathBuf>,
+    pub adapters: Vec<AdapterDnsBackup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkAdapterInfo {
+    pub name: String,
+    pub interface_index: u32,
+    pub status: String,
+    pub ipv4_dns: Vec<String>,
+    pub ipv6_dns: Vec<String>,
+}
+
+/// Validates that manual adapter DNS servers contain at least one IP and never point to
+/// loopback (`127.0.0.1` / `::1`), unspecified (`0.0.0.0` / `::`), or multicast addresses.
+pub fn validate_manual_adapter_ips(v4: &[Ipv4Addr], v6: &[Ipv6Addr]) -> Result<()> {
+    if v4.is_empty() && v6.is_empty() {
+        return Err(DnsError::InvalidInput(
+            "at least one IPv4 or IPv6 DNS server address is required".to_string(),
+        ));
+    }
+    for &ip in v4 {
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+            return Err(DnsError::InvalidInput(format!(
+                "invalid manual adapter IPv4 DNS address `{ip}`: loopback/unspecified/multicast is disallowed"
+            )));
+        }
+    }
+    for &ip in v6 {
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+            return Err(DnsError::InvalidInput(format!(
+                "invalid manual adapter IPv6 DNS address `{ip}`: loopback/unspecified/multicast is disallowed"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a Windows network adapter alias before passing it to PowerShell.
+pub fn validate_adapter_name(name: &str) -> Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(DnsError::InvalidInput(
+            "adapter name must be 1..=128 characters".to_string(),
+        ));
+    }
+    let valid = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '(' | ')' | '/'));
+    if !valid {
+        return Err(DnsError::InvalidInput(format!(
+            "adapter name `{trimmed}` contains disallowed characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a DNS domain / NRPT namespace label (`[a-zA-Z0-9.-]`).
+pub fn validate_domain_label(domain: &str) -> Result<()> {
+    let trimmed = domain.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(DnsError::InvalidInput(
+            "domain label must be 1..=253 characters".to_string(),
+        ));
+    }
+    let body = trimmed.strip_prefix('.').unwrap_or(trimmed);
+    if body.is_empty() || body.ends_with('.') || body.contains("..") {
+        return Err(DnsError::InvalidInput(format!(
+            "malformed domain label `{trimmed}`"
+        )));
+    }
+    let valid = body
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    if !valid {
+        return Err(DnsError::InvalidInput(format!(
+            "domain label `{trimmed}` contains disallowed characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Lists Windows network adapters along with their configured IPv4/IPv6 DNS server addresses.
+pub async fn list_network_adapters() -> Result<Vec<NetworkAdapterInfo>> {
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$adapters = Get-NetAdapter | Select-Object Name, InterfaceIndex, Status
+$result = @()
+foreach ($a in $adapters) {
+    $v4 = (Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses
+    $v6 = (Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue).ServerAddresses
+    $result += [PSCustomObject]@{
+        name = [string]$a.Name
+        interface_index = [uint32]$a.InterfaceIndex
+        status = [string]$a.Status
+        ipv4_dns = @($v4 | Where-Object { $_ })
+        ipv6_dns = @($v6 | Where-Object { $_ })
+    }
+}
+$result | ConvertTo-Json -Depth 4 -Compress
+"#;
+    let out = run_powershell(script).await?;
+    let trimmed = out.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<NetworkAdapterInfo>>(trimmed)
+            .map_err(|e| DnsError::WindowsDns(format!("failed to parse adapter JSON: {e}")))
+    } else {
+        let single: NetworkAdapterInfo = serde_json::from_str(trimmed)
+            .map_err(|e| DnsError::WindowsDns(format!("failed to parse adapter JSON: {e}")))?;
+        Ok(vec![single])
+    }
+}
+
+/// Captures current per-adapter DNS servers and NRPT registry state into `backup_dir`.
+pub async fn create_snapshot(backup_dir: &Path) -> Result<NrptSnapshot> {
+    std::fs::create_dir_all(backup_dir)?;
+
+    let ts = unix_millis_u64();
+    let id = format!("{ts}-{}", std::process::id());
+    let reg_path = backup_dir.join(format!("nrpt-{id}.reg"));
+
+    let reg_exported = export_nrpt_registry(&reg_path).await.unwrap_or(false);
+    let adapters_info = list_network_adapters().await.unwrap_or_default();
+
+    let adapters = adapters_info
+        .into_iter()
+        .map(|a| AdapterDnsBackup {
+            interface_alias: a.name,
+            ipv4_servers: a.ipv4_dns,
+            ipv6_servers: a.ipv6_dns,
+        })
+        .collect();
+
+    let snapshot = NrptSnapshot {
+        id: id.clone(),
+        created_at_unix_ms: ts,
+        reg_backup_path: reg_exported.then_some(reg_path),
+        adapters,
+    };
+
+    let json_path = backup_dir.join(format!("snapshot-{id}.json"));
+    let json = serde_json::to_vec_pretty(&snapshot)
+        .map_err(|e| DnsError::WindowsDns(format!("snapshot JSON encode error: {e}")))?;
+    std::fs::write(&json_path, json)?;
+
+    Ok(snapshot)
+}
+
+/// Applies session-scoped Windows NRPT rules (`Comment = "AgentAIProxy"`) for `domains`.
+///
+/// Note: Windows NRPT `NameServers` targets port 53 on `127.0.0.1`; `local_dns_port` must be `53`
+/// for NRPT resolution to hit `LocalDnsServer` directly.
+pub async fn apply_session_nrpt(domains: &[String], local_dns_port: u16) -> Result<()> {
+    if local_dns_port == 0 {
+        return Err(DnsError::InvalidInput(
+            "local_dns_port must be non-zero".to_string(),
+        ));
+    }
+    if local_dns_port != 53 {
+        return Err(DnsError::InvalidInput(format!(
+            "Windows NRPT requires local_dns_port == 53, got {local_dns_port}"
+        )));
+    }
+
+    let mut namespaces = Vec::with_capacity(domains.len());
+    for raw in domains {
+        validate_domain_label(raw)?;
+        let ns = if raw.starts_with('.') {
+            raw.trim().to_ascii_lowercase()
+        } else {
+            format!(".{}", raw.trim().to_ascii_lowercase())
+        };
+        if !namespaces.contains(&ns) {
+            namespaces.push(ns);
+        }
+    }
+
+    if namespaces.is_empty() {
+        return Ok(());
+    }
+
+    remove_owned_nrpt().await?;
+
+    let quoted_ns: Vec<String> = namespaces.iter().map(|d| format!("'{d}'")).collect();
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         $nsList = @({})\n\
+         foreach ($ns in $nsList) {{\n\
+             Add-DnsClientNrptRule -Namespace $ns -NameServers '127.0.0.1' -Comment '{NRPT_COMMENT_OWNER}' | Out-Null\n\
+         }}\n\
+         ipconfig /flushdns | Out-Null",
+        quoted_ns.join(", ")
+    );
+    run_powershell(&script).await?;
+    Ok(())
+}
+
+/// Removes only NRPT rules owned by `AgentAIProxy` (`Comment -eq 'AgentAIProxy'`).
+pub async fn remove_owned_nrpt() -> Result<()> {
+    let script = format!(
+        "$ErrorActionPreference = 'SilentlyContinue'\n\
+         Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{NRPT_COMMENT_OWNER}' }} | \
+         ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}"
+    );
+    run_powershell(&script).await?;
+    Ok(())
+}
+
+/// Applies static IPv4/IPv6 DNS servers to a single validated network adapter.
+pub async fn apply_manual_adapter_dns(
+    adapter_name: &str,
+    v4: &[Ipv4Addr],
+    v6: &[Ipv6Addr],
+) -> Result<()> {
+    validate_adapter_name(adapter_name)?;
+    validate_manual_adapter_ips(v4, v6)?;
+
+    let mut addr_literals = Vec::with_capacity(v4.len() + v6.len());
+    for ip in v4 {
+        addr_literals.push(format!("'{ip}'"));
+    }
+    for ip in v6 {
+        addr_literals.push(format!("'{ip}'"));
+    }
+
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         Set-DnsClientServerAddress -InterfaceAlias '{}' -ServerAddresses @({})\n\
+         ipconfig /flushdns | Out-Null",
+        escape_ps_single_quoted(adapter_name.trim()),
+        addr_literals.join(", ")
+    );
+    run_powershell(&script).await?;
+    Ok(())
+}
+
+/// Restores adapter DNS settings and removes AgentAIProxy NRPT rules from a saved snapshot.
+pub async fn restore_from_snapshot(snapshot: &NrptSnapshot) -> Result<()> {
+    remove_owned_nrpt().await?;
+
+    for adapter in &snapshot.adapters {
+        if validate_adapter_name(&adapter.interface_alias).is_err() {
+            continue;
+        }
+        let mut valid_ips = Vec::new();
+        for s in adapter
+            .ipv4_servers
+            .iter()
+            .chain(adapter.ipv6_servers.iter())
+        {
+            if let Ok(ip) = s.trim().parse::<IpAddr>() {
+                valid_ips.push(format!("'{ip}'"));
+            }
+        }
+
+        let escaped_name = escape_ps_single_quoted(&adapter.interface_alias);
+        let script = if valid_ips.is_empty() {
+            format!(
+                "Set-DnsClientServerAddress -InterfaceAlias '{escaped_name}' -ResetServerAddresses -ErrorAction SilentlyContinue"
+            )
+        } else {
+            format!(
+                "Set-DnsClientServerAddress -InterfaceAlias '{escaped_name}' -ServerAddresses @({}) -ErrorAction SilentlyContinue",
+                valid_ips.join(", ")
+            )
+        };
+        let _ = run_powershell(&script).await;
+    }
+
+    let _ = run_powershell("ipconfig /flushdns | Out-Null").await;
+    Ok(())
+}
+
+/// Removes all AgentAIProxy NRPT rules, resets all active network adapters to DHCP DNS, and flushes cache.
+pub async fn full_reset_dns_and_nrpt() -> Result<()> {
+    remove_owned_nrpt().await?;
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+Get-NetAdapter | ForEach-Object {
+    Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses
+}
+ipconfig /flushdns | Out-Null
+"#;
+    run_powershell(script).await?;
+    Ok(())
+}
+
+async fn export_nrpt_registry(dest: &Path) -> Result<bool> {
+    let dest_str = dest.to_string_lossy().to_string();
+    let mut cmd = Command::new("reg.exe");
+    cmd.args(["export", NRPT_REG_KEY, &dest_str, "/y"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = timeout(PS_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| DnsError::Timeout)?
+        .map_err(DnsError::Io)?;
+
+    Ok(output.status.success())
+}
+
+async fn run_powershell(script: &str) -> Result<String> {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let output = timeout(PS_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| DnsError::Timeout)?
+        .map_err(DnsError::Io)?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(DnsError::WindowsDns(format!(
+            "PowerShell exited with {}: {}",
+            output.status,
+            stderr.trim()
+        )));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn escape_ps_single_quoted(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+fn unix_millis_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
