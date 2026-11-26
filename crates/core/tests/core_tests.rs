@@ -1,0 +1,214 @@
+use agent_ai_proxy_core::{
+    AppConfig, AppPaths, ConfigStore, DomainRule, KillOnDropJob, LogLevel, LogRingBuffer,
+    RedactingLogLayer, RouteAction, RoutingConfig, SecretStore, pinned_artifacts, redact_secrets,
+    verify_file_sha256,
+};
+use std::path::PathBuf;
+use tracing_subscriber::layer::SubscriberExt;
+
+#[test]
+fn routing_keeps_ru_and_loopback_direct_and_routes_ai_domains() {
+    let routing = RoutingConfig::default();
+    assert_eq!(routing.classify("sberbank.ru"), RouteAction::Direct);
+    assert_eq!(routing.classify("localhost"), RouteAction::Direct);
+    assert_eq!(routing.classify("127.0.0.1"), RouteAction::Direct);
+    assert_eq!(
+        routing.classify("cloudcode-pa.googleapis.com"),
+        RouteAction::Proxy
+    );
+    assert_eq!(routing.classify("api.openai.com"), RouteAction::Proxy);
+    assert_eq!(routing.classify("api.anthropic.com"), RouteAction::Proxy);
+    assert_eq!(routing.classify("api2.cursor.sh"), RouteAction::Proxy);
+}
+
+#[test]
+fn corrupt_config_is_quarantined_and_returns_defaults() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("config.v1.json"), "{ invalid json").unwrap();
+    let store = ConfigStore::new(tmp.path().to_path_buf());
+    let cfg = store.load_or_default().unwrap();
+    assert_eq!(cfg.version, 1);
+    assert!(std::fs::read_dir(tmp.path()).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("config.v1.corrupt-")
+    }));
+}
+
+#[test]
+fn dpapi_secret_store_roundtrips_without_plaintext_on_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("secrets.dpapi.json");
+    let store = SecretStore::open(path.clone()).unwrap();
+    let secret = "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?pbk=SECRET_PBK";
+    let key = store.put("p1", secret).unwrap();
+    assert_eq!(store.get(&key).unwrap().as_deref(), Some(secret));
+    let on_disk = std::fs::read_to_string(&path).unwrap();
+    assert!(!on_disk.contains("SECRET_PBK"));
+    assert!(!on_disk.contains("11111111-2222"));
+}
+
+#[test]
+fn redact_secrets_masks_urls_uuids_headers_and_tokens() {
+    let raw = "dial http://alice:s3cr3t@1.2.3.4:8080 vless://11111111-2222-3333-4444-555555555555@h:443?pbk=AbCdEf12345&sid=deadbeef Proxy-Authorization: Basic YWJjZA== ghp_1234567890abcdef1234567890abcdef1234";
+    let clean = redact_secrets(raw);
+    assert!(!clean.contains("s3cr3t"));
+    assert!(!clean.contains("11111111-2222"));
+    assert!(!clean.contains("AbCdEf12345"));
+    assert!(!clean.contains("YWJjZA=="));
+    assert!(!clean.contains("ghp_123456"));
+}
+
+#[test]
+fn pinned_sidecars_contain_expected_xray_and_wintun_hashes() {
+    let artifacts = pinned_artifacts();
+    assert_eq!(artifacts.len(), 2);
+    let xray = artifacts.iter().find(|a| a.id == "xray-core").unwrap();
+    assert_eq!(
+        xray.sha256,
+        "1ca7a2cf61ba2c5d20b21a80d405b57933939751081cb289f07bd8ddf7cc3185"
+    );
+    let wintun = artifacts.iter().find(|a| a.id == "wintun").unwrap();
+    assert_eq!(
+        wintun.sha256,
+        "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = tmp.path().join("hello.bin");
+    std::fs::write(&sample, b"hello").unwrap();
+    // SHA-256("hello") = 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+    assert!(
+        verify_file_sha256(
+            &sample,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        )
+        .unwrap()
+    );
+    assert!(
+        !verify_file_sha256(
+            &sample,
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        )
+        .unwrap()
+    );
+}
+
+#[test]
+fn log_ring_buffer_bounds_capacity_and_redacts_entries() {
+    let ring = LogRingBuffer::new(2);
+    let mut rx = ring.subscribe();
+    ring.push(LogLevel::Info, "Proxy", "http://u:p@1.2.3.4:8080");
+    ring.push(LogLevel::Warn, "Xray", "pbk=SECRET_KEY");
+    ring.push(
+        LogLevel::Error,
+        "DNS",
+        "ghp_1234567890abcdef1234567890abcdef1234",
+    );
+    let snap = ring.snapshot();
+    assert_eq!(snap.len(), 2);
+    assert!(!snap[0].message.contains("SECRET_KEY"));
+    assert!(!snap[1].message.contains("ghp_123456"));
+    let first_rx = rx.try_recv().unwrap();
+    assert!(!first_rx.message.contains(":p@"));
+    ring.clear();
+    assert!(ring.snapshot().is_empty());
+}
+
+#[test]
+fn kill_on_drop_job_can_be_created() {
+    let job = KillOnDropJob::new().unwrap();
+    drop(job);
+}
+
+#[test]
+fn config_save_atomic_roundtrips_and_dns_defaults_contain_no_dagami() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ConfigStore::new(tmp.path().to_path_buf());
+    let mut cfg = AppConfig {
+        wintun_enabled: true,
+        ..AppConfig::default()
+    };
+    cfg.routing
+        .custom_proxy_domains
+        .push(DomainRule::exact("custom-ai.example.org"));
+    store.save_atomic(&cfg).unwrap();
+
+    let loaded = store.load_or_default().unwrap();
+    assert_eq!(loaded, cfg);
+    assert!(loaded.dns_servers.len() >= 9);
+    for dns in &loaded.dns_servers {
+        assert!(!dns.endpoint.to_ascii_lowercase().contains("dagami"));
+        assert!(!dns.name.to_ascii_lowercase().contains("dagami"));
+    }
+}
+
+#[test]
+fn routing_handles_ports_ipv6_private_ips_suffix_boundaries_and_updaters() {
+    let mut routing = RoutingConfig::default();
+    assert_eq!(routing.classify("[::1]:443"), RouteAction::Direct);
+    assert_eq!(routing.classify("192.168.1.10:8080"), RouteAction::Direct);
+    assert_eq!(routing.classify("10.0.0.5"), RouteAction::Direct);
+    assert_eq!(routing.classify("gov.рф"), RouteAction::Direct);
+    assert_eq!(routing.classify("example.com"), RouteAction::Direct);
+    // Must not match fake prefix like `notopenai.com`
+    assert_eq!(routing.classify("notopenai.com"), RouteAction::Direct);
+    assert_eq!(routing.classify("API.OPENAI.COM:443."), RouteAction::Proxy);
+
+    routing.block_updater_domains = true;
+    assert_eq!(
+        routing.classify("update.code.visualstudio.com"),
+        RouteAction::BlockUpdater
+    );
+}
+
+#[test]
+fn dpapi_secret_store_delete_and_missing_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("secrets.dpapi.json");
+    let store = SecretStore::open(path).unwrap();
+    assert_eq!(store.get("missing").unwrap(), None);
+    let key = store.put("pat", "ghp_secret_value").unwrap();
+    assert_eq!(
+        store.get(&key).unwrap().as_deref(),
+        Some("ghp_secret_value")
+    );
+    store.delete(&key).unwrap();
+    assert_eq!(store.get(&key).unwrap(), None);
+}
+
+#[test]
+fn app_paths_and_redacting_tracing_layer_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::from_roots(
+        tmp.path().join("roaming"),
+        tmp.path().join("local"),
+        PathBuf::from(r"C:\ProgramData\AgentAIProxy"),
+    );
+    paths.ensure_user_dirs().unwrap();
+    assert!(paths.logs_dir().is_dir());
+    assert!(paths.shims_dir().is_dir());
+
+    let ring = LogRingBuffer::new(16);
+    let layer = RedactingLogLayer::new(ring.clone(), Some(paths.logs_dir()));
+    let subscriber = tracing_subscriber::registry().with(layer);
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!(
+            subsystem = "Proxy",
+            "connecting http://user:topsecret@1.2.3.4:8080"
+        );
+    });
+
+    let snap = ring.snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].subsystem, "Proxy");
+    assert!(!snap[0].message.contains("topsecret"));
+    assert!(
+        std::fs::read_dir(paths.logs_dir()).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".log"))
+    );
+}

@@ -1,0 +1,500 @@
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::routing::RoutingConfig;
+use crate::{CoreError, Result};
+
+/// Current configuration schema version.
+pub const CONFIG_VERSION: u32 = 1;
+
+/// Filename for the v1 JSON config inside `%APPDATA%\AgentAIProxy\`.
+pub const CONFIG_FILE_NAME: &str = "config.v1.json";
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// SOCKS proxy protocol variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SocksVersion {
+    V4,
+    V4a,
+    V5,
+    V5h,
+    V5s,
+}
+
+/// Protocols handled via the managed `xray-core` sidecar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum XrayProtocol {
+    Vless,
+    Vmess,
+    Trojan,
+    Shadowsocks,
+}
+
+/// Non-secret summary fields extracted from an Xray profile URI for UI display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct XraySummary {
+    pub host: String,
+    pub port: u16,
+    pub transport: String,
+    pub security: String,
+    pub sni: Option<String>,
+    pub remark: Option<String>,
+}
+
+/// Connection profile kind. Secrets are referenced via DPAPI `secret_ref`, never stored inline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProfileKind {
+    Direct,
+    Http {
+        host: String,
+        port: u16,
+        tls: bool,
+        secret_ref: Option<String>,
+    },
+    Socks {
+        version: SocksVersion,
+        host: String,
+        port: u16,
+        secret_ref: Option<String>,
+    },
+    Xray {
+        protocol: XrayProtocol,
+        raw_uri_secret_ref: String,
+        summary: XraySummary,
+    },
+    PublicPool,
+    SmartDnsOnly,
+}
+
+/// Saved proxy/tunnel profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyProfile {
+    pub id: String,
+    pub name: String,
+    pub kind: ProfileKind,
+    pub enabled: bool,
+    pub last_latency_ms: Option<u32>,
+    pub last_country: Option<String>,
+}
+
+/// Transport protocol for a DNS resolver entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsProtocol {
+    Doh,
+    Dot,
+    Doq,
+    Udp,
+    Tcp,
+}
+
+/// Domain scope routed through a DNS server entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scope", content = "domains", rename_all = "snake_case")]
+pub enum DnsRoutingScope {
+    GlobalAiDomains,
+    SpecificDomains(Vec<String>),
+    FallbackOnly,
+}
+
+/// Built-in or user-defined DNS resolver configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsServerConfig {
+    pub id: String,
+    pub name: String,
+    pub protocol: DnsProtocol,
+    pub endpoint: String,
+    pub bootstrap_ips: Vec<IpAddr>,
+    pub port: Option<u16>,
+    pub sni_override: Option<String>,
+    pub use_dpi_desync: bool,
+    pub routing_scope: DnsRoutingScope,
+    pub built_in: bool,
+}
+
+/// Userspace or optional external packet-level DPI bypass strategy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum DpiStrategy {
+    Off,
+    TlsRecordSplit,
+    TlsRecordMultiChunk {
+        chunk_size: usize,
+    },
+    TcpMultiSplit {
+        delay_ms: u64,
+    },
+    #[default]
+    AutoCombo,
+    ExternalPacketEngine {
+        preset: String,
+    },
+}
+
+/// UI theme mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+/// Root persisted application configuration (`config.v1.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub version: u32,
+    pub active_profile_id: Option<String>,
+    pub profiles: Vec<ProxyProfile>,
+    pub dns_servers: Vec<DnsServerConfig>,
+    pub active_dns_id: Option<String>,
+    pub routing: RoutingConfig,
+    pub dpi_strategy: DpiStrategy,
+    pub public_pool_enabled: bool,
+    pub public_sources: Vec<String>,
+    pub blocked_countries: Vec<String>,
+    pub wintun_enabled: bool,
+    pub wintun_allowed_exes: Option<Vec<String>>,
+    pub theme: ThemeMode,
+    pub check_prereleases: bool,
+    pub github_pat_secret_ref: Option<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            active_profile_id: Some("public-pool".to_string()),
+            profiles: default_profiles(),
+            dns_servers: default_dns_servers(),
+            active_dns_id: Some("comss".to_string()),
+            routing: RoutingConfig::default(),
+            dpi_strategy: DpiStrategy::AutoCombo,
+            public_pool_enabled: true,
+            public_sources: default_public_sources(),
+            blocked_countries: default_blocked_countries(),
+            wintun_enabled: false,
+            wintun_allowed_exes: None,
+            theme: ThemeMode::System,
+            check_prereleases: false,
+            github_pat_secret_ref: None,
+        }
+    }
+}
+
+/// Loads and atomically saves `config.v1.json`, quarantining corrupt files safely.
+#[derive(Debug, Clone)]
+pub struct ConfigStore {
+    dir: PathBuf,
+}
+
+impl ConfigStore {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.dir.join(CONFIG_FILE_NAME)
+    }
+
+    /// Loads `config.v1.json` or returns `AppConfig::default()`.
+    ///
+    /// If the existing file is unreadable as valid v1 JSON, it is quarantined to
+    /// `config.v1.corrupt-<timestamp>.json` before returning defaults.
+    pub fn load_or_default(&self) -> Result<AppConfig> {
+        let path = self.config_path();
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(AppConfig::default());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                self.quarantine_corrupt(&path, "invalid UTF-8")?;
+                return Ok(AppConfig::default());
+            }
+            Err(err) => return Err(CoreError::Io(err)),
+        };
+
+        match serde_json::from_str::<AppConfig>(&raw) {
+            Ok(cfg) if cfg.version == CONFIG_VERSION => Ok(cfg),
+            Ok(cfg) => {
+                self.quarantine_corrupt(
+                    &path,
+                    &format!("unsupported config version {}", cfg.version),
+                )?;
+                Ok(AppConfig::default())
+            }
+            Err(err) => {
+                self.quarantine_corrupt(&path, &err.to_string())?;
+                Ok(AppConfig::default())
+            }
+        }
+    }
+
+    /// Atomically writes `cfg` to `config.v1.json` via a same-directory temporary file.
+    pub fn save_atomic(&self, cfg: &AppConfig) -> Result<()> {
+        let mut to_save = cfg.clone();
+        if to_save.version == 0 {
+            to_save.version = CONFIG_VERSION;
+        }
+        let json = serde_json::to_vec_pretty(&to_save)?;
+        write_atomic_bytes(&self.config_path(), &json)
+    }
+
+    fn quarantine_corrupt(&self, path: &Path, reason: &str) -> Result<()> {
+        let ts = unix_millis();
+        for attempt in 0..32u32 {
+            let suffix = if attempt == 0 {
+                format!("config.v1.corrupt-{ts}.json")
+            } else {
+                format!("config.v1.corrupt-{ts}-{attempt}.json")
+            };
+            let dest = self.dir.join(suffix);
+            if !dest.exists() {
+                std::fs::rename(path, &dest)?;
+                tracing::warn!(
+                    subsystem = "Config",
+                    quarantined_to = %dest.display(),
+                    reason = %reason,
+                    "Quarantined corrupt config.v1.json and restored defaults"
+                );
+                return Ok(());
+            }
+        }
+        Err(CoreError::InvalidInput(
+            "Unable to allocate unique quarantine filename".to_string(),
+        ))
+    }
+}
+
+/// Writes `bytes` to `target` atomically via a unique temp file in the same directory.
+pub(crate) fn write_atomic_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        CoreError::InvalidInput(format!(
+            "Path has no parent directory: {}",
+            target.display()
+        ))
+    })?;
+    std::fs::create_dir_all(parent)?;
+
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.tmp");
+    let pid = std::process::id();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CoreError::Io(err));
+    }
+
+    Ok(())
+}
+
+fn unix_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn default_profiles() -> Vec<ProxyProfile> {
+    vec![
+        ProxyProfile {
+            id: "public-pool".to_string(),
+            name: "Public Tunnel Pool (Auto)".to_string(),
+            kind: ProfileKind::PublicPool,
+            enabled: true,
+            last_latency_ms: None,
+            last_country: None,
+        },
+        ProxyProfile {
+            id: "smart-dns-only".to_string(),
+            name: "Smart DNS + DPI Desync".to_string(),
+            kind: ProfileKind::SmartDnsOnly,
+            enabled: true,
+            last_latency_ms: None,
+            last_country: None,
+        },
+        ProxyProfile {
+            id: "direct".to_string(),
+            name: "Direct + DPI Desync".to_string(),
+            kind: ProfileKind::Direct,
+            enabled: true,
+            last_latency_ms: None,
+            last_country: None,
+        },
+    ]
+}
+
+fn default_dns_servers() -> Vec<DnsServerConfig> {
+    vec![
+        DnsServerConfig {
+            id: "comss".to_string(),
+            name: "Comss.one DNS".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://dns.comss.one/dns-query".to_string(),
+            bootstrap_ips: Vec::new(),
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: true,
+            routing_scope: DnsRoutingScope::GlobalAiDomains,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "geohide".to_string(),
+            name: "GeoHide DNS".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://dns.geohide.ru/dns-query".to_string(),
+            bootstrap_ips: Vec::new(),
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: true,
+            routing_scope: DnsRoutingScope::GlobalAiDomains,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "magicdns".to_string(),
+            name: "MagicDNS".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://api.magicinfo.art/rpc".to_string(),
+            bootstrap_ips: Vec::new(),
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: true,
+            routing_scope: DnsRoutingScope::GlobalAiDomains,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "malwlink".to_string(),
+            name: "Malw.link DNS".to_string(),
+            protocol: DnsProtocol::Dot,
+            endpoint: "tls://dns.malw.link:853".to_string(),
+            bootstrap_ips: Vec::new(),
+            port: Some(853),
+            sni_override: Some("dns.malw.link".to_string()),
+            use_dpi_desync: true,
+            routing_scope: DnsRoutingScope::GlobalAiDomains,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "xboxdns".to_string(),
+            name: "Xbox DNS".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://dns.xbox-dns.ru/dns-query".to_string(),
+            bootstrap_ips: Vec::new(),
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: true,
+            routing_scope: DnsRoutingScope::GlobalAiDomains,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "cloudflare".to_string(),
+            name: "Cloudflare DNS".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://cloudflare-dns.com/dns-query".to_string(),
+            bootstrap_ips: vec![
+                IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)),
+            ],
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: false,
+            routing_scope: DnsRoutingScope::FallbackOnly,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "google".to_string(),
+            name: "Google Public DNS".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://dns.google/dns-query".to_string(),
+            bootstrap_ips: vec![
+                IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+                IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4)),
+            ],
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: false,
+            routing_scope: DnsRoutingScope::FallbackOnly,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "quad9".to_string(),
+            name: "Quad9 DNS".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://dns.quad9.net/dns-query".to_string(),
+            bootstrap_ips: vec![
+                IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
+                IpAddr::V4(Ipv4Addr::new(149, 112, 112, 112)),
+            ],
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: false,
+            routing_scope: DnsRoutingScope::FallbackOnly,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "adguard".to_string(),
+            name: "AdGuard DNS".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://dns.adguard-dns.com/dns-query".to_string(),
+            bootstrap_ips: vec![
+                IpAddr::V4(Ipv4Addr::new(94, 140, 14, 14)),
+                IpAddr::V4(Ipv4Addr::new(94, 140, 15, 15)),
+            ],
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: false,
+            routing_scope: DnsRoutingScope::FallbackOnly,
+            built_in: true,
+        },
+    ]
+}
+
+fn default_public_sources() -> Vec<String> {
+    vec![
+        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country=all&ssl=all&anonymity=all".to_string(),
+        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=5000&country=all".to_string(),
+        "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt".to_string(),
+        "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt".to_string(),
+        "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt".to_string(),
+        "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt".to_string(),
+        "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt".to_string(),
+    ]
+}
+
+fn default_blocked_countries() -> Vec<String> {
+    ["RU", "BY", "CN", "IR", "KP", "SY", "CU"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}

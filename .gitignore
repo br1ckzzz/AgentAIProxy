@@ -1,0 +1,24 @@
+# Build outputs
+/target/
+**/target/
+/dist/
+/ui/dist/
+
+# Dependencies
+node_modules/
+
+# Binaries & sidecars
+*.exe
+*.dll
+*.sys
+*.pdb
+
+# Local tooling / SDD scratch
+.superpowers/
+
+# Logs & OS artifacts
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db
