@@ -10,7 +10,7 @@ use agent_ai_proxy_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::bridge::LocalProxyBridge;
+use crate::bridge::{AsyncDomainLookup, LocalProxyBridge};
 use crate::finder::{
     TunnelCache, TunnelFinder, VerifiedTunnel, default_public_proxy_sources,
     parse_proxy_uri_to_upstream,
@@ -54,6 +54,7 @@ pub struct AutoRouteRequest {
     pub allow_unpinned_xray: bool,
     pub secrets: Option<Arc<SecretStore>>,
     pub routing: Arc<RwLock<RoutingConfig>>,
+    pub dns_lookup: Option<Arc<dyn AsyncDomainLookup>>,
     pub bridge: Option<Arc<LocalProxyBridge>>,
     pub xray_slot: Option<Arc<Mutex<Option<XraySupervisor>>>>,
 }
@@ -70,6 +71,8 @@ impl fmt::Debug for AutoRouteRequest {
             .field("public_sources_count", &self.public_sources.len())
             .field("cache_path", &self.cache_path)
             .field("probe_timeout", &self.probe_timeout)
+            .field("has_dns_lookup", &self.dns_lookup.is_some())
+            .field("has_bridge", &self.bridge.is_some())
             .finish()
     }
 }
@@ -102,15 +105,19 @@ pub struct AutoRouteResult {
     pub attempts: Vec<AutoRouteAttempt>,
 }
 
+enum CandidateUpstream {
+    Ready(UpstreamTarget),
+    LazyXray { raw_uri_secret_ref: String },
+}
+
 struct PlannedCandidate {
     tier: RouteTier,
     profile_id: Option<String>,
     label: String,
     target_label: String,
-    upstream: UpstreamTarget,
+    upstream: CandidateUpstream,
     dpi: DpiStrategy,
     tunnel: Option<VerifiedTunnel>,
-    xray_guard: Option<XraySupervisor>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -134,6 +141,7 @@ impl AutoRouter {
         let blocked = req.blocked_countries.clone();
         let timeout = req.probe_timeout;
         let bridge_ref = req.bridge.clone();
+        let dns_lookup = req.dns_lookup.clone();
 
         Self::select_and_verify_inner(
             req,
@@ -143,6 +151,7 @@ impl AutoRouter {
                 let probe_routing = probe_routing.clone();
                 let blocked = blocked.clone();
                 let bridge_ref = bridge_ref.clone();
+                let dns_lookup = dns_lookup.clone();
                 async move {
                     match phase {
                         ProbePhase::PostStart => {
@@ -165,7 +174,7 @@ impl AutoRouter {
                         target,
                         probe_routing,
                         dpi,
-                        None,
+                        dns_lookup,
                         None,
                     )
                     .await
@@ -231,7 +240,9 @@ impl AutoRouter {
         let candidates =
             build_priority_candidates(&req, &cache, req.cache_max_age_secs, &mut attempts);
 
+        let mut failed_cached_uris = Vec::new();
         for candidate in candidates {
+            let cached_uri = candidate.tunnel.as_ref().map(|t| t.uri.clone());
             if let Some(res) = try_candidate(
                 &req,
                 candidate,
@@ -242,11 +253,27 @@ impl AutoRouter {
             )
             .await
             {
+                if !failed_cached_uris.is_empty() {
+                    cache.remove_uris(&failed_cached_uris);
+                    if let Some(cache_path) = &req.cache_path {
+                        let _ = cache.save_atomic(cache_path);
+                    }
+                }
                 return Ok(res);
+            }
+            if let Some(uri) = cached_uri {
+                failed_cached_uris.push(uri);
             }
         }
 
-        // Tier 5 (fallback): Fresh multi-source Public Pool scan if enabled and cached tunnels did not succeed.
+        if !failed_cached_uris.is_empty() {
+            cache.remove_uris(&failed_cached_uris);
+            if let Some(cache_path) = &req.cache_path {
+                let _ = cache.save_atomic(cache_path);
+            }
+        }
+
+        // Tier 5 (fallback): Fresh multi-source Public Pool scan (skipping already-failed Stage 0 cache).
         if req.public_pool_enabled && allow_live_scan {
             let sources = if req.public_sources.is_empty() {
                 default_public_proxy_sources()
@@ -262,7 +289,7 @@ impl AutoRouter {
             });
 
             let scan_progress_cb = Arc::new(Mutex::new(on_progress));
-            let scanned = TunnelFinder::scan(
+            let scanned = TunnelFinder::scan_fresh(
                 &sources,
                 req.service,
                 &mut cache,
@@ -295,10 +322,9 @@ impl AutoRouter {
                         profile_id: Some("public-pool".to_string()),
                         label: safe_label.clone(),
                         target_label: safe_label,
-                        upstream,
+                        upstream: CandidateUpstream::Ready(upstream),
                         dpi: DpiStrategy::Off,
                         tunnel: Some(tunnel),
-                        xray_guard: None,
                     };
                     if let Some(res) = try_candidate(
                         &req,
@@ -347,7 +373,6 @@ where
 {
     let tier = candidate.tier;
     let label = candidate.label;
-    let xray_guard = candidate.xray_guard;
 
     on_progress(AutoRouteProgress {
         stage: "probing".to_string(),
@@ -356,11 +381,65 @@ where
         detail: format!("Testing {}", candidate.target_label),
     });
 
+    // Resolve and start Xray lazily on a blocking thread ONLY when this candidate is reached.
+    let (upstream, xray_guard) = match candidate.upstream {
+        CandidateUpstream::Ready(u) => (u, None),
+        CandidateUpstream::LazyXray { raw_uri_secret_ref } => {
+            let secrets = req.secrets.clone();
+            let xray_bin = req.xray_bin.clone();
+            let allow_unpinned = req.allow_unpinned_xray;
+
+            let started =
+                tokio::task::spawn_blocking(move || -> Result<(UpstreamTarget, XraySupervisor)> {
+                    let store = secrets.as_deref().ok_or_else(|| {
+                        NetError::AutoRouteFailed(
+                            "SecretStore required for Xray profile".to_string(),
+                        )
+                    })?;
+                    let raw_uri = store.get(&raw_uri_secret_ref)?.ok_or_else(|| {
+                        NetError::AutoRouteFailed("missing Xray URI secret".to_string())
+                    })?;
+                    let outbound = parse_share_uri(&raw_uri)?;
+                    let bin = xray_bin.as_deref().ok_or_else(|| {
+                        NetError::Xray("xray binary path not configured for Xray profile".into())
+                    })?;
+                    let supervisor = XraySupervisor::start(bin, &outbound, allow_unpinned, None)?;
+                    let socks_port = supervisor.socks_port();
+                    Ok((UpstreamTarget::Xray { socks_port }, supervisor))
+                })
+                .await;
+
+            match started {
+                Ok(Ok((u, sup))) => (u, Some(sup)),
+                Ok(Err(err)) => {
+                    attempts.push(AutoRouteAttempt {
+                        tier,
+                        candidate_label: label,
+                        ok: false,
+                        rolled_back: false,
+                        detail: err.to_string(),
+                    });
+                    return None;
+                }
+                Err(join_err) => {
+                    attempts.push(AutoRouteAttempt {
+                        tier,
+                        candidate_label: label,
+                        ok: false,
+                        rolled_back: false,
+                        detail: format!("Xray startup task failed: {join_err}"),
+                    });
+                    return None;
+                }
+            }
+        }
+    };
+
     let candidate_probe = probe_fn(
         ProbePhase::Candidate,
         tier,
         label.clone(),
-        candidate.upstream.clone(),
+        upstream.clone(),
         candidate.dpi.clone(),
     )
     .await;
@@ -386,7 +465,7 @@ where
             candidate_label: label.clone(),
             detail: "Applying candidate route to local bridge".to_string(),
         });
-        bridge.swap_upstream(candidate.upstream.clone());
+        bridge.swap_upstream(upstream.clone());
         bridge.swap_dpi(candidate.dpi.clone());
     }
 
@@ -401,16 +480,17 @@ where
         ProbePhase::PostStart,
         tier,
         label.clone(),
-        candidate.upstream,
+        upstream,
         candidate.dpi,
     )
     .await;
 
     if post_probe.ok {
-        if let (Some(slot), Some(sup)) = (&req.xray_slot, xray_guard)
+        // Always update `xray_slot`: either install the new supervisor or clear any old one on non-Xray win.
+        if let Some(slot) = &req.xray_slot
             && let Ok(mut guard) = slot.lock()
         {
-            *guard = Some(sup);
+            *guard = xray_guard;
         }
         attempts.push(AutoRouteAttempt {
             tier,
@@ -531,10 +611,9 @@ fn build_priority_candidates(
             profile_id: Some("direct".to_string()),
             label: "Direct + DPI Desync".to_string(),
             target_label: "direct".to_string(),
-            upstream: UpstreamTarget::Direct,
+            upstream: CandidateUpstream::Ready(UpstreamTarget::Direct),
             dpi: req.dpi_strategy.clone(),
             tunnel: None,
-            xray_guard: None,
         });
     }
 
@@ -564,10 +643,9 @@ fn build_priority_candidates(
                     profile_id: Some("public-pool".to_string()),
                     label: safe_label.clone(),
                     target_label: safe_label,
-                    upstream,
+                    upstream: CandidateUpstream::Ready(upstream),
                     dpi: DpiStrategy::Off,
                     tunnel: Some(tunnel),
-                    xray_guard: None,
                 });
             }
         }
@@ -587,22 +665,20 @@ fn resolve_profile_candidate(
             profile_id: Some(profile.id.clone()),
             label: profile.name.clone(),
             target_label: "direct".to_string(),
-            upstream: UpstreamTarget::Direct,
+            upstream: CandidateUpstream::Ready(UpstreamTarget::Direct),
             dpi: req.dpi_strategy.clone(),
             tunnel: None,
-            xray_guard: None,
         }),
         ProfileKind::SmartDnsOnly => Ok(PlannedCandidate {
             tier,
             profile_id: Some(profile.id.clone()),
             label: profile.name.clone(),
             target_label: "smart-dns".to_string(),
-            upstream: UpstreamTarget::SmartDnsDirect {
+            upstream: CandidateUpstream::Ready(UpstreamTarget::SmartDnsDirect {
                 resolved_ips: Vec::new(),
-            },
+            }),
             dpi: req.dpi_strategy.clone(),
             tunnel: None,
-            xray_guard: None,
         }),
         ProfileKind::Http {
             host,
@@ -632,10 +708,9 @@ fn resolve_profile_candidate(
                 profile_id: Some(profile.id.clone()),
                 label: profile.name.clone(),
                 target_label: format!("{scheme}://{host}:{port}"),
-                upstream,
+                upstream: CandidateUpstream::Ready(upstream),
                 dpi: DpiStrategy::Off,
                 tunnel: None,
-                xray_guard: None,
             })
         }
         ProfileKind::Socks {
@@ -694,41 +769,26 @@ fn resolve_profile_candidate(
                 profile_id: Some(profile.id.clone()),
                 label: profile.name.clone(),
                 target_label: format!("{scheme}://{host}:{port}"),
-                upstream,
+                upstream: CandidateUpstream::Ready(upstream),
                 dpi: DpiStrategy::Off,
                 tunnel: None,
-                xray_guard: None,
             })
         }
         ProfileKind::Xray {
             raw_uri_secret_ref,
             summary,
             ..
-        } => {
-            let store = req.secrets.as_deref().ok_or_else(|| {
-                NetError::AutoRouteFailed("SecretStore required for Xray profile".to_string())
-            })?;
-            let raw_uri = store
-                .get(raw_uri_secret_ref)?
-                .ok_or_else(|| NetError::AutoRouteFailed("missing Xray URI secret".to_string()))?;
-            let outbound = parse_share_uri(&raw_uri)?;
-            let xray_bin = req.xray_bin.as_deref().ok_or_else(|| {
-                NetError::Xray("xray binary path not configured for Xray profile".to_string())
-            })?;
-            let supervisor =
-                XraySupervisor::start(xray_bin, &outbound, req.allow_unpinned_xray, None)?;
-            let socks_port = supervisor.socks_port();
-            Ok(PlannedCandidate {
-                tier,
-                profile_id: Some(profile.id.clone()),
-                label: profile.name.clone(),
-                target_label: format!("xray://{}:{}", summary.host, summary.port),
-                upstream: UpstreamTarget::Xray { socks_port },
-                dpi: DpiStrategy::Off,
-                tunnel: None,
-                xray_guard: Some(supervisor),
-            })
-        }
+        } => Ok(PlannedCandidate {
+            tier,
+            profile_id: Some(profile.id.clone()),
+            label: profile.name.clone(),
+            target_label: format!("xray://{}:{}", summary.host, summary.port),
+            upstream: CandidateUpstream::LazyXray {
+                raw_uri_secret_ref: raw_uri_secret_ref.clone(),
+            },
+            dpi: DpiStrategy::Off,
+            tunnel: None,
+        }),
         ProfileKind::PublicPool => Err(NetError::InvalidTarget(
             "PublicPool is resolved via TunnelCache/TunnelFinder".to_string(),
         )),

@@ -1,12 +1,19 @@
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_ai_proxy_core::{
     AiService, DpiStrategy, ProfileKind, ProxyProfile, RoutingConfig, SecretStore, SocksVersion,
+    XrayProtocol, XraySummary,
 };
+use agent_ai_proxy_net_engine::Result as NetResult;
 use agent_ai_proxy_net_engine::autoroute::{AutoRouteRequest, AutoRouter, ProbePhase, RouteTier};
-use agent_ai_proxy_net_engine::bridge::LocalProxyBridge;
+use agent_ai_proxy_net_engine::bridge::{AsyncDomainLookup, LocalProxyBridge};
 use agent_ai_proxy_net_engine::finder::{
     TunnelCache, TunnelFinder, VerifiedTunnel, default_public_proxy_sources, parse_proxy_feed,
 };
@@ -16,6 +23,8 @@ use agent_ai_proxy_net_engine::probe::{
     verify_service_endpoints_via_proxy,
 };
 use agent_ai_proxy_net_engine::upstream::UpstreamTarget;
+use agent_ai_proxy_net_engine::xray_supervisor::XraySupervisor;
+use agent_ai_proxy_net_engine::xray_uri::parse_share_uri;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -254,6 +263,7 @@ async fn autoroute_prioritizes_private_profile_over_public_pool_and_rolls_back_o
         allow_unpinned_xray: false,
         secrets: None,
         routing: Arc::new(RwLock::new(RoutingConfig::default())),
+        dns_lookup: None,
         bridge: None,
         xray_slot: None,
     };
@@ -315,6 +325,7 @@ async fn autoroute_prioritizes_private_profile_over_public_pool_and_rolls_back_o
         allow_unpinned_xray: false,
         secrets: None,
         routing: Arc::new(RwLock::new(RoutingConfig::default())),
+        dns_lookup: None,
         bridge: None,
         xray_slot: None,
     };
@@ -400,6 +411,7 @@ async fn autoroute_prioritizes_private_profile_over_public_pool_and_rolls_back_o
         allow_unpinned_xray: false,
         secrets: None,
         routing,
+        dns_lookup: None,
         bridge: Some(bridge.clone()),
         xray_slot: None,
     };
@@ -479,6 +491,7 @@ async fn autoroute_redacts_secrets_and_never_exposes_credentials_in_result() {
         allow_unpinned_xray: false,
         secrets: Some(store),
         routing: Arc::new(RwLock::new(RoutingConfig::default())),
+        dns_lookup: None,
         bridge: None,
         xray_slot: None,
     };
@@ -764,4 +777,380 @@ async fn tunnel_finder_3_stage_pipeline_filters_handshakes_geo_and_reuses_cache(
     .unwrap();
     assert_eq!(res2.len(), 1);
     assert_eq!(res2[0].latency_ms, 33);
+}
+
+fn compile_mock_xray_for_finder(dir: &Path) -> PathBuf {
+    let src = dir.join("mock_xray_finder.rs");
+    let exe = dir.join(if cfg!(windows) {
+        "mock_xray_finder.exe"
+    } else {
+        "mock_xray_finder"
+    });
+    let code = r#"
+use std::io::{self, Read};
+use std::net::TcpListener;
+use std::thread;
+use std::time::Duration;
+
+fn extract_port(cfg: &str) -> u16 {
+    let idx = cfg.find("\"port\"").expect("port key");
+    let rest = &cfg[idx + 6..];
+    let digits: String = rest.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().expect("valid port")
+}
+
+fn main() {
+    let mut cfg = String::new();
+    io::stdin().read_to_string(&mut cfg).unwrap();
+    let port = extract_port(&cfg);
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    for stream in listener.incoming() {
+        if stream.is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+"#;
+    std::fs::write(&src, code).unwrap();
+    let status = Command::new("rustc")
+        .arg("--edition=2024")
+        .arg(&src)
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .expect("rustc available");
+    assert!(status.success());
+    exe
+}
+
+#[tokio::test]
+async fn autoroute_starts_xray_lazily_and_clears_xray_slot_on_non_xray_win() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mock_bin = compile_mock_xray_for_finder(tmp.path());
+    let store = Arc::new(SecretStore::open(tmp.path().join("secrets.dpapi.json")).unwrap());
+    let vless_uri = "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?security=reality&sni=www.microsoft.com&pbk=TEST_PBK#Test";
+    let xray_ref = store.put("xray-node", vless_uri).unwrap();
+
+    // Seed xray_slot with an already-running supervisor to verify non-Xray win clears/stops it.
+    let existing_sup =
+        XraySupervisor::start(&mock_bin, &parse_share_uri(vless_uri).unwrap(), true, None).unwrap();
+    assert!(existing_sup.is_alive());
+    let xray_slot = Arc::new(Mutex::new(Some(existing_sup)));
+
+    let profiles = vec![
+        ProxyProfile {
+            id: "fast-socks".to_string(),
+            name: "Fast SOCKS5".to_string(),
+            kind: ProfileKind::Socks {
+                version: SocksVersion::V5,
+                host: "198.51.100.10".to_string(),
+                port: 1080,
+                secret_ref: None,
+            },
+            enabled: true,
+            last_latency_ms: Some(20),
+            last_country: Some("NL".to_string()),
+        },
+        ProxyProfile {
+            id: "broken-xray".to_string(),
+            name: "Broken Xray".to_string(),
+            kind: ProfileKind::Xray {
+                protocol: XrayProtocol::Vless,
+                raw_uri_secret_ref: "nonexistent-ref".to_string(),
+                summary: XraySummary::default(),
+            },
+            enabled: true,
+            last_latency_ms: Some(100),
+            last_country: None,
+        },
+    ];
+
+    // Part A: `fast-socks` wins without resolving `broken-xray`, and clears `xray_slot`.
+    let req_non_xray = AutoRouteRequest {
+        service: AiService::Codex,
+        current_profile_id: None,
+        profiles: profiles.clone(),
+        dpi_strategy: DpiStrategy::Off,
+        blocked_countries: vec!["RU".to_string()],
+        public_pool_enabled: false,
+        public_sources: Vec::new(),
+        cache_path: None,
+        cache_max_age_secs: 3600,
+        probe_timeout: Duration::from_secs(2),
+        xray_bin: Some(tmp.path().join("missing-xray.exe")),
+        allow_unpinned_xray: true,
+        secrets: Some(store.clone()),
+        routing: Arc::new(RwLock::new(RoutingConfig::default())),
+        dns_lookup: None,
+        bridge: None,
+        xray_slot: Some(xray_slot.clone()),
+    };
+
+    let res = AutoRouter::select_and_verify_with_probe(
+        req_non_xray,
+        |_| {},
+        |_phase, _tier, label, _target, _dpi| async move {
+            assert_ne!(label, "Broken Xray", "later Xray candidate should not run");
+            ServiceProbeResult {
+                ok: true,
+                latency_ms: 20,
+                exit_ip: Some("203.0.113.10".to_string()),
+                exit_country: Some("NL".to_string()),
+                details: vec![EndpointProbeDetail::ok("api.openai.com", 401, 20)],
+                failure: None,
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.selected_profile_id.as_deref(), Some("fast-socks"));
+    assert!(
+        xray_slot.lock().unwrap().is_none(),
+        "winning non-Xray route must clear and drop existing XraySupervisor"
+    );
+
+    // Part B: When an Xray candidate IS reached and wins, `spawn_blocking` starts it lazily and populates `xray_slot`.
+    let xray_profiles = vec![ProxyProfile {
+        id: "good-xray".to_string(),
+        name: "Good Xray".to_string(),
+        kind: ProfileKind::Xray {
+            protocol: XrayProtocol::Vless,
+            raw_uri_secret_ref: xray_ref,
+            summary: XraySummary {
+                host: "203.0.113.10".to_string(),
+                port: 443,
+                ..XraySummary::default()
+            },
+        },
+        enabled: true,
+        last_latency_ms: Some(30),
+        last_country: None,
+    }];
+
+    let req_xray = AutoRouteRequest {
+        service: AiService::Codex,
+        current_profile_id: None,
+        profiles: xray_profiles,
+        dpi_strategy: DpiStrategy::Off,
+        blocked_countries: vec!["RU".to_string()],
+        public_pool_enabled: false,
+        public_sources: Vec::new(),
+        cache_path: None,
+        cache_max_age_secs: 3600,
+        probe_timeout: Duration::from_secs(2),
+        xray_bin: Some(mock_bin),
+        allow_unpinned_xray: true,
+        secrets: Some(store),
+        routing: Arc::new(RwLock::new(RoutingConfig::default())),
+        dns_lookup: None,
+        bridge: None,
+        xray_slot: Some(xray_slot.clone()),
+    };
+
+    let res_xray = AutoRouter::select_and_verify_with_probe(
+        req_xray,
+        |_| {},
+        |_phase, _tier, _label, target, _dpi| async move {
+            assert!(matches!(target, UpstreamTarget::Xray { socks_port } if socks_port > 0));
+            ServiceProbeResult {
+                ok: true,
+                latency_ms: 30,
+                exit_ip: Some("203.0.113.10".to_string()),
+                exit_country: Some("DE".to_string()),
+                details: vec![EndpointProbeDetail::ok("api.openai.com", 401, 30)],
+                failure: None,
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_xray.selected_profile_id.as_deref(), Some("good-xray"));
+    assert!(
+        xray_slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(XraySupervisor::is_alive)
+    );
+}
+
+struct RecordingDnsLookup {
+    queried: Arc<Mutex<Vec<String>>>,
+}
+
+impl AsyncDomainLookup for RecordingDnsLookup {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> Pin<Box<dyn Future<Output = NetResult<Vec<IpAddr>>> + Send + 'a>> {
+        let queried = self.queried.clone();
+        let host = host.to_string();
+        Box::pin(async move {
+            queried.lock().unwrap().push(host);
+            // Return loopback with a closed port so probe fails quickly without hitting external network.
+            Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+        })
+    }
+}
+
+#[tokio::test]
+async fn autoroute_smart_dns_tier_uses_configured_dns_lookup() {
+    let queried = Arc::new(Mutex::new(Vec::<String>::new()));
+    let dns_lookup: Arc<dyn AsyncDomainLookup> = Arc::new(RecordingDnsLookup {
+        queried: queried.clone(),
+    });
+
+    let profiles = vec![
+        ProxyProfile {
+            id: "direct".to_string(),
+            name: "Direct".to_string(),
+            kind: ProfileKind::Direct,
+            enabled: false,
+            last_latency_ms: None,
+            last_country: None,
+        },
+        ProxyProfile {
+            id: "smart-dns-only".to_string(),
+            name: "Smart DNS".to_string(),
+            kind: ProfileKind::SmartDnsOnly,
+            enabled: true,
+            last_latency_ms: None,
+            last_country: None,
+        },
+    ];
+
+    let req = AutoRouteRequest {
+        service: AiService::Codex,
+        current_profile_id: None,
+        profiles,
+        dpi_strategy: DpiStrategy::Off,
+        blocked_countries: vec!["RU".to_string()],
+        public_pool_enabled: false,
+        public_sources: Vec::new(),
+        cache_path: None,
+        cache_max_age_secs: 3600,
+        probe_timeout: Duration::from_millis(600),
+        xray_bin: None,
+        allow_unpinned_xray: false,
+        secrets: None,
+        routing: Arc::new(RwLock::new(RoutingConfig::default())),
+        dns_lookup: Some(dns_lookup),
+        bridge: None,
+        xray_slot: None,
+    };
+
+    // Real `select_and_verify` starts LocalProxyBridge with `req.dns_lookup` and probes `SmartDnsDpi`.
+    let _ = AutoRouter::select_and_verify(req, |_| {}).await;
+
+    let recorded = queried.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|h| h == "api.openai.com"),
+        "expected SmartDnsDpi bridge probe to query dns_lookup for api.openai.com, got {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn tunnel_finder_evicts_dead_cached_tunnels_and_scan_fresh_fetches_sources() {
+    let feed_hits = Arc::new(AtomicUsize::new(0));
+    let feed_hits_srv = feed_hits.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let feed_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let hits = feed_hits_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                hits.fetch_add(1, Ordering::SeqCst);
+                let body = "198.51.100.77:8080\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let dead_uri = format!("socks5://127.0.0.1:{dead_port}");
+
+    let mut cache = TunnelCache::new();
+    cache.upsert(vec![VerifiedTunnel {
+        uri: dead_uri.clone(),
+        protocol: "socks5".to_string(),
+        latency_ms: 10,
+        country: Some("DE".to_string()),
+        verified_at_unix: now,
+    }]);
+
+    let sources = vec![format!("http://127.0.0.1:{feed_port}/proxies.txt")];
+    let res = TunnelFinder::scan_with_verifier(
+        &sources,
+        AiService::Codex,
+        &mut cache,
+        &["RU".to_string()],
+        &|_| {},
+        |_target, _uri, _proto| async move {
+            ServiceProbeResult {
+                ok: false,
+                latency_ms: 0,
+                exit_ip: None,
+                exit_country: None,
+                details: Vec::new(),
+                failure: Some("dead".to_string()),
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(res.is_empty());
+    assert!(
+        !cache.entries().iter().any(|e| e.uri == dead_uri),
+        "dead cached URI must be evicted after Stage 0 failure"
+    );
+    assert_eq!(feed_hits.load(Ordering::SeqCst), 1);
+
+    // Put a fresh cached tunnel in cache and prove `scan_fresh_with_verifier` skips Stage 0 and hits feed.
+    let alive_socks = spawn_mock_socks5_relay("api.openai.com", 443).await;
+    cache.upsert(vec![VerifiedTunnel {
+        uri: format!("socks5://127.0.0.1:{alive_socks}"),
+        protocol: "socks5".to_string(),
+        latency_ms: 12,
+        country: Some("DE".to_string()),
+        verified_at_unix: now,
+    }]);
+
+    let _ = TunnelFinder::scan_fresh_with_verifier(
+        &sources,
+        AiService::Codex,
+        &mut cache,
+        &["RU".to_string()],
+        &|_| {},
+        |_target, _uri, _proto| async move {
+            ServiceProbeResult {
+                ok: false,
+                latency_ms: 0,
+                exit_ip: None,
+                exit_country: None,
+                details: Vec::new(),
+                failure: Some("skip".to_string()),
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        feed_hits.load(Ordering::SeqCst),
+        2,
+        "scan_fresh_with_verifier must bypass cache and fetch fresh sources"
+    );
 }

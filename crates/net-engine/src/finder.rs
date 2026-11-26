@@ -182,6 +182,14 @@ impl TunnelCache {
     pub fn entries(&self) -> &[VerifiedTunnel] {
         &self.tunnels
     }
+
+    pub fn remove_uris(&mut self, uris: &[String]) {
+        if uris.is_empty() {
+            return;
+        }
+        let drop_set: HashSet<&str> = uris.iter().map(String::as_str).collect();
+        self.tunnels.retain(|t| !drop_set.contains(t.uri.as_str()));
+    }
 }
 
 /// Default multi-source public HTTP/HTTPS/SOCKS4/SOCKS5 proxy feeds.
@@ -370,14 +378,54 @@ impl TunnelFinder {
         blocked_countries: &[String],
         on_progress: impl Fn(ScanProgress) + Send + Sync,
     ) -> Result<Vec<VerifiedTunnel>> {
-        let routing = Arc::new(RwLock::new(probe_routing_config(&RoutingConfig::default())));
-        let blocked_owned = blocked_countries.to_vec();
-
-        Self::scan_with_verifier(
+        Self::scan_with_options(
             sources,
             service,
             cache,
             blocked_countries,
+            false,
+            on_progress,
+        )
+        .await
+    }
+
+    /// Runs the 3-stage proxy discovery & verification pipeline, skipping Stage 0 cache re-check
+    /// so fresh sources are always fetched and verified.
+    pub async fn scan_fresh(
+        sources: &[String],
+        service: AiService,
+        cache: &mut TunnelCache,
+        blocked_countries: &[String],
+        on_progress: impl Fn(ScanProgress) + Send + Sync,
+    ) -> Result<Vec<VerifiedTunnel>> {
+        Self::scan_with_options(
+            sources,
+            service,
+            cache,
+            blocked_countries,
+            true,
+            on_progress,
+        )
+        .await
+    }
+
+    async fn scan_with_options(
+        sources: &[String],
+        service: AiService,
+        cache: &mut TunnelCache,
+        blocked_countries: &[String],
+        skip_cache: bool,
+        on_progress: impl Fn(ScanProgress) + Send + Sync,
+    ) -> Result<Vec<VerifiedTunnel>> {
+        let routing = Arc::new(RwLock::new(probe_routing_config(&RoutingConfig::default())));
+        let blocked_owned = blocked_countries.to_vec();
+
+        Self::scan_with_verifier_options(
+            sources,
+            service,
+            cache,
+            blocked_countries,
+            skip_cache,
             &on_progress,
             move |target, _uri, _proto| {
                 let routing = routing.clone();
@@ -435,22 +483,82 @@ impl TunnelFinder {
         V: Fn(UpstreamTarget, String, String) -> VFut + Send + Sync + Clone + 'static,
         VFut: Future<Output = ServiceProbeResult> + Send + 'static,
     {
-        // Stage 0: Re-verify fresh cached tunnels first on subsequent runs.
-        let cached_fresh = cache.ranked_fresh(DEFAULT_CACHE_MAX_AGE_SECS);
-        if !cached_fresh.is_empty() {
-            let cached_uris: Vec<String> = cached_fresh.into_iter().map(|t| t.uri).collect();
-            let cached_verified = Self::run_pipeline_on_uris(
-                cached_uris,
-                service,
-                blocked_countries,
-                on_progress,
-                verifier.clone(),
-            )
-            .await;
+        Self::scan_with_verifier_options(
+            sources,
+            service,
+            cache,
+            blocked_countries,
+            false,
+            on_progress,
+            verifier,
+        )
+        .await
+    }
 
-            if !cached_verified.is_empty() {
-                cache.upsert(cached_verified.clone());
-                return Ok(cached_verified);
+    /// Testable 3-stage pipeline that skips Stage 0 cache re-verification and always fetches `sources`.
+    pub async fn scan_fresh_with_verifier<V, VFut>(
+        sources: &[String],
+        service: AiService,
+        cache: &mut TunnelCache,
+        blocked_countries: &[String],
+        on_progress: &(impl Fn(ScanProgress) + Send + Sync),
+        verifier: V,
+    ) -> Result<Vec<VerifiedTunnel>>
+    where
+        V: Fn(UpstreamTarget, String, String) -> VFut + Send + Sync + Clone + 'static,
+        VFut: Future<Output = ServiceProbeResult> + Send + 'static,
+    {
+        Self::scan_with_verifier_options(
+            sources,
+            service,
+            cache,
+            blocked_countries,
+            true,
+            on_progress,
+            verifier,
+        )
+        .await
+    }
+
+    async fn scan_with_verifier_options<V, VFut>(
+        sources: &[String],
+        service: AiService,
+        cache: &mut TunnelCache,
+        blocked_countries: &[String],
+        skip_cache: bool,
+        on_progress: &(impl Fn(ScanProgress) + Send + Sync),
+        verifier: V,
+    ) -> Result<Vec<VerifiedTunnel>>
+    where
+        V: Fn(UpstreamTarget, String, String) -> VFut + Send + Sync + Clone + 'static,
+        VFut: Future<Output = ServiceProbeResult> + Send + 'static,
+    {
+        // Stage 0: Re-verify fresh cached tunnels first on subsequent runs, evicting dead/blocked ones.
+        if !skip_cache {
+            let cached_fresh = cache.ranked_fresh(DEFAULT_CACHE_MAX_AGE_SECS);
+            if !cached_fresh.is_empty() {
+                let cached_uris: Vec<String> = cached_fresh.into_iter().map(|t| t.uri).collect();
+                let cached_verified = Self::run_pipeline_on_uris(
+                    cached_uris.clone(),
+                    service,
+                    blocked_countries,
+                    on_progress,
+                    verifier.clone(),
+                )
+                .await;
+
+                let surviving: HashSet<&str> =
+                    cached_verified.iter().map(|t| t.uri.as_str()).collect();
+                let dead_uris: Vec<String> = cached_uris
+                    .into_iter()
+                    .filter(|u| !surviving.contains(u.as_str()))
+                    .collect();
+                cache.remove_uris(&dead_uris);
+
+                if !cached_verified.is_empty() {
+                    cache.upsert(cached_verified.clone());
+                    return Ok(cached_verified);
+                }
             }
         }
 
