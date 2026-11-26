@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use agent_ai_proxy_core::{DnsServerConfig, DpiStrategy};
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::RecordType;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 use crate::client::{
-    build_query, build_tls_config, exchange_dns_with_metrics, parse_a_aaaa_answers,
+    build_query, build_tls_config, exchange_dns_with_metrics, parse_response_details,
 };
 use crate::sanity::is_bogus_answer;
 
@@ -89,6 +90,7 @@ async fn probe_single_server(
     let mut rtts_ms: Vec<u32> = Vec::new();
     let mut tls_times_ms: Vec<u32> = Vec::new();
     let mut sample_ips: Vec<IpAddr> = Vec::new();
+    let mut openai_ips: Vec<IpAddr> = Vec::new();
     let mut bogus_detected = false;
     let mut last_error: Option<String> = None;
 
@@ -102,15 +104,22 @@ async fn probe_single_server(
         };
 
         match exchange_dns_with_metrics(server, &query, dpi, PROBE_TIMEOUT).await {
-            Ok(res) => {
-                let rtt = u32::try_from(res.rtt.as_millis()).unwrap_or(u32::MAX);
-                rtts_ms.push(rtt);
-                if let Some(hs) = res.handshake_time {
-                    tls_times_ms.push(u32::try_from(hs.as_millis()).unwrap_or(u32::MAX));
-                }
-                if let Ok((ips, _)) = parse_a_aaaa_answers(&res.wire_response) {
+            Ok(res) => match parse_response_details(&res.wire_response) {
+                Ok((rcode, ips, _)) if rcode == ResponseCode::NoError && !ips.is_empty() => {
+                    let rtt = u32::try_from(res.rtt.as_millis()).unwrap_or(u32::MAX);
+                    rtts_ms.push(rtt);
+                    if let Some(hs) = res.handshake_time {
+                        tls_times_ms.push(u32::try_from(hs.as_millis()).unwrap_or(u32::MAX));
+                    }
                     if is_bogus_answer(domain, &ips) {
                         bogus_detected = true;
+                    }
+                    if domain == "api.openai.com" {
+                        for &ip in &ips {
+                            if !openai_ips.contains(&ip) {
+                                openai_ips.push(ip);
+                            }
+                        }
                     }
                     for ip in ips {
                         if !sample_ips.contains(&ip) && sample_ips.len() < 4 {
@@ -118,7 +127,13 @@ async fn probe_single_server(
                         }
                     }
                 }
-            }
+                Ok((rcode, _, _)) => {
+                    last_error = Some(format!("DNS error response {rcode:?} for {domain}"));
+                }
+                Err(err) => {
+                    last_error = Some(err.to_string());
+                }
+            },
             Err(err) => {
                 last_error = Some(err.to_string());
             }
@@ -135,8 +150,8 @@ async fn probe_single_server(
     let rtt_median_ms = median_u32(&mut rtts_ms);
     let tls_ms = median_u32(&mut tls_times_ms);
 
-    let api_ok = if verify_api && !bogus_detected && !sample_ips.is_empty() {
-        Some(probe_api_tls_reachability("api.openai.com", &sample_ips).await)
+    let api_ok = if verify_api && !bogus_detected && !openai_ips.is_empty() {
+        Some(probe_api_tls_reachability("api.openai.com", &openai_ips).await)
     } else {
         None
     };

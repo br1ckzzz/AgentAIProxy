@@ -13,7 +13,8 @@ use tokio::net::lookup_host;
 
 use crate::client::{
     build_query, exchange_dns, extract_question_name_and_type, parse_a_aaaa_answers,
-    synthesize_a_response, synthesize_ips_response, synthesize_status_response,
+    parse_response_details, synthesize_a_response, synthesize_ips_response,
+    synthesize_status_response,
 };
 use crate::fakeip::FakeIpTable;
 use crate::sanity::is_bogus_answer;
@@ -188,8 +189,11 @@ impl DomainDnsRouter {
                 self.resolve_direct_via_os(wire_query, &qname, qtype).await
             }
             RouteAction::Proxy | RouteAction::SmartDns => {
-                // 3. GlobalAiDomains: Fake-IP synthesis when enabled (for A + empty NODATA for AAAA/HTTPS/SVCB).
-                if let Some(table) = self.fake_ip_table() {
+                // Fake-IP synthesis applies ONLY to RouteAction::Proxy (Wintun TUN interception).
+                // RouteAction::SmartDns resolves via Smart DNS without Fake-IP assignment.
+                if action == RouteAction::Proxy
+                    && let Some(table) = self.fake_ip_table()
+                {
                     match qtype {
                         RecordType::A => {
                             let fake_v4: Ipv4Addr = table.assign(&qname);
@@ -293,7 +297,34 @@ impl DomainDnsRouter {
         for server in candidates {
             match exchange_dns(server, wire_query, &dpi, DEFAULT_QUERY_TIMEOUT).await {
                 Ok(resp) => {
-                    let (ips, ttl) = parse_a_aaaa_answers(&resp).unwrap_or((Vec::new(), 60));
+                    let (rcode, ips, ttl) = match parse_response_details(&resp) {
+                        Ok(parsed) => parsed,
+                        Err(err) => {
+                            self.log(
+                                LogLevel::Warn,
+                                format!(
+                                    "Unparseable DNS response from {} for {qname}: {err}",
+                                    server.id
+                                ),
+                            );
+                            last_err = Some(err);
+                            continue;
+                        }
+                    };
+                    if !matches!(rcode, ResponseCode::NoError | ResponseCode::NXDomain) {
+                        self.log(
+                            LogLevel::Warn,
+                            format!(
+                                "Upstream DNS server {} returned {rcode:?} for {qname}; failing over",
+                                server.id
+                            ),
+                        );
+                        last_err = Some(DnsError::UpstreamFailed(format!(
+                            "server `{}` returned {rcode:?} for `{qname}`",
+                            server.id
+                        )));
+                        continue;
+                    }
                     if bucket != "bypass" && is_bogus_answer(qname, &ips) {
                         self.log(
                             LogLevel::Warn,

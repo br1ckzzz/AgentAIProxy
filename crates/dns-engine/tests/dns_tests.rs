@@ -3,16 +3,18 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use agent_ai_proxy_core::{
-    DnsProtocol, DnsRoutingScope, DnsServerConfig, DpiStrategy, RoutingConfig,
+    DnsProtocol, DnsRoutingScope, DnsServerConfig, DomainRule, DpiStrategy, RoutingConfig,
 };
 use agent_ai_proxy_dns_engine::client::{
     build_query, extract_question_name_and_type, parse_a_aaaa_answers, synthesize_a_response,
+    synthesize_status_response,
 };
 use agent_ai_proxy_dns_engine::windows_dns;
 use agent_ai_proxy_dns_engine::{
     DnsVerdict, DomainDnsRouter, FakeIpTable, LocalDnsServer, exchange_dns, is_bogus_answer,
     parse_mobileconfig, run_dns_benchmark,
 };
+use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::RecordType;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -455,4 +457,195 @@ async fn benchmark_classifies_good_bogus_and_dead_servers() {
 
     good_handle.abort();
     bogus_handle.abort();
+}
+
+async fn spawn_mock_udp_status_dns(
+    rcode: ResponseCode,
+) -> (
+    SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+    let handle = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((len, peer)) = sock.recv_from(&mut buf).await {
+            hits_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(resp) = synthesize_status_response(&buf[..len], rcode) {
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        }
+    });
+    (addr, hits, handle)
+}
+
+#[tokio::test]
+async fn router_fails_over_on_servfail_and_refused_without_caching() {
+    let healthy_ip = Ipv4Addr::new(93, 184, 216, 42);
+    let (servfail_addr, servfail_hits, servfail_handle) =
+        spawn_mock_udp_status_dns(ResponseCode::ServFail).await;
+    let (refused_addr, refused_hits, refused_handle) =
+        spawn_mock_udp_status_dns(ResponseCode::Refused).await;
+    let (healthy_addr, healthy_handle) = spawn_mock_udp_dns(healthy_ip).await;
+
+    let servers = vec![
+        DnsServerConfig {
+            id: "servfail-primary".to_string(),
+            name: "ServFail".to_string(),
+            protocol: DnsProtocol::Udp,
+            endpoint: servfail_addr.to_string(),
+            bootstrap_ips: vec![servfail_addr.ip()],
+            port: Some(servfail_addr.port()),
+            sni_override: None,
+            use_dpi_desync: false,
+            routing_scope: DnsRoutingScope::GlobalAiDomains,
+            built_in: false,
+        },
+        DnsServerConfig {
+            id: "refused-fallback".to_string(),
+            name: "Refused".to_string(),
+            protocol: DnsProtocol::Udp,
+            endpoint: refused_addr.to_string(),
+            bootstrap_ips: vec![refused_addr.ip()],
+            port: Some(refused_addr.port()),
+            sni_override: None,
+            use_dpi_desync: false,
+            routing_scope: DnsRoutingScope::FallbackOnly,
+            built_in: false,
+        },
+        DnsServerConfig {
+            id: "healthy-fallback".to_string(),
+            name: "Healthy".to_string(),
+            protocol: DnsProtocol::Udp,
+            endpoint: healthy_addr.to_string(),
+            bootstrap_ips: vec![healthy_addr.ip()],
+            port: Some(healthy_addr.port()),
+            sni_override: None,
+            use_dpi_desync: false,
+            routing_scope: DnsRoutingScope::FallbackOnly,
+            built_in: false,
+        },
+    ];
+
+    let routing = Arc::new(RwLock::new(RoutingConfig::default()));
+    let router = DomainDnsRouter::new(
+        routing,
+        servers,
+        Some("servfail-primary".to_string()),
+        DpiStrategy::Off,
+        None,
+    );
+
+    // First query skips ServFail and Refused, succeeds on Healthy
+    let ips = router.resolve_a("api.openai.com").await.unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(healthy_ip)]);
+    assert_eq!(servfail_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(refused_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    // Second query hits cache of Healthy (ServFail/Refused were never cached or re-queried)
+    let ips2 = router.resolve_a("api.openai.com").await.unwrap();
+    assert_eq!(ips2, vec![IpAddr::V4(healthy_ip)]);
+    assert_eq!(servfail_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    servfail_handle.abort();
+    refused_handle.abort();
+    healthy_handle.abort();
+}
+
+#[tokio::test]
+async fn benchmark_excludes_servfail_and_refused_from_good_verdict() {
+    let (servfail_addr, _, servfail_handle) =
+        spawn_mock_udp_status_dns(ResponseCode::ServFail).await;
+    let (refused_addr, _, refused_handle) = spawn_mock_udp_status_dns(ResponseCode::Refused).await;
+
+    let servers = vec![
+        DnsServerConfig {
+            id: "servfail".to_string(),
+            name: "ServFail".to_string(),
+            protocol: DnsProtocol::Udp,
+            endpoint: servfail_addr.to_string(),
+            bootstrap_ips: vec![servfail_addr.ip()],
+            port: Some(servfail_addr.port()),
+            sni_override: None,
+            use_dpi_desync: false,
+            routing_scope: DnsRoutingScope::GlobalAiDomains,
+            built_in: false,
+        },
+        DnsServerConfig {
+            id: "refused".to_string(),
+            name: "Refused".to_string(),
+            protocol: DnsProtocol::Udp,
+            endpoint: refused_addr.to_string(),
+            bootstrap_ips: vec![refused_addr.ip()],
+            port: Some(refused_addr.port()),
+            sni_override: None,
+            use_dpi_desync: false,
+            routing_scope: DnsRoutingScope::GlobalAiDomains,
+            built_in: false,
+        },
+    ];
+
+    let rows = run_dns_benchmark(&servers, &DpiStrategy::Off, false, |_| {}).await;
+    for row in rows {
+        assert_eq!(row.verdict, DnsVerdict::Dead);
+        assert_eq!(row.availability, 0.0);
+        assert_eq!(row.rtt_median_ms, None);
+    }
+
+    servfail_handle.abort();
+    refused_handle.abort();
+}
+
+#[tokio::test]
+async fn router_applies_fake_ip_only_for_proxy_and_skips_for_smart_dns() {
+    let real_smart_dns_ip = Ipv4Addr::new(93, 184, 216, 77);
+    let (smart_addr, smart_handle) = spawn_mock_udp_dns(real_smart_dns_ip).await;
+
+    let mut cfg = RoutingConfig::default();
+    cfg.smart_dns_domains
+        .push(DomainRule::suffix("smartonly.example"));
+
+    let smart_server = DnsServerConfig {
+        id: "smart-srv".to_string(),
+        name: "Smart DNS".to_string(),
+        protocol: DnsProtocol::Udp,
+        endpoint: smart_addr.to_string(),
+        bootstrap_ips: vec![smart_addr.ip()],
+        port: Some(smart_addr.port()),
+        sni_override: None,
+        use_dpi_desync: false,
+        routing_scope: DnsRoutingScope::GlobalAiDomains,
+        built_in: false,
+    };
+
+    let router = DomainDnsRouter::new(
+        Arc::new(RwLock::new(cfg)),
+        vec![smart_server],
+        Some("smart-srv".to_string()),
+        DpiStrategy::Off,
+        None,
+    );
+    let fake_table = Arc::new(FakeIpTable::new());
+    router.set_fake_ip_table(Some(fake_table.clone()));
+
+    // RouteAction::Proxy -> Fake-IP in 198.18.0.0/15
+    let proxy_ips = router.resolve_a("api.openai.com").await.unwrap();
+    assert_eq!(proxy_ips.len(), 1);
+    let IpAddr::V4(fake_v4) = proxy_ips[0] else {
+        panic!("expected IPv4 fake-ip");
+    };
+    assert!(Ipv4Addr::new(198, 18, 0, 0) <= fake_v4 && fake_v4 <= Ipv4Addr::new(198, 19, 255, 254));
+    assert_eq!(
+        fake_table.lookup(fake_v4).as_deref(),
+        Some("api.openai.com")
+    );
+
+    // RouteAction::SmartDns -> Real Smart DNS answer, NOT Fake-IP
+    let smart_ips = router.resolve_a("api.smartonly.example").await.unwrap();
+    assert_eq!(smart_ips, vec![IpAddr::V4(real_smart_dns_ip)]);
+
+    smart_handle.abort();
 }

@@ -151,7 +151,7 @@ pub async fn create_snapshot(backup_dir: &Path) -> Result<NrptSnapshot> {
     let reg_path = backup_dir.join(format!("nrpt-{id}.reg"));
 
     let reg_exported = export_nrpt_registry(&reg_path).await.unwrap_or(false);
-    let adapters_info = list_network_adapters().await.unwrap_or_default();
+    let adapters_info = list_network_adapters().await?;
 
     let adapters = adapters_info
         .into_iter()

@@ -83,8 +83,8 @@ pub fn extract_question_name_and_type(wire_query: &[u8]) -> Result<(String, Reco
     Ok((host, q.query_type()))
 }
 
-/// Parses `A` and `AAAA` answer records from a DNS wire response and returns `(ips, min_ttl_secs)`.
-pub fn parse_a_aaaa_answers(wire_response: &[u8]) -> Result<(Vec<IpAddr>, u32)> {
+/// Parses response code, `A`/`AAAA` answer IPs, and minimum TTL from a DNS wire response.
+pub fn parse_response_details(wire_response: &[u8]) -> Result<(ResponseCode, Vec<IpAddr>, u32)> {
     let msg = Message::from_bytes(wire_response)
         .map_err(|e| DnsError::Protocol(format!("invalid DNS response: {e}")))?;
 
@@ -103,7 +103,13 @@ pub fn parse_a_aaaa_answers(wire_response: &[u8]) -> Result<(Vec<IpAddr>, u32)> 
         }
     }
 
-    Ok((ips, min_ttl.unwrap_or(60)))
+    Ok((msg.response_code(), ips, min_ttl.unwrap_or(60)))
+}
+
+/// Parses `A` and `AAAA` answer records from a DNS wire response and returns `(ips, min_ttl_secs)`.
+pub fn parse_a_aaaa_answers(wire_response: &[u8]) -> Result<(Vec<IpAddr>, u32)> {
+    let (_, ips, ttl) = parse_response_details(wire_response)?;
+    Ok((ips, ttl))
 }
 
 /// Synthesizes a valid DNS response carrying a single `A` record matching `wire_query`.
@@ -610,15 +616,26 @@ async fn exchange_doh(
         format!("{host_header}:{port}")
     };
 
-    let req = Request::builder()
-        .method("POST")
-        .uri(path_and_query)
-        .header(HOST, host_hdr)
-        .header(CONTENT_TYPE, "application/dns-message")
-        .header(ACCEPT, "application/dns-message")
-        .header(USER_AGENT, "AgentAIProxy")
-        .body(Full::new(Bytes::copy_from_slice(wire_payload)))
-        .map_err(|e| DnsError::Http(format!("failed to build DoH request: {e}")))?;
+    let req = if is_h2 {
+        let uri = format!("https://{host_hdr}{path_and_query}");
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(CONTENT_TYPE, "application/dns-message")
+            .header(ACCEPT, "application/dns-message")
+            .header(USER_AGENT, "AgentAIProxy")
+            .body(Full::new(Bytes::copy_from_slice(wire_payload)))
+    } else {
+        Request::builder()
+            .method("POST")
+            .uri(path_and_query)
+            .header(HOST, host_hdr)
+            .header(CONTENT_TYPE, "application/dns-message")
+            .header(ACCEPT, "application/dns-message")
+            .header(USER_AGENT, "AgentAIProxy")
+            .body(Full::new(Bytes::copy_from_slice(wire_payload)))
+    }
+    .map_err(|e| DnsError::Http(format!("failed to build DoH request: {e}")))?;
 
     let resp = if is_h2 {
         let (mut sender, conn) =
@@ -1032,23 +1049,34 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let expected_authority = format!("doh.local.test:{}", addr.port());
 
         let task = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let tls = acceptor.accept(tcp).await.unwrap();
-            let service = service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
-                assert_eq!(req.method(), http::Method::POST);
-                assert_eq!(req.uri().path(), "/dns-query");
-                let body = req.into_body().collect().await.unwrap().to_bytes();
-                let resp_wire =
-                    synthesize_a_response(&body, Ipv4Addr::new(8, 8, 4, 4), 180).unwrap();
-                Ok::<_, hyper::Error>(
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header(CONTENT_TYPE, "application/dns-message")
-                        .body(Full::new(Bytes::from(resp_wire)))
-                        .unwrap(),
-                )
+            let expected_auth = expected_authority.clone();
+            let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                let expected_auth = expected_auth.clone();
+                async move {
+                    assert_eq!(req.method(), http::Method::POST);
+                    assert_eq!(req.uri().scheme_str(), Some("https"));
+                    assert_eq!(
+                        req.uri().authority().map(|a| a.as_str()),
+                        Some(expected_auth.as_str())
+                    );
+                    assert_eq!(req.uri().path(), "/dns-query");
+                    assert!(req.headers().get(HOST).is_none());
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    let resp_wire =
+                        synthesize_a_response(&body, Ipv4Addr::new(8, 8, 4, 4), 180).unwrap();
+                    Ok::<_, hyper::Error>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, "application/dns-message")
+                            .body(Full::new(Bytes::from(resp_wire)))
+                            .unwrap(),
+                    )
+                }
             });
             let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                 .serve_connection(TokioIo::new(tls), service)
