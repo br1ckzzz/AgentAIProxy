@@ -230,7 +230,11 @@ pub fn setup_app_with_paths(
         )?;
         for rec in shortcut_records {
             report.modified_shortcuts.push(rec.lnk_path.clone());
-            if !manifest.shortcuts.iter().any(|s| s.lnk_path == rec.lnk_path) {
+            if !manifest
+                .shortcuts
+                .iter()
+                .any(|s| s.lnk_path == rec.lnk_path)
+            {
                 manifest.shortcuts.push(rec);
             }
         }
@@ -338,7 +342,10 @@ pub fn verify_and_repair_app(
                     Err(_) => false,
                 };
                 if !config_ok {
-                    drifted.push(format!("settings.json drift at {}", cfg.target_path.display()));
+                    drifted.push(format!(
+                        "settings.json drift at {}",
+                        cfg.target_path.display()
+                    ));
                     if repair {
                         verify_manifest_backups(&manifest)?;
                         apply_json_settings_setup(
@@ -383,7 +390,10 @@ pub fn verify_and_repair_app(
         let shim_ok = std::fs::read_to_string(&shim_rec.target_path)
             .is_ok_and(|content| content == expected_script);
         if !shim_ok {
-            drifted.push(format!("CLI shim drift at {}", shim_rec.target_path.display()));
+            drifted.push(format!(
+                "CLI shim drift at {}",
+                shim_rec.target_path.display()
+            ));
             if repair {
                 write_atomic_bytes(&shim_rec.target_path, expected_script.as_bytes())?;
                 repaired = true;
@@ -421,13 +431,7 @@ pub fn verify_and_repair_app(
                     } else {
                         sc.original_workdir.clone()
                     };
-                    update_shortcut_via_powershell(
-                        &sc.lnk_path,
-                        shim_exe,
-                        &args,
-                        &workdir,
-                        &icon,
-                    )?;
+                    update_shortcut_via_powershell(&sc.lnk_path, shim_exe, &args, &workdir, &icon)?;
                     repaired = true;
                 }
             }
@@ -890,14 +894,14 @@ fn parse_json_or_jsonc_object(raw: &str) -> Result<serde_json::Map<String, serde
 }
 
 fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
-    let bytes = input.as_bytes();
+    let input_chars: Vec<char> = input.chars().collect();
     let mut no_comments = String::with_capacity(input.len());
     let mut i = 0usize;
     let mut in_string = false;
     let mut escaped = false;
 
-    while i < bytes.len() {
-        let ch = bytes[i] as char;
+    while i < input_chars.len() {
+        let ch = input_chars[i];
         if in_string {
             no_comments.push(ch);
             if escaped {
@@ -918,21 +922,23 @@ fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
             continue;
         }
 
-        if ch == '/' && i + 1 < bytes.len() {
-            let next = bytes[i + 1] as char;
+        if ch == '/' && i + 1 < input_chars.len() {
+            let next = input_chars[i + 1];
             if next == '/' {
                 i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
+                while i < input_chars.len() && input_chars[i] != '\n' {
                     i += 1;
                 }
                 continue;
             }
             if next == '*' {
                 i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                while i + 1 < input_chars.len()
+                    && !(input_chars[i] == '*' && input_chars[i + 1] == '/')
+                {
                     i += 1;
                 }
-                i = (i + 2).min(bytes.len());
+                i = (i + 2).min(input_chars.len());
                 continue;
             }
         }
@@ -1221,6 +1227,8 @@ $sc.Save()
 }
 
 fn run_powershell_with_env(script: &str, envs: &[(&str, &str)]) -> Result<String> {
+    const UTF8_PRELUDE: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::InputEncoding = [System.Text.Encoding]::UTF8;";
+    let full_script = format!("{UTF8_PRELUDE}\n{script}");
     let ps_exe = explicit_powershell_exe();
     let mut cmd = Command::new(&ps_exe);
     cmd.args([
@@ -1230,7 +1238,7 @@ fn run_powershell_with_env(script: &str, envs: &[(&str, &str)]) -> Result<String
         "-ExecutionPolicy",
         "Bypass",
         "-Command",
-        script,
+        &full_script,
     ])
     .stdin(Stdio::null())
     .stdout(Stdio::piped())

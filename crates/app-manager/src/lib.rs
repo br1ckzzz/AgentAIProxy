@@ -125,10 +125,7 @@ pub(crate) fn write_atomic_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
     })?;
     std::fs::create_dir_all(parent)?;
 
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("tmp");
+    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     let pid = std::process::id();
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));

@@ -140,12 +140,54 @@ fn browser_extension_export_writes_manifest_and_config_js_atomically() {
         "function FindProxyForURL(){return 'DIRECT';}",
     )
     .unwrap();
-    assert!(tmp.path().join("manifest.json").exists());
+    let manifest_raw = std::fs::read_to_string(tmp.path().join("manifest.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    assert_eq!(
+        manifest["host_permissions"],
+        serde_json::json!(["http://127.0.0.1/*"])
+    );
     assert!(
         std::fs::read_to_string(tmp.path().join("config.js"))
             .unwrap()
             .contains("18080")
     );
+}
+
+#[test]
+fn vscode_settings_jsonc_preserves_utf8_cyrillic_comments_and_non_ascii_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = tmp.path().join("settings.json");
+    let jsonc = "{\n  // Комментарий на русском: настройки редактора\n  \"terminal.integrated.cwd\": \"C:\\\\Users\\\\Пользователь\\\\Проекты\",\n  \"editor.fontSize\": 15,\n}\n";
+    std::fs::write(&settings, jsonc).unwrap();
+    let backup_dir = tmp.path().join("backups");
+    let app = fake_vscode_app(&settings);
+
+    setup_app(
+        &app,
+        &tmp.path().join("agent-ai-shim.exe"),
+        18080,
+        &backup_dir,
+    )
+    .unwrap();
+
+    let after_setup: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(after_setup["http.proxy"], "http://127.0.0.1:18080");
+    assert_eq!(
+        after_setup["terminal.integrated.cwd"],
+        r"C:\Users\Пользователь\Проекты"
+    );
+    assert_eq!(after_setup["editor.fontSize"], 15);
+
+    rollback_app(&app, &backup_dir).unwrap();
+    let restored: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert!(restored.get("http.proxy").is_none());
+    assert_eq!(
+        restored["terminal.integrated.cwd"],
+        r"C:\Users\Пользователь\Проекты"
+    );
+    assert_eq!(restored["editor.fontSize"], 15);
 }
 
 #[test]
@@ -162,7 +204,11 @@ fn verify_and_repair_detects_and_fixes_settings_drift() {
     assert!(ok_report.ok);
 
     // Drift port
-    std::fs::write(&settings, r#"{"editor.fontSize": 14, "http.proxy": "http://127.0.0.1:9999"}"#).unwrap();
+    std::fs::write(
+        &settings,
+        r#"{"editor.fontSize": 14, "http.proxy": "http://127.0.0.1:9999"}"#,
+    )
+    .unwrap();
     let drift_report = verify_and_repair_app(&app, &shim_exe, 18080, &backup_dir, false).unwrap();
     assert!(!drift_report.ok);
     assert!(!drift_report.drifted_items.is_empty());
@@ -306,13 +352,22 @@ fn launcher_builds_proxy_env_chromium_flag_and_cmd_wrapper() {
             "--new-window".to_string()
         ]
     );
-    assert_eq!(spec.env.get("HTTP_PROXY").map(String::as_str), Some("http://127.0.0.1:18080"));
-    assert_eq!(spec.env.get("https_proxy").map(String::as_str), Some("http://127.0.0.1:18080"));
+    assert_eq!(
+        spec.env.get("HTTP_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:18080")
+    );
+    assert_eq!(
+        spec.env.get("https_proxy").map(String::as_str),
+        Some("http://127.0.0.1:18080")
+    );
     assert_eq!(
         spec.env.get("NO_PROXY").map(String::as_str),
         Some("localhost,127.0.0.1,::1")
     );
-    assert_eq!(spec.env.get("NODE_USE_ENV_PROXY").map(String::as_str), Some("1"));
+    assert_eq!(
+        spec.env.get("NODE_USE_ENV_PROXY").map(String::as_str),
+        Some("1")
+    );
 
     let cli_app = AppEntry {
         id: "codex-cli".to_string(),

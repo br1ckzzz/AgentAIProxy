@@ -31,12 +31,7 @@ const PROXY_ENV_VARS: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
 /// `http://127.0.0.1:<port>/proxy.pac` and marks ownership so `disable_owned_pac` never
 /// removes third-party/corporate PAC configurations.
 pub fn enable_selective_pac(port: u16) -> Result<()> {
-    enable_selective_pac_at(
-        INTERNET_SETTINGS_SUBKEY,
-        OWNERSHIP_STATE_SUBKEY,
-        port,
-        true,
-    )
+    enable_selective_pac_at(INTERNET_SETTINGS_SUBKEY, OWNERSHIP_STATE_SUBKEY, port, true)
 }
 
 /// Disables `AutoConfigURL` ONLY if it is currently owned by `AgentAIProxy`.

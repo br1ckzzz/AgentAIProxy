@@ -39,10 +39,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_cli_args(&args) {
         Ok(ShimCommand::Launch { app_id, args }) => match run_launch(&app_id, &args) {
-            Ok(code) => {
-                let byte = u8::try_from(code.clamp(0, 255)).unwrap_or(1);
-                ExitCode::from(byte)
-            }
+            Ok(code) => ExitCode::from(map_child_exit_code(code)),
             Err(err) => {
                 eprintln!("agent-ai-shim launch error: {err}");
                 ExitCode::from(1)
@@ -66,6 +63,16 @@ fn main() -> ExitCode {
             );
             ExitCode::from(2)
         }
+    }
+}
+
+fn map_child_exit_code(code: i32) -> u8 {
+    if code == 0 {
+        0
+    } else if (1..=255).contains(&code) {
+        code as u8
+    } else {
+        1
     }
 }
 
@@ -337,11 +344,7 @@ fn copy_and_sync(src: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_relative_files(
-    base: &Path,
-    rel: &Path,
-    out: &mut Vec<PathBuf>,
-) -> Result<(), String> {
+fn collect_relative_files(base: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let current = base.join(rel);
     let entries = std::fs::read_dir(&current)
         .map_err(|e| format!("failed reading `{}`: {e}", current.display()))?;
@@ -423,7 +426,9 @@ mod tests {
             }
         );
 
-        assert!(parse_cli_args(&["--apply-update".into(), "a".into(), "b".into(), "0".into()]).is_err());
+        assert!(
+            parse_cli_args(&["--apply-update".into(), "a".into(), "b".into(), "0".into()]).is_err()
+        );
         assert!(parse_cli_args(&["--unknown".into()]).is_err());
     }
 
@@ -461,5 +466,17 @@ mod tests {
             std::fs::read(install.join("sub").join("helper.dll")).unwrap(),
             b"new-helper"
         );
+    }
+
+    #[test]
+    fn map_child_exit_code_never_clamps_negative_to_zero() {
+        assert_eq!(map_child_exit_code(0), 0);
+        assert_eq!(map_child_exit_code(1), 1);
+        assert_eq!(map_child_exit_code(42), 42);
+        assert_eq!(map_child_exit_code(255), 255);
+        assert_eq!(map_child_exit_code(-1), 1);
+        assert_eq!(map_child_exit_code(-1073741510), 1);
+        assert_eq!(map_child_exit_code(256), 1);
+        assert_eq!(map_child_exit_code(i32::MIN), 1);
     }
 }

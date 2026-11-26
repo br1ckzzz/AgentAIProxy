@@ -145,21 +145,19 @@ fn teardown_elevated_helper(pid: u32, actions: &mut Vec<String>, errors: &mut Ve
     };
 
     rt.block_on(async move {
-        let client = match tokio::time::timeout(
-            ELEVATED_IPC_TIMEOUT,
-            ElevatedClient::connect_existing(pid),
-        )
-        .await
-        {
-            Ok(Ok(c)) => c,
-            Ok(Err(_)) => return,
-            Err(_) => {
-                errors.push(format!(
-                    "Timed out connecting to elevated helper pipe for PID {pid}"
-                ));
-                return;
-            }
-        };
+        let client =
+            match tokio::time::timeout(ELEVATED_IPC_TIMEOUT, ElevatedClient::connect_existing(pid))
+                .await
+            {
+                Ok(Ok(c)) => c,
+                Ok(Err(_)) => return,
+                Err(_) => {
+                    errors.push(format!(
+                        "Timed out connecting to elevated helper pipe for PID {pid}"
+                    ));
+                    return;
+                }
+            };
 
         for (label, req) in [
             ("DisableSessionNrpt", HelperRequest::DisableSessionNrpt),

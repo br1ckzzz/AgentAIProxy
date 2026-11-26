@@ -70,11 +70,7 @@ pub fn scan_installed_apps_in(
     let mut seen_ids = HashSet::new();
 
     // 1. Electron / Chromium AI editors & desktop clients
-    push_unique(
-        &mut entries,
-        &mut seen_ids,
-        scan_google_antigravity(roots),
-    );
+    push_unique(&mut entries, &mut seen_ids, scan_google_antigravity(roots));
     push_unique(&mut entries, &mut seen_ids, scan_antigravity_ide(roots));
     push_unique(&mut entries, &mut seen_ids, scan_cursor(roots));
     push_unique(&mut entries, &mut seen_ids, scan_vscode(roots));
@@ -131,16 +127,30 @@ fn scan_google_antigravity(roots: &ScanRoots) -> AppEntry {
     let exe_path = first_existing_file(&candidate_paths(
         roots,
         &[
-            (RootKind::LocalAppData, r"Programs\Google Antigravity\Antigravity.exe"),
-            (RootKind::LocalAppData, r"Google\Antigravity\Antigravity.exe"),
-            (RootKind::ProgramFiles, r"Google\Antigravity\Antigravity.exe"),
-            (RootKind::ProgramFiles, r"Google Antigravity\Antigravity.exe"),
+            (
+                RootKind::LocalAppData,
+                r"Programs\Google Antigravity\Antigravity.exe",
+            ),
+            (
+                RootKind::LocalAppData,
+                r"Google\Antigravity\Antigravity.exe",
+            ),
+            (
+                RootKind::ProgramFiles,
+                r"Google\Antigravity\Antigravity.exe",
+            ),
+            (
+                RootKind::ProgramFiles,
+                r"Google Antigravity\Antigravity.exe",
+            ),
         ],
     ));
-    let config_path = roots
-        .appdata
-        .as_ref()
-        .map(|d| d.join("Google").join("Antigravity").join("User").join("settings.json"));
+    let config_path = roots.appdata.as_ref().map(|d| {
+        d.join("Google")
+            .join("Antigravity")
+            .join("User")
+            .join("settings.json")
+    });
     let installed = exe_path.is_some() || config_path.as_ref().is_some_and(|p| p.is_file());
     let id = "google-antigravity".to_string();
     let configured = is_configured_in_backups(roots, &id);
@@ -163,7 +173,10 @@ fn scan_antigravity_ide(roots: &ScanRoots) -> AppEntry {
     let exe_path = first_existing_file(&candidate_paths(
         roots,
         &[
-            (RootKind::LocalAppData, r"Programs\Antigravity\Antigravity.exe"),
+            (
+                RootKind::LocalAppData,
+                r"Programs\Antigravity\Antigravity.exe",
+            ),
             (RootKind::ProgramFiles, r"Antigravity\Antigravity.exe"),
         ],
     ));
@@ -224,7 +237,10 @@ fn scan_vscode(roots: &ScanRoots) -> AppEntry {
     let exe_path = first_existing_file(&candidate_paths(
         roots,
         &[
-            (RootKind::LocalAppData, r"Programs\Microsoft VS Code\Code.exe"),
+            (
+                RootKind::LocalAppData,
+                r"Programs\Microsoft VS Code\Code.exe",
+            ),
             (RootKind::ProgramFiles, r"Microsoft VS Code\Code.exe"),
             (RootKind::ProgramFilesX86, r"Microsoft VS Code\Code.exe"),
         ],
@@ -315,9 +331,7 @@ fn scan_codex_desktop(roots: &ScanRoots, query_msix: bool) -> AppEntry {
     let mut exe_path: Option<PathBuf> = None;
     let mut installed = false;
 
-    if query_msix
-        && let Some(pkg_root) = query_msix_package_path(CODEX_MSIX_PACKAGE_FAMILY)
-    {
+    if query_msix && let Some(pkg_root) = query_msix_package_path(CODEX_MSIX_PACKAGE_FAMILY) {
         installed = true;
         let manifest_path = pkg_root.join("AppxManifest.xml");
         if let Ok(xml) = std::fs::read_to_string(&manifest_path) {
@@ -383,7 +397,10 @@ fn scan_claude_desktop(roots: &ScanRoots) -> AppEntry {
         roots,
         &[
             (RootKind::LocalAppData, r"AnthropicClaude\claude.exe"),
-            (RootKind::LocalAppData, r"Programs\claude-desktop\Claude.exe"),
+            (
+                RootKind::LocalAppData,
+                r"Programs\claude-desktop\Claude.exe",
+            ),
             (RootKind::LocalAppData, r"Programs\Claude\Claude.exe"),
             (RootKind::ProgramFiles, r"Claude\Claude.exe"),
         ],
@@ -553,7 +570,13 @@ fn scan_git(roots: &ScanRoots) -> AppEntry {
         candidates.push(pf86.join("Git").join("cmd").join("git.exe"));
     }
     if let Some(local) = &roots.local_appdata {
-        candidates.push(local.join("Programs").join("Git").join("cmd").join("git.exe"));
+        candidates.push(
+            local
+                .join("Programs")
+                .join("Git")
+                .join("cmd")
+                .join("git.exe"),
+        );
     }
     let exe_path = first_existing_file(&candidates);
     let installed = exe_path.is_some();
@@ -746,8 +769,7 @@ fn find_attr_in_tag(tag_body: &str, attr_name: &str) -> Option<String> {
     let mut idx = 0usize;
     while let Some(pos) = tag_body[idx..].find(&pattern) {
         let abs = idx + pos;
-        let prev_ok = abs == 0
-            || tag_body.as_bytes()[abs - 1].is_ascii_whitespace();
+        let prev_ok = abs == 0 || tag_body.as_bytes()[abs - 1].is_ascii_whitespace();
         let after = &tag_body[abs + pattern.len()..];
         let trimmed = after.trim_start();
         if prev_ok && let Some(quote) = trimmed.chars().next().filter(|&c| c == '"' || c == '\'') {
@@ -875,7 +897,8 @@ fn query_msix_package_path(package_family_name: &str) -> Option<PathBuf> {
     let mut path_len: u32 = 0;
     // SAFETY: `first_name_ptr` points into `buffer` (alive and NUL-terminated); probing required
     // `path_len` with null destination buffer.
-    let path_probe = unsafe { GetPackagePathByFullName(first_name_ptr, &raw mut path_len, null_mut()) };
+    let path_probe =
+        unsafe { GetPackagePathByFullName(first_name_ptr, &raw mut path_len, null_mut()) };
     if (path_probe != ERROR_INSUFFICIENT_BUFFER && path_probe != ERROR_SUCCESS) || path_len == 0 {
         return None;
     }
