@@ -36,6 +36,17 @@ pub async fn probe_userspace_strategies(
     ip: IpAddr,
     timeout: Duration,
 ) -> DpiProbeReport {
+    probe_userspace_strategies_on_port(host, ip, 443, timeout).await
+}
+
+/// Concurrently tests userspace DPI desync strategies against `ip:port` with TLS SNI `host`
+/// and selects the fastest working strategy.
+pub async fn probe_userspace_strategies_on_port(
+    host: &str,
+    ip: IpAddr,
+    port: u16,
+    timeout: Duration,
+) -> DpiProbeReport {
     let candidates = vec![
         (DpiStrategy::Off, "Off (Direct)".to_string()),
         (DpiStrategy::TlsRecordSplit, "TLS Record Split".to_string()),
@@ -54,7 +65,7 @@ pub async fn probe_userspace_strategies(
     for (idx, (strategy, label)) in candidates.into_iter().enumerate() {
         let host = host.to_string();
         set.spawn(async move {
-            let res = probe_one(&host, ip, strategy, label, timeout).await;
+            let res = probe_one(&host, ip, port, strategy, label, timeout).await;
             (idx, res)
         });
     }
@@ -85,13 +96,14 @@ pub async fn probe_userspace_strategies(
 async fn probe_one(
     host: &str,
     ip: IpAddr,
+    port: u16,
     strategy: DpiStrategy,
     label: String,
     timeout: Duration,
 ) -> DpiStrategyProbeResult {
     let start = Instant::now();
     let res = tokio::time::timeout(timeout, async {
-        let tcp = TcpStream::connect(SocketAddr::new(ip, 443)).await?;
+        let tcp = TcpStream::connect(SocketAddr::new(ip, port)).await?;
         let _ = tcp.set_nodelay(true);
         let wrapped = DpiDesyncStream::new(tcp, strategy.clone());
         let cfg =

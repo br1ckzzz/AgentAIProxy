@@ -369,11 +369,9 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
     Ok(())
 }
 
-async fn handle_socks5_client(mut client: TcpStream, state: &BridgeState) -> Result<()> {
+async fn read_socks5_handshake(client: &mut TcpStream) -> Result<(u8, String, u16)> {
     let mut greet = [0u8; 2];
-    tokio::time::timeout(HEADER_READ_TIMEOUT, client.read_exact(&mut greet))
-        .await
-        .map_err(|_| NetError::Timeout)??;
+    client.read_exact(&mut greet).await?;
     if greet[0] != 0x05 {
         return Err(NetError::SocksError("expected SOCKS5 greeting".to_string()));
     }
@@ -430,6 +428,14 @@ async fn handle_socks5_client(mut client: TcpStream, state: &BridgeState) -> Res
     let mut port_buf = [0u8; 2];
     client.read_exact(&mut port_buf).await?;
     let dest_port = u16::from_be_bytes(port_buf);
+    Ok((cmd, dest_host, dest_port))
+}
+
+async fn handle_socks5_client(mut client: TcpStream, state: &BridgeState) -> Result<()> {
+    let (cmd, dest_host, dest_port) =
+        tokio::time::timeout(HEADER_READ_TIMEOUT, read_socks5_handshake(&mut client))
+            .await
+            .map_err(|_| NetError::Timeout)??;
 
     if cmd != 0x01 {
         let _ = client

@@ -2,16 +2,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use agent_ai_proxy_core::dpi::TlsClientHelloInspector;
 use agent_ai_proxy_core::{DomainRule, DpiStrategy, LogRingBuffer, RoutingConfig};
 use agent_ai_proxy_net_engine::NetError;
 use agent_ai_proxy_net_engine::bridge::{AsyncDomainLookup, LocalProxyBridge};
+use agent_ai_proxy_net_engine::dpi_probe::{
+    probe_userspace_strategies, probe_userspace_strategies_on_port,
+};
 use agent_ai_proxy_net_engine::pac::generate_pac;
 use agent_ai_proxy_net_engine::upstream::{ProxyCredentials, UpstreamTarget, dial_upstream};
+use rustls::pki_types::PrivateKeyDer;
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
 
 async fn spawn_echo_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -450,4 +456,338 @@ async fn dial_upstream_rejects_crlf_and_bridge_blocks_updaters_and_supports_smar
 
     bridge.swap_dpi(DpiStrategy::TlsRecordSplit);
     bridge.shutdown();
+}
+
+#[tokio::test]
+async fn plain_http_forwarding_socks4_socks5_credentials_redaction_and_tls_dialers() {
+    // 1. ProxyCredentials Debug redaction + SOCKS4 NUL user_id rejection
+    let creds = ProxyCredentials {
+        username: "alice".to_string(),
+        password: "super-secret-password".to_string(),
+    };
+    let debug_str = format!("{creds:?}");
+    assert!(debug_str.contains("alice"));
+    assert!(debug_str.contains("[REDACTED]"));
+    assert!(!debug_str.contains("super-secret-password"));
+
+    let nul_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nul_port = nul_listener.local_addr().unwrap().port();
+    let nul_err = dial_upstream(
+        &UpstreamTarget::Socks4 {
+            host: "127.0.0.1".to_string(),
+            port: nul_port,
+            user_id: Some("bad\0user".to_string()),
+        },
+        "127.0.0.1",
+        80,
+        &DpiStrategy::Off,
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(matches!(nul_err, Err(NetError::InvalidTarget(_))));
+    drop(nul_listener);
+
+    let echo_port = spawn_echo_server().await;
+
+    // 2. Plain HTTP GET http://... forwarding through LocalProxyBridge (direct localhost bypass)
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = origin_listener.accept().await {
+            let mut req = Vec::new();
+            let mut b = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                if s.read_exact(&mut b).await.is_err() {
+                    return;
+                }
+                req.push(b[0]);
+            }
+            let req_str = String::from_utf8_lossy(&req);
+            assert!(req_str.starts_with("GET /v1/models?x=1 HTTP/1.1\r\n"));
+            assert!(!req_str.to_ascii_lowercase().contains("proxy-connection"));
+            assert!(!req_str.to_ascii_lowercase().contains("proxy-authorization"));
+            let body = b"models-ok";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+            s.write_all(body).await.unwrap();
+        }
+    });
+
+    let bridge = LocalProxyBridge::start(
+        0,
+        None,
+        UpstreamTarget::Direct,
+        Arc::new(RwLock::new(RoutingConfig::default())),
+        DpiStrategy::Off,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut http_client = TcpStream::connect(("127.0.0.1", bridge.bound_port()))
+        .await
+        .unwrap();
+    http_client
+        .write_all(
+            format!(
+                "GET http://127.0.0.1:{origin_port}/v1/models?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic YWJj\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut http_resp = String::new();
+    http_client.read_to_string(&mut http_resp).await.unwrap();
+    assert!(http_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(http_resp.ends_with("models-ok"));
+    bridge.shutdown();
+
+    // 3. Socks4 (local resolution) and Socks5 (local resolution) upstream handshakes
+    let s4_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s4_port = s4_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = s4_listener.accept().await {
+            let mut buf = [0u8; 32];
+            let n = s.read(&mut buf).await.unwrap();
+            assert_eq!(buf[0], 0x04);
+            assert_eq!(buf[1], 0x01);
+            assert_eq!(&buf[4..8], &[127, 0, 0, 1]);
+            assert!(buf[8..n].starts_with(b"u4\0"));
+            let mut up = TcpStream::connect(("127.0.0.1", echo_port)).await.unwrap();
+            s.write_all(&[0x00, 0x5a, 0, 0, 127, 0, 0, 1])
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+        }
+    });
+    let mut s4 = dial_upstream(
+        &UpstreamTarget::Socks4 {
+            host: "127.0.0.1".to_string(),
+            port: s4_port,
+            user_id: Some("u4".to_string()),
+        },
+        "localhost",
+        echo_port,
+        &DpiStrategy::Off,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    s4.write_all(b"s4-local").await.unwrap();
+    let mut s4_buf = [0u8; 8];
+    s4.read_exact(&mut s4_buf).await.unwrap();
+    assert_eq!(&s4_buf, b"s4-local");
+
+    let s5_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s5_port = s5_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = s5_listener.accept().await {
+            let mut g = [0u8; 3];
+            s.read_exact(&mut g).await.unwrap();
+            assert_eq!(g, [0x05, 0x01, 0x00]);
+            s.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            // Local resolution must send ATYP 0x01 (IPv4) or 0x04 (IPv6), never 0x03 (domain)
+            assert!(req[3] == 0x01 || req[3] == 0x04);
+            let mut up = TcpStream::connect(("127.0.0.1", echo_port)).await.unwrap();
+            s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+        }
+    });
+    let mut s5 = dial_upstream(
+        &UpstreamTarget::Socks5 {
+            host: "127.0.0.1".to_string(),
+            port: s5_port,
+            auth: None,
+        },
+        "127.0.0.1",
+        echo_port,
+        &DpiStrategy::Off,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    s5.write_all(b"s5-local").await.unwrap();
+    let mut s5_buf = [0u8; 8];
+    s5.read_exact(&mut s5_buf).await.unwrap();
+    assert_eq!(&s5_buf, b"s5-local");
+
+    // 4. Https and Socks5s TLS dialer handshakes against loopback TlsAcceptor
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_der = certified.cert.der().clone();
+    let key_der = PrivateKeyDer::Pkcs8(certified.key_pair.serialize_der().into());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+    // Https CONNECT over TLS
+    let https_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let https_port = https_listener.local_addr().unwrap().port();
+    let https_acceptor = acceptor.clone();
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = https_listener.accept().await
+            && let Ok(mut tls) = https_acceptor.accept(tcp).await
+        {
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if tls.read_exact(&mut b).await.is_err() {
+                    return;
+                }
+                head.push(b[0]);
+            }
+            assert!(String::from_utf8_lossy(&head).starts_with("CONNECT api.openai.com:"));
+            tls.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let mut up = TcpStream::connect(("127.0.0.1", echo_port)).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut tls, &mut up).await;
+        }
+    });
+    let mut https_stream = dial_upstream(
+        &UpstreamTarget::Https {
+            host: "127.0.0.1".to_string(),
+            port: https_port,
+            sni: Some("localhost".to_string()),
+            auth: None,
+            allow_insecure: true,
+        },
+        "api.openai.com",
+        echo_port,
+        &DpiStrategy::TlsRecordSplit,
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    https_stream.write_all(b"https-tls-ok").await.unwrap();
+    let mut https_echo = [0u8; 12];
+    https_stream.read_exact(&mut https_echo).await.unwrap();
+    assert_eq!(&https_echo, b"https-tls-ok");
+
+    // Socks5s (SOCKS5 inside TLS)
+    let s5s_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s5s_port = s5s_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = s5s_listener.accept().await
+            && let Ok(mut tls) = acceptor.accept(tcp).await
+        {
+            let mut g = [0u8; 3];
+            tls.read_exact(&mut g).await.unwrap();
+            assert_eq!(g, [0x05, 0x01, 0x00]);
+            tls.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut req_head = [0u8; 4];
+            tls.read_exact(&mut req_head).await.unwrap();
+            assert_eq!(req_head[3], 0x03);
+            let mut dlen = [0u8; 1];
+            tls.read_exact(&mut dlen).await.unwrap();
+            let mut rest = vec![0u8; dlen[0] as usize + 2];
+            tls.read_exact(&mut rest).await.unwrap();
+            let mut up = TcpStream::connect(("127.0.0.1", echo_port)).await.unwrap();
+            tls.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut tls, &mut up).await;
+        }
+    });
+    let mut s5s_stream = dial_upstream(
+        &UpstreamTarget::Socks5s {
+            host: "127.0.0.1".to_string(),
+            port: s5s_port,
+            sni: Some("localhost".to_string()),
+            auth: None,
+            allow_insecure: true,
+        },
+        "api.openai.com",
+        echo_port,
+        &DpiStrategy::Off,
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    s5s_stream.write_all(b"socks5s-ok").await.unwrap();
+    let mut s5s_echo = [0u8; 10];
+    s5s_stream.read_exact(&mut s5s_echo).await.unwrap();
+    assert_eq!(&s5s_echo, b"socks5s-ok");
+
+    // 5. dpi_probe::probe_userspace_strategies_on_port & probe_userspace_strategies against loopback
+    let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe_port = probe_listener.local_addr().unwrap().port();
+    let sni_hits = Arc::new(AtomicUsize::new(0));
+    let sni_hits_clone = sni_hits.clone();
+    tokio::spawn(async move {
+        for _ in 0..5 {
+            if let Ok((mut s, _)) = probe_listener.accept().await {
+                let hits = sni_hits_clone.clone();
+                tokio::spawn(async move {
+                    // Read initial TLS ClientHello bytes (possibly split across records/TCP writes)
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    while let Ok(Ok(n)) =
+                        tokio::time::timeout(Duration::from_millis(150), s.read(&mut tmp)).await
+                    {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.len() >= 64 {
+                            // Reassemble handshake payload if split across multiple TLS records
+                            let mut payload = Vec::new();
+                            let mut pos = 0usize;
+                            while pos + 5 <= buf.len() && buf[pos] == 0x16 {
+                                let rlen =
+                                    u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]) as usize;
+                                if pos + 5 + rlen > buf.len() {
+                                    break;
+                                }
+                                payload.extend_from_slice(&buf[pos + 5..pos + 5 + rlen]);
+                                pos += 5 + rlen;
+                            }
+                            if !payload.is_empty() {
+                                let mut single = vec![0x16, 0x03, 0x01];
+                                single.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                                single.extend_from_slice(&payload);
+                                if let Some(loc) = TlsClientHelloInspector::find_sni(&single)
+                                    && loc.host == "api.openai.com"
+                                {
+                                    hits.fetch_add(1, Ordering::SeqCst);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    let report = probe_userspace_strategies_on_port(
+        "api.openai.com",
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        probe_port,
+        Duration::from_millis(400),
+    )
+    .await;
+    assert_eq!(report.results.len(), 5);
+    assert_eq!(sni_hits.load(Ordering::SeqCst), 5);
+
+    let default_port_report = probe_userspace_strategies(
+        "api.openai.com",
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        Duration::from_millis(200),
+    )
+    .await;
+    assert_eq!(default_port_report.results.len(), 5);
 }

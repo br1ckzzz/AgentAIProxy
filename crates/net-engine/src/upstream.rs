@@ -25,10 +25,19 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncReadWrite for T {}
 
 pub type BoxedStream = Box<dyn AsyncReadWrite>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProxyCredentials {
     pub username: String,
     pub password: String,
+}
+
+impl std::fmt::Debug for ProxyCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyCredentials")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,6 +419,11 @@ async fn socks4_handshake<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     allow_4a: bool,
 ) -> Result<BoxedStream> {
     let user = user_id.unwrap_or("");
+    if user.as_bytes().contains(&0) {
+        return Err(NetError::InvalidTarget(
+            "invalid SOCKS4 user_id: contains NUL byte".to_string(),
+        ));
+    }
     let bare_host = dest_host.trim_matches(['[', ']']);
 
     let mut req = Vec::with_capacity(16 + user.len() + bare_host.len());
