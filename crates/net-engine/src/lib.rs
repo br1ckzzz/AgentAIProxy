@@ -4,6 +4,9 @@ pub mod bridge;
 pub mod dpi_probe;
 pub mod pac;
 pub mod upstream;
+pub mod xray_config;
+pub mod xray_supervisor;
+pub mod xray_uri;
 
 use thiserror::Error;
 
@@ -11,6 +14,12 @@ use thiserror::Error;
 pub enum NetError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("Core error: {0}")]
+    Core(#[from] agent_ai_proxy_core::CoreError),
+
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
 
     #[error("Connection timed out")]
     Timeout,
@@ -29,6 +38,9 @@ pub enum NetError {
 
     #[error("TLS error: {0}")]
     TlsError(String),
+
+    #[error("Xray sidecar error: {0}")]
+    Xray(String),
 }
 
 pub type Result<T> = std::result::Result<T, NetError>;

@@ -85,6 +85,9 @@ pub enum UpstreamTarget {
     SmartDnsDirect {
         resolved_ips: Vec<IpAddr>,
     },
+    Xray {
+        socks_port: u16,
+    },
 }
 
 /// Dials `dest_host:dest_port` through `target` using `dpi` desync where applicable.
@@ -189,6 +192,15 @@ async fn dial_upstream_inner(
             let tls_host = sni.as_deref().unwrap_or(host);
             let tls = connect_tls(wrapped, tls_host, *allow_insecure).await?;
             socks5_handshake(tls, dest_host, dest_port, auth.as_ref(), true).await
+        }
+        UpstreamTarget::Xray { socks_port } => {
+            if *socks_port == 0 {
+                return Err(NetError::InvalidTarget(
+                    "Xray SOCKS port must be non-zero".to_string(),
+                ));
+            }
+            let stream = connect_tcp_host("127.0.0.1", *socks_port).await?;
+            socks5_handshake(stream, dest_host, dest_port, None, true).await
         }
     }
 }

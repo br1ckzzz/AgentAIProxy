@@ -19,4 +19,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 rcgen = "0.13"
+tempfile.workspace = true
 tokio = { version = "1.43", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
