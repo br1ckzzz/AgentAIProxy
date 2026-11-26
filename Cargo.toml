@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/net-engine",
     "crates/dns-engine",
+    "crates/wintun-engine",
 ]
 
 [workspace.package]

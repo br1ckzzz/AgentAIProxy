@@ -1,0 +1,216 @@
+use std::mem::size_of;
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::ptr::null_mut;
+
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetBestInterface, GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+    TCP_TABLE_OWNER_PID_ALL,
+};
+use windows_sys::Win32::Networking::WinSock::{
+    AF_INET, IP_UNICAST_IF, IPPROTO_IP, SOCKET, setsockopt,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+
+use crate::{Result, WintunError};
+
+/// Bounded upper limit for `GetExtendedTcpTable` buffer allocation (16 MiB).
+const MAX_TCP_TABLE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IMAGE_PATH_CHARS: usize = 1024;
+
+/// Resolves the owning executable basename (e.g. `"claude.exe"`) for an IPv4 TCP connection
+/// via `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` and `QueryFullProcessImageNameW`.
+pub fn resolve_tcp_v4_owner_exe(
+    local_ip: Ipv4Addr,
+    local_port: u16,
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+) -> Option<String> {
+    let pid = find_tcp_v4_owner_pid(local_ip, local_port, remote_ip, remote_port)?;
+    if pid == 0 || pid == 4 {
+        return None;
+    }
+    query_process_exe_name(pid)
+}
+
+/// Binds an unbound IPv4 WinSock `SOCKET` to the best physical network interface for `remote_ip`
+/// using `GetBestInterface` + `setsockopt(IPPROTO_IP, IP_UNICAST_IF)` so bypass traffic never
+/// loops back through the Wintun adapter.
+pub fn bind_ipv4_socket_to_physical_nic(
+    raw_socket: u64,
+    remote_ip: Ipv4Addr,
+    exclude_if_index: Option<u32>,
+) -> Result<()> {
+    let mut if_index = get_best_interface_v4(remote_ip)?;
+    if Some(if_index) == exclude_if_index || if_index == 0 {
+        // Fallback to a public non-Fake-IP destination to locate the default physical NIC.
+        if_index = get_best_interface_v4(Ipv4Addr::new(1, 1, 1, 1))?;
+    }
+    if if_index == 0 || Some(if_index) == exclude_if_index {
+        return Ok(());
+    }
+    set_ipv4_unicast_if(raw_socket, if_index)
+}
+
+#[allow(unsafe_code)]
+fn find_tcp_v4_owner_pid(
+    local_ip: Ipv4Addr,
+    local_port: u16,
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+) -> Option<u32> {
+    let mut size: u32 = 0;
+    // SAFETY: Probing required buffer size with null pointer and `size = 0`.
+    let probe = unsafe {
+        GetExtendedTcpTable(
+            null_mut(),
+            &raw mut size,
+            0,
+            u32::from(AF_INET),
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if probe != ERROR_INSUFFICIENT_BUFFER && probe != NO_ERROR {
+        return None;
+    }
+
+    let mut fallback_pid: Option<u32> = None;
+
+    for _ in 0..4 {
+        let cap_bytes =
+            (size as usize).clamp(size_of::<MIB_TCPTABLE_OWNER_PID>(), MAX_TCP_TABLE_BYTES);
+        let word_len = cap_bytes.div_ceil(size_of::<u64>());
+        let mut buf: Vec<u64> = vec![0; word_len];
+        let mut actual_size = u32::try_from(buf.len() * size_of::<u64>()).ok()?;
+
+        // SAFETY: `buf` is 8-byte aligned and sized to `actual_size` bytes.
+        let status = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &raw mut actual_size,
+                0,
+                u32::from(AF_INET),
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+
+        if status == ERROR_INSUFFICIENT_BUFFER {
+            size = actual_size.max(size.saturating_mul(2));
+            if (size as usize) > MAX_TCP_TABLE_BYTES {
+                return None;
+            }
+            continue;
+        }
+        if status != NO_ERROR {
+            return None;
+        }
+
+        let total_bytes = (actual_size as usize).min(buf.len() * size_of::<u64>());
+        let header_size = size_of::<u32>();
+        if total_bytes < header_size {
+            return None;
+        }
+
+        // SAFETY: `buf` holds a valid `MIB_TCPTABLE_OWNER_PID` header followed by `dwNumEntries` rows.
+        let table = unsafe { &*(buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>()) };
+        let max_rows =
+            (total_bytes.saturating_sub(size_of::<u32>())) / size_of::<MIB_TCPROW_OWNER_PID>();
+        let count = (table.dwNumEntries as usize).min(max_rows);
+        let rows_ptr = (&raw const table.table).cast::<MIB_TCPROW_OWNER_PID>();
+
+        // SAFETY: `count <= max_rows`, so every `rows_ptr.add(i)` lies strictly inside `buf`.
+        let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
+
+        for row in rows {
+            let row_local_ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+            let row_local_port = u16::from_be((row.dwLocalPort & 0xffff) as u16);
+            let row_remote_ip = Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes());
+            let row_remote_port = u16::from_be((row.dwRemotePort & 0xffff) as u16);
+
+            if row_local_port == local_port
+                && row_remote_ip == remote_ip
+                && row_remote_port == remote_port
+            {
+                if row_local_ip == local_ip {
+                    return Some(row.dwOwningPid);
+                }
+                if row_local_ip == Ipv4Addr::UNSPECIFIED && fallback_pid.is_none() {
+                    fallback_pid = Some(row.dwOwningPid);
+                }
+            }
+        }
+        return fallback_pid;
+    }
+
+    fallback_pid
+}
+
+#[allow(unsafe_code)]
+fn query_process_exe_name(pid: u32) -> Option<String> {
+    // SAFETY: `OpenProcess` requests read-only `PROCESS_QUERY_LIMITED_INFORMATION` and closes `handle`.
+    let handle: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+
+    let mut buf = vec![0u16; MAX_IMAGE_PATH_CHARS];
+    let mut len = u32::try_from(buf.len()).unwrap_or(1024);
+    // SAFETY: `handle` is an open process handle and `buf` holds `len` UTF-16 code units.
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &raw mut len) };
+    // SAFETY: `handle` is always closed once before returning.
+    unsafe {
+        CloseHandle(handle);
+    }
+
+    if ok == 0 || len == 0 {
+        return None;
+    }
+
+    let valid_len = (len as usize).min(buf.len());
+    let full_path = String::from_utf16_lossy(&buf[..valid_len]);
+    Path::new(&full_path)
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+}
+
+#[allow(unsafe_code)]
+fn get_best_interface_v4(dest_ip: Ipv4Addr) -> Result<u32> {
+    let mut if_index: u32 = 0;
+    let addr = u32::from_ne_bytes(dest_ip.octets());
+    // SAFETY: `if_index` is a valid stack-allocated `u32` out parameter.
+    let status = unsafe { GetBestInterface(addr, &raw mut if_index) };
+    if status != NO_ERROR {
+        return Err(WintunError::Win32 {
+            op: "GetBestInterface",
+            code: status,
+        });
+    }
+    Ok(if_index)
+}
+
+#[allow(unsafe_code)]
+fn set_ipv4_unicast_if(raw_socket: u64, if_index: u32) -> Result<()> {
+    // Windows `IP_UNICAST_IF` expects the IPv4 interface index in network byte order (`htonl`).
+    let if_be = if_index.to_be_bytes();
+    // SAFETY: `raw_socket` is an active WinSock IPv4 `SOCKET` and `if_be` is a 4-byte stack buffer.
+    let rc = unsafe {
+        setsockopt(
+            raw_socket as SOCKET,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            if_be.as_ptr(),
+            4,
+        )
+    };
+    if rc != 0 {
+        return Err(WintunError::Route(format!(
+            "setsockopt(IP_UNICAST_IF={if_index}) failed with status {rc}"
+        )));
+    }
+    Ok(())
+}

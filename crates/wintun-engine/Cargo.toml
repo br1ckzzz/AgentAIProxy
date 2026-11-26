@@ -1,0 +1,26 @@
+[package]
+name = "agent-ai-proxy-wintun-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+agent-ai-proxy-core = { path = "../core" }
+agent-ai-proxy-dns-engine = { path = "../dns-engine" }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
+thiserror.workspace = true
+tokio = { version = "1.43", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tracing.workspace = true
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { version = "1.43", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
