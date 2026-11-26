@@ -1,0 +1,183 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use agent_ai_proxy_elevated_helper::{ElevatedClient, HelperRequest};
+use serde::{Deserialize, Serialize};
+
+use crate::{AppEntry, rollback_app, windows_pac};
+
+const ELEVATED_IPC_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Options controlling offline internet recovery.
+#[derive(Debug, Clone)]
+pub struct RecoveryOptions {
+    pub dry_run: bool,
+    pub gui_pid: Option<u32>,
+    pub backup_dir: PathBuf,
+    pub app_entries: Vec<AppEntry>,
+}
+
+/// Result summary returned by `recover_internet`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryReport {
+    pub dry_run: bool,
+    pub succeeded: bool,
+    pub actions: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Performs offline recovery to restore normal internet connectivity:
+/// - Disables AgentAIProxy-owned Windows selective PAC (`AutoConfigURL`)
+/// - Clears AgentAIProxy-owned `HKCU\Environment` proxy variables
+/// - Tears down any running resident `elevated-helper` (NRPT / Wintun / Winws)
+/// - Rolls back configured app settings/shims/shortcuts from SHA-256 verified backups
+///
+/// When `opts.dry_run` is `true`, NO OS, registry, process, or filesystem state is mutated.
+pub fn recover_internet(opts: RecoveryOptions) -> RecoveryReport {
+    let mut actions = Vec::new();
+    let mut errors = Vec::new();
+
+    if opts.dry_run {
+        match windows_pac::active_owned_pac() {
+            Ok(Some(url)) => {
+                actions.push(format!("Would disable owned Windows PAC ({url})"));
+            }
+            Ok(None) => {}
+            Err(err) => errors.push(format!("Failed to inspect Windows PAC state: {err}")),
+        }
+
+        match windows_pac::has_owned_proxy_env() {
+            Ok(true) => {
+                actions.push("Would clear owned HKCU\\Environment proxy variables".to_string());
+            }
+            Ok(false) => {}
+            Err(err) => errors.push(format!("Failed to inspect proxy environment state: {err}")),
+        }
+
+        if let Some(pid) = opts.gui_pid {
+            actions.push(format!(
+                "Would tear down elevated helper (NRPT/Wintun/Winws) for GUI PID {pid}"
+            ));
+        }
+
+        for app in &opts.app_entries {
+            let has_manifest = opts
+                .backup_dir
+                .join(&app.id)
+                .join("manifest.json")
+                .is_file();
+            if app.configured || has_manifest {
+                actions.push(format!(
+                    "Would roll back app configuration for {} ({})",
+                    app.display_name, app.id
+                ));
+            }
+        }
+
+        return RecoveryReport {
+            dry_run: true,
+            succeeded: errors.is_empty(),
+            actions,
+            errors,
+        };
+    }
+
+    match windows_pac::disable_owned_pac() {
+        Ok(true) => actions.push("Disabled owned Windows selective PAC".to_string()),
+        Ok(false) => {}
+        Err(err) => errors.push(format!("Failed to disable owned Windows PAC: {err}")),
+    }
+
+    match windows_pac::clear_owned_proxy_env() {
+        Ok(true) => actions.push("Cleared owned HKCU\\Environment proxy variables".to_string()),
+        Ok(false) => {}
+        Err(err) => errors.push(format!("Failed to clear owned proxy env vars: {err}")),
+    }
+
+    if let Some(pid) = opts.gui_pid {
+        teardown_elevated_helper(pid, &mut actions, &mut errors);
+    }
+
+    for app in &opts.app_entries {
+        let has_manifest = opts
+            .backup_dir
+            .join(&app.id)
+            .join("manifest.json")
+            .is_file();
+        if !app.configured && !has_manifest {
+            continue;
+        }
+        match rollback_app(app, &opts.backup_dir) {
+            Ok(report) => {
+                actions.push(format!(
+                    "Rolled back {} ({} restored, {} removed)",
+                    app.id,
+                    report.restored_files.len(),
+                    report.removed_files.len()
+                ));
+            }
+            Err(err) => {
+                errors.push(format!("Failed to roll back `{}`: {err}", app.id));
+            }
+        }
+    }
+
+    RecoveryReport {
+        dry_run: false,
+        succeeded: errors.is_empty(),
+        actions,
+        errors,
+    }
+}
+
+fn teardown_elevated_helper(pid: u32, actions: &mut Vec<String>, errors: &mut Vec<String>) {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            errors.push(format!(
+                "Failed to build async runtime for elevated helper teardown: {err}"
+            ));
+            return;
+        }
+    };
+
+    rt.block_on(async move {
+        let client = match tokio::time::timeout(
+            ELEVATED_IPC_TIMEOUT,
+            ElevatedClient::connect_existing(pid),
+        )
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(_)) => return,
+            Err(_) => {
+                errors.push(format!(
+                    "Timed out connecting to elevated helper pipe for PID {pid}"
+                ));
+                return;
+            }
+        };
+
+        for (label, req) in [
+            ("DisableSessionNrpt", HelperRequest::DisableSessionNrpt),
+            ("StopSplitTun", HelperRequest::StopSplitTun),
+            ("StopWinws", HelperRequest::StopWinws),
+            ("RestoreDns", HelperRequest::RestoreDns),
+        ] {
+            match tokio::time::timeout(ELEVATED_IPC_TIMEOUT, client.send(req)).await {
+                Ok(Ok(_)) => actions.push(format!("Sent {label} to elevated helper")),
+                Ok(Err(err)) => errors.push(format!("Elevated helper {label} failed: {err}")),
+                Err(_) => errors.push(format!("Elevated helper {label} timed out")),
+            }
+        }
+
+        match tokio::time::timeout(ELEVATED_IPC_TIMEOUT, client.shutdown()).await {
+            Ok(Ok(())) => actions.push("Shut down resident elevated helper".to_string()),
+            Ok(Err(err)) => errors.push(format!("Elevated helper shutdown failed: {err}")),
+            Err(_) => errors.push("Elevated helper shutdown timed out".to_string()),
+        }
+    });
+}

@@ -1,0 +1,1292 @@
+use std::collections::BTreeMap;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use agent_ai_proxy_core::paths::AppPaths;
+use agent_ai_proxy_core::sidecars::file_sha256_hex;
+use agent_ai_proxy_core::verify_file_sha256;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    AppEntry, AppFamily, AppManagerError, Result, RollbackReport, SetupReport, VerifyReport,
+    validate_app_id, write_atomic_bytes,
+};
+
+const MANIFEST_VERSION: u32 = 1;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const PS_TIMEOUT: Duration = Duration::from_secs(15);
+const PROXY_EXCEPTIONS_VALUE: &str = "localhost, 127.0.0.1, ::1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ConfigBackupKind {
+    JsonSettings,
+    JetBrainsProxyXml,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ConfigBackupRecord {
+    target_path: PathBuf,
+    kind: ConfigBackupKind,
+    existed_before: bool,
+    backup_path: Option<PathBuf>,
+    backup_sha256: Option<String>,
+    managed_json_keys: BTreeMap<String, Option<serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FileBackupRecord {
+    target_path: PathBuf,
+    existed_before: bool,
+    backup_path: Option<PathBuf>,
+    backup_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ShortcutBackupRecord {
+    lnk_path: PathBuf,
+    backup_path: PathBuf,
+    backup_sha256: String,
+    original_target: String,
+    original_args: String,
+    original_workdir: String,
+    original_icon: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupManifest {
+    version: u32,
+    app_id: String,
+    bridge_port: u16,
+    shim_exe: PathBuf,
+    config_file: Option<ConfigBackupRecord>,
+    shims: Vec<FileBackupRecord>,
+    shortcuts: Vec<ShortcutBackupRecord>,
+}
+
+/// Applies reversible proxy configuration, CLI shims, and user-writable `.lnk` shortcut
+/// trampolines for `app`, always recording an atomic SHA-256 backup manifest first.
+///
+/// Third-party executables are NEVER modified or patched.
+pub fn setup_app(
+    app: &AppEntry,
+    shim_exe: &Path,
+    bridge_port: u16,
+    backup_dir: &Path,
+) -> Result<SetupReport> {
+    let shims_dir = if app.is_cli {
+        Some(AppPaths::resolve()?.shims_dir())
+    } else {
+        None
+    };
+    let shortcut_dirs = if !app.is_cli && app.exe_path.is_some() {
+        user_writable_shortcut_dirs()
+    } else {
+        Vec::new()
+    };
+
+    setup_app_with_paths(
+        app,
+        shim_exe,
+        bridge_port,
+        backup_dir,
+        shims_dir.as_deref(),
+        &shortcut_dirs,
+    )
+}
+
+#[doc(hidden)]
+pub fn setup_app_with_paths(
+    app: &AppEntry,
+    shim_exe: &Path,
+    bridge_port: u16,
+    backup_dir: &Path,
+    shims_dir: Option<&Path>,
+    shortcut_dirs: &[PathBuf],
+) -> Result<SetupReport> {
+    let app_id = validate_app_id(&app.id)?.to_string();
+    if bridge_port == 0 {
+        return Err(AppManagerError::InvalidInput(
+            "bridge_port must be non-zero".to_string(),
+        ));
+    }
+
+    let app_backup_dir = backup_dir.join(&app_id);
+    std::fs::create_dir_all(&app_backup_dir)?;
+
+    let existing_manifest = load_manifest_if_present(&app_backup_dir)?;
+    if let Some(prev) = &existing_manifest {
+        verify_manifest_backups(prev)?;
+    }
+
+    let mut report = SetupReport {
+        app_id: app_id.clone(),
+        ..SetupReport::default()
+    };
+
+    let mut manifest = BackupManifest {
+        version: MANIFEST_VERSION,
+        app_id: app_id.clone(),
+        bridge_port,
+        shim_exe: shim_exe.to_path_buf(),
+        config_file: existing_manifest
+            .as_ref()
+            .and_then(|m| m.config_file.clone()),
+        shims: existing_manifest
+            .as_ref()
+            .map(|m| m.shims.clone())
+            .unwrap_or_default(),
+        shortcuts: existing_manifest
+            .as_ref()
+            .map(|m| m.shortcuts.clone())
+            .unwrap_or_default(),
+    };
+
+    // 1. Config file setup (`settings.json` or JetBrains `proxy.settings.xml`)
+    if let Some(config_path) = &app.config_path {
+        match config_kind_for(app.family, config_path) {
+            Some(ConfigBackupKind::JsonSettings) => {
+                let record = apply_json_settings_setup(
+                    config_path,
+                    bridge_port,
+                    &app_backup_dir,
+                    manifest.config_file.as_ref(),
+                )?;
+                manifest.config_file = Some(record);
+                report.modified_files.push(config_path.clone());
+            }
+            Some(ConfigBackupKind::JetBrainsProxyXml) => {
+                let record = apply_jetbrains_xml_setup(
+                    config_path,
+                    bridge_port,
+                    &app_backup_dir,
+                    manifest.config_file.as_ref(),
+                )?;
+                manifest.config_file = Some(record);
+                report.modified_files.push(config_path.clone());
+            }
+            None => {}
+        }
+    }
+
+    // 2. CLI shim setup in `%LOCALAPPDATA%\AgentAIProxy\shims`
+    if app.is_cli
+        && let Some(dir) = shims_dir
+    {
+        std::fs::create_dir_all(dir)?;
+        let shim_name = cli_shim_filename(app);
+        let shim_path = dir.join(&shim_name);
+        let existing_rec = manifest
+            .shims
+            .iter()
+            .find(|s| s.target_path == shim_path)
+            .cloned();
+
+        let rec = if let Some(prev) = existing_rec {
+            prev
+        } else if shim_path.is_file() {
+            let bak_name = format!("{shim_name}.bak");
+            let bak_path = app_backup_dir.join(bak_name);
+            let bytes = std::fs::read(&shim_path)?;
+            write_atomic_bytes(&bak_path, &bytes)?;
+            let sha = file_sha256_hex(&bak_path)?;
+            FileBackupRecord {
+                target_path: shim_path.clone(),
+                existed_before: true,
+                backup_path: Some(bak_path),
+                backup_sha256: Some(sha),
+            }
+        } else {
+            FileBackupRecord {
+                target_path: shim_path.clone(),
+                existed_before: false,
+                backup_path: None,
+                backup_sha256: None,
+            }
+        };
+
+        let script = build_cmd_shim_script(shim_exe, &app_id);
+        write_atomic_bytes(&shim_path, script.as_bytes())?;
+        if !manifest.shims.iter().any(|s| s.target_path == shim_path) {
+            manifest.shims.push(rec);
+        }
+        report.created_shims.push(shim_path);
+    }
+
+    // 3. User-writable `.lnk` shortcut trampolines (Desktop + Start Menu Programs only)
+    if !app.is_cli
+        && let Some(target_exe) = &app.exe_path
+        && !shortcut_dirs.is_empty()
+    {
+        let shortcut_records = apply_shortcut_setup(
+            &app_id,
+            target_exe,
+            shim_exe,
+            shortcut_dirs,
+            &app_backup_dir,
+            &manifest.shortcuts,
+        )?;
+        for rec in shortcut_records {
+            report.modified_shortcuts.push(rec.lnk_path.clone());
+            if !manifest.shortcuts.iter().any(|s| s.lnk_path == rec.lnk_path) {
+                manifest.shortcuts.push(rec);
+            }
+        }
+    }
+
+    save_manifest(&app_backup_dir, &manifest)?;
+    Ok(report)
+}
+
+/// Verifies every backup SHA-256 digest in `backup_dir/<app.id>/manifest.json` and rolls back
+/// all changes made for `app`, preserving later user edits inside `settings.json`.
+pub fn rollback_app(app: &AppEntry, backup_dir: &Path) -> Result<RollbackReport> {
+    let app_id = validate_app_id(&app.id)?.to_string();
+    let app_backup_dir = backup_dir.join(&app_id);
+    let manifest = load_manifest_required(&app_backup_dir)?;
+
+    // Refuse rollback if ANY backup artifact fails SHA-256 verification.
+    verify_manifest_backups(&manifest)?;
+
+    let mut report = RollbackReport {
+        app_id: app_id.clone(),
+        ..RollbackReport::default()
+    };
+
+    // 1. Revert config file
+    if let Some(cfg) = &manifest.config_file {
+        match cfg.kind {
+            ConfigBackupKind::JsonSettings => {
+                rollback_json_settings(cfg, &mut report)?;
+            }
+            ConfigBackupKind::JetBrainsProxyXml => {
+                rollback_exact_file(
+                    &cfg.target_path,
+                    cfg.existed_before,
+                    cfg.backup_path.as_deref(),
+                    &mut report,
+                )?;
+            }
+        }
+    }
+
+    // 2. Revert CLI shims
+    for shim_rec in &manifest.shims {
+        rollback_exact_file(
+            &shim_rec.target_path,
+            shim_rec.existed_before,
+            shim_rec.backup_path.as_deref(),
+            &mut report,
+        )?;
+    }
+
+    // 3. Revert `.lnk` shortcuts from exact byte backups
+    for sc in &manifest.shortcuts {
+        let bytes = std::fs::read(&sc.backup_path)?;
+        write_atomic_bytes(&sc.lnk_path, &bytes)?;
+        report.restored_files.push(sc.lnk_path.clone());
+    }
+
+    // Clean up manifest & backup artifacts now that rollback succeeded
+    let _ = std::fs::remove_dir_all(&app_backup_dir);
+    Ok(report)
+}
+
+/// Checks whether `app`'s configured proxy settings, shims, and shortcuts match expectations,
+/// optionally repairing drifted items when `repair` is `true`.
+pub fn verify_and_repair_app(
+    app: &AppEntry,
+    shim_exe: &Path,
+    bridge_port: u16,
+    backup_dir: &Path,
+    repair: bool,
+) -> Result<VerifyReport> {
+    let app_id = validate_app_id(&app.id)?.to_string();
+    if bridge_port == 0 {
+        return Err(AppManagerError::InvalidInput(
+            "bridge_port must be non-zero".to_string(),
+        ));
+    }
+
+    let app_backup_dir = backup_dir.join(&app_id);
+    let Some(manifest) = load_manifest_if_present(&app_backup_dir)? else {
+        return Ok(VerifyReport {
+            app_id,
+            ok: false,
+            drifted_items: vec!["missing backup manifest".to_string()],
+            repaired: false,
+        });
+    };
+
+    let mut drifted = Vec::new();
+    let mut repaired = false;
+
+    if let Some(cfg) = &manifest.config_file {
+        match cfg.kind {
+            ConfigBackupKind::JsonSettings => {
+                let expected_proxy = format!("http://127.0.0.1:{bridge_port}");
+                let config_ok = match std::fs::read_to_string(&cfg.target_path) {
+                    Ok(raw) => match parse_json_or_jsonc_object(&raw) {
+                        Ok(map) => {
+                            map.get("http.proxy").and_then(|v| v.as_str())
+                                == Some(expected_proxy.as_str())
+                        }
+                        Err(_) => false,
+                    },
+                    Err(_) => false,
+                };
+                if !config_ok {
+                    drifted.push(format!("settings.json drift at {}", cfg.target_path.display()));
+                    if repair {
+                        verify_manifest_backups(&manifest)?;
+                        apply_json_settings_setup(
+                            &cfg.target_path,
+                            bridge_port,
+                            &app_backup_dir,
+                            Some(cfg),
+                        )?;
+                        repaired = true;
+                    }
+                }
+            }
+            ConfigBackupKind::JetBrainsProxyXml => {
+                let expected_port = format!("name=\"PROXY_PORT\" value=\"{bridge_port}\"");
+                let xml_ok = std::fs::read_to_string(&cfg.target_path).is_ok_and(|raw| {
+                    raw.contains("name=\"USE_HTTP_PROXY\" value=\"true\"")
+                        && raw.contains("name=\"PROXY_HOST\" value=\"127.0.0.1\"")
+                        && raw.contains(&expected_port)
+                });
+                if !xml_ok {
+                    drifted.push(format!(
+                        "proxy.settings.xml drift at {}",
+                        cfg.target_path.display()
+                    ));
+                    if repair {
+                        verify_manifest_backups(&manifest)?;
+                        apply_jetbrains_xml_setup(
+                            &cfg.target_path,
+                            bridge_port,
+                            &app_backup_dir,
+                            Some(cfg),
+                        )?;
+                        repaired = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for shim_rec in &manifest.shims {
+        let expected_script = build_cmd_shim_script(shim_exe, &app_id);
+        let shim_ok = std::fs::read_to_string(&shim_rec.target_path)
+            .is_ok_and(|content| content == expected_script);
+        if !shim_ok {
+            drifted.push(format!("CLI shim drift at {}", shim_rec.target_path.display()));
+            if repair {
+                write_atomic_bytes(&shim_rec.target_path, expected_script.as_bytes())?;
+                repaired = true;
+            }
+        }
+    }
+
+    if !manifest.shortcuts.is_empty() {
+        let existing_lnk: Vec<PathBuf> = manifest
+            .shortcuts
+            .iter()
+            .map(|s| s.lnk_path.clone())
+            .collect();
+        let inspected = inspect_shortcuts_via_powershell(&existing_lnk)?;
+        for sc in &manifest.shortcuts {
+            let matches_shim = inspected.iter().any(|info| {
+                info.lnk_path == sc.lnk_path
+                    && paths_equal_ignore_case(&info.target_path, shim_exe)
+                    && info.arguments.contains(&format!("--launch {app_id}"))
+            });
+            if !matches_shim {
+                drifted.push(format!("shortcut drift at {}", sc.lnk_path.display()));
+                if repair {
+                    let args = build_shortcut_args(&app_id, &sc.original_args);
+                    let icon = if sc.original_icon.trim().is_empty() {
+                        format!("{},0", sc.original_target)
+                    } else {
+                        sc.original_icon.clone()
+                    };
+                    let workdir = if sc.original_workdir.trim().is_empty() {
+                        Path::new(&sc.original_target)
+                            .parent()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    } else {
+                        sc.original_workdir.clone()
+                    };
+                    update_shortcut_via_powershell(
+                        &sc.lnk_path,
+                        shim_exe,
+                        &args,
+                        &workdir,
+                        &icon,
+                    )?;
+                    repaired = true;
+                }
+            }
+        }
+    }
+
+    if repaired {
+        let mut updated = manifest;
+        updated.bridge_port = bridge_port;
+        updated.shim_exe = shim_exe.to_path_buf();
+        save_manifest(&app_backup_dir, &updated)?;
+    }
+
+    Ok(VerifyReport {
+        app_id,
+        ok: drifted.is_empty() || repaired,
+        drifted_items: drifted,
+        repaired,
+    })
+}
+
+fn config_kind_for(family: AppFamily, path: &Path) -> Option<ConfigBackupKind> {
+    if family == AppFamily::JetBrains
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("proxy.settings.xml"))
+    {
+        return Some(ConfigBackupKind::JetBrainsProxyXml);
+    }
+
+    if matches!(
+        family,
+        AppFamily::Antigravity
+            | AppFamily::VsCode
+            | AppFamily::Cursor
+            | AppFamily::Windsurf
+            | AppFamily::Vscodium
+            | AppFamily::Custom
+    ) && path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
+        return Some(ConfigBackupKind::JsonSettings);
+    }
+
+    None
+}
+
+fn apply_json_settings_setup(
+    settings_path: &Path,
+    bridge_port: u16,
+    app_backup_dir: &Path,
+    existing_record: Option<&ConfigBackupRecord>,
+) -> Result<ConfigBackupRecord> {
+    let existed_before = settings_path.is_file();
+    let (mut map, raw_bytes) = if existed_before {
+        let bytes = std::fs::read(settings_path)?;
+        let raw_str = String::from_utf8(bytes.clone()).map_err(|e| {
+            AppManagerError::InvalidInput(format!(
+                "settings file `{}` is not valid UTF-8: {e}",
+                settings_path.display()
+            ))
+        })?;
+        let map = parse_json_or_jsonc_object(&raw_str)?;
+        (map, Some(bytes))
+    } else {
+        (serde_json::Map::new(), None)
+    };
+
+    let (backup_path, backup_sha256, managed_keys) = if let Some(prev) = existing_record {
+        (
+            prev.backup_path.clone(),
+            prev.backup_sha256.clone(),
+            prev.managed_json_keys.clone(),
+        )
+    } else {
+        let mut keys = BTreeMap::new();
+        keys.insert("http.proxy".to_string(), map.get("http.proxy").cloned());
+        keys.insert(
+            "http.proxySupport".to_string(),
+            map.get("http.proxySupport").cloned(),
+        );
+
+        if let Some(bytes) = raw_bytes {
+            let bak_name = backup_filename_for(settings_path);
+            let bak_path = app_backup_dir.join(bak_name);
+            write_atomic_bytes(&bak_path, &bytes)?;
+            let sha = file_sha256_hex(&bak_path)?;
+            (Some(bak_path), Some(sha), keys)
+        } else {
+            (None, None, keys)
+        }
+    };
+
+    map.insert(
+        "http.proxy".to_string(),
+        serde_json::Value::String(format!("http://127.0.0.1:{bridge_port}")),
+    );
+    map.insert(
+        "http.proxySupport".to_string(),
+        serde_json::Value::String("override".to_string()),
+    );
+
+    let mut out = serde_json::to_string_pretty(&serde_json::Value::Object(map))?;
+    out.push('\n');
+    write_atomic_bytes(settings_path, out.as_bytes())?;
+
+    Ok(ConfigBackupRecord {
+        target_path: settings_path.to_path_buf(),
+        kind: ConfigBackupKind::JsonSettings,
+        existed_before,
+        backup_path,
+        backup_sha256,
+        managed_json_keys: managed_keys,
+    })
+}
+
+fn rollback_json_settings(cfg: &ConfigBackupRecord, report: &mut RollbackReport) -> Result<()> {
+    if cfg.target_path.is_file() {
+        let raw = std::fs::read_to_string(&cfg.target_path)?;
+        if let Ok(mut map) = parse_json_or_jsonc_object(&raw) {
+            for (key, prior) in &cfg.managed_json_keys {
+                match prior {
+                    Some(val) => {
+                        map.insert(key.clone(), val.clone());
+                    }
+                    None => {
+                        map.remove(key);
+                    }
+                }
+            }
+            if !cfg.existed_before && map.is_empty() {
+                std::fs::remove_file(&cfg.target_path)?;
+                report.removed_files.push(cfg.target_path.clone());
+            } else {
+                let mut out = serde_json::to_string_pretty(&serde_json::Value::Object(map))?;
+                out.push('\n');
+                write_atomic_bytes(&cfg.target_path, out.as_bytes())?;
+                report.restored_files.push(cfg.target_path.clone());
+            }
+            return Ok(());
+        }
+    }
+
+    // Fallback: if current file is missing or unparseable, restore verified backup bytes.
+    rollback_exact_file(
+        &cfg.target_path,
+        cfg.existed_before,
+        cfg.backup_path.as_deref(),
+        report,
+    )
+}
+
+fn apply_jetbrains_xml_setup(
+    xml_path: &Path,
+    bridge_port: u16,
+    app_backup_dir: &Path,
+    existing_record: Option<&ConfigBackupRecord>,
+) -> Result<ConfigBackupRecord> {
+    let existed_before = xml_path.is_file();
+    let existing_raw = if existed_before {
+        Some(std::fs::read(xml_path)?)
+    } else {
+        None
+    };
+
+    let (backup_path, backup_sha256) = if let Some(prev) = existing_record {
+        (prev.backup_path.clone(), prev.backup_sha256.clone())
+    } else if let Some(bytes) = &existing_raw {
+        let bak_path = app_backup_dir.join(backup_filename_for(xml_path));
+        write_atomic_bytes(&bak_path, bytes)?;
+        let sha = file_sha256_hex(&bak_path)?;
+        (Some(bak_path), Some(sha))
+    } else {
+        (None, None)
+    };
+
+    let updated_xml = match existing_raw {
+        Some(bytes) => {
+            let text = String::from_utf8(bytes).map_err(|e| {
+                AppManagerError::InvalidInput(format!(
+                    "JetBrains proxy.settings.xml `{}` is not valid UTF-8: {e}",
+                    xml_path.display()
+                ))
+            })?;
+            upsert_jetbrains_proxy_xml(&text, bridge_port)
+        }
+        None => default_jetbrains_proxy_xml(bridge_port),
+    };
+
+    write_atomic_bytes(xml_path, updated_xml.as_bytes())?;
+
+    Ok(ConfigBackupRecord {
+        target_path: xml_path.to_path_buf(),
+        kind: ConfigBackupKind::JetBrainsProxyXml,
+        existed_before,
+        backup_path,
+        backup_sha256,
+        managed_json_keys: BTreeMap::new(),
+    })
+}
+
+fn default_jetbrains_proxy_xml(port: u16) -> String {
+    format!(
+        "<application>\n  \
+         <component name=\"HttpConfigurable\">\n    \
+           <option name=\"USE_HTTP_PROXY\" value=\"true\" />\n    \
+           <option name=\"PROXY_HOST\" value=\"127.0.0.1\" />\n    \
+           <option name=\"PROXY_PORT\" value=\"{port}\" />\n    \
+           <option name=\"PROXY_EXCEPTIONS\" value=\"{PROXY_EXCEPTIONS_VALUE}\" />\n  \
+         </component>\n\
+         </application>\n"
+    )
+}
+
+fn upsert_jetbrains_proxy_xml(existing: &str, port: u16) -> String {
+    let options = [
+        ("USE_HTTP_PROXY", "true".to_string()),
+        ("PROXY_HOST", "127.0.0.1".to_string()),
+        ("PROXY_PORT", port.to_string()),
+        ("PROXY_EXCEPTIONS", PROXY_EXCEPTIONS_VALUE.to_string()),
+    ];
+
+    if let Some(comp_start) = find_http_configurable_start(existing)
+        && let Some(comp_end_rel) = existing[comp_start..].find("</component>")
+    {
+        let body_start = existing[comp_start..]
+            .find('>')
+            .map(|i| comp_start + i + 1)
+            .unwrap_or(comp_start);
+        let comp_end = comp_start + comp_end_rel;
+        let mut body = existing[body_start..comp_end].to_string();
+        for (name, val) in &options {
+            body = upsert_xml_option(&body, name, val);
+        }
+        let mut out = String::with_capacity(existing.len() + 128);
+        out.push_str(&existing[..body_start]);
+        out.push_str(&body);
+        out.push_str(&existing[comp_end..]);
+        return out;
+    }
+
+    if let Some(app_end) = existing.rfind("</application>") {
+        let block = format!(
+            "  <component name=\"HttpConfigurable\">\n    \
+             <option name=\"USE_HTTP_PROXY\" value=\"true\" />\n    \
+             <option name=\"PROXY_HOST\" value=\"127.0.0.1\" />\n    \
+             <option name=\"PROXY_PORT\" value=\"{port}\" />\n    \
+             <option name=\"PROXY_EXCEPTIONS\" value=\"{PROXY_EXCEPTIONS_VALUE}\" />\n  \
+             </component>\n"
+        );
+        let mut out = String::with_capacity(existing.len() + block.len());
+        out.push_str(&existing[..app_end]);
+        if !existing[..app_end].ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&block);
+        out.push_str(&existing[app_end..]);
+        return out;
+    }
+
+    default_jetbrains_proxy_xml(port)
+}
+
+fn find_http_configurable_start(xml: &str) -> Option<usize> {
+    xml.find("<component name=\"HttpConfigurable\"")
+        .or_else(|| xml.find("<component name='HttpConfigurable'"))
+}
+
+fn upsert_xml_option(body: &str, option_name: &str, value: &str) -> String {
+    let double_pat = format!("name=\"{option_name}\"");
+    let single_pat = format!("name='{option_name}'");
+    if let Some(pos) = body.find(&double_pat).or_else(|| body.find(&single_pat))
+        && let Some(tag_start) = body[..pos].rfind('<')
+        && let Some(tag_end_rel) = body[pos..].find('>')
+    {
+        let tag_end = pos + tag_end_rel + 1;
+        let replacement = format!("<option name=\"{option_name}\" value=\"{value}\" />");
+        let mut out = String::with_capacity(body.len() + replacement.len());
+        out.push_str(&body[..tag_start]);
+        out.push_str(&replacement);
+        out.push_str(&body[tag_end..]);
+        return out;
+    }
+
+    let trimmed_end = body.trim_end_matches([' ', '\t']);
+    let mut out = String::from(trimmed_end);
+    if !out.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "    <option name=\"{option_name}\" value=\"{value}\" />\n  "
+    ));
+    out
+}
+
+fn rollback_exact_file(
+    target_path: &Path,
+    existed_before: bool,
+    backup_path: Option<&Path>,
+    report: &mut RollbackReport,
+) -> Result<()> {
+    if existed_before {
+        let bak = backup_path.ok_or_else(|| {
+            AppManagerError::BackupIntegrity(format!(
+                "missing backup path for `{}`",
+                target_path.display()
+            ))
+        })?;
+        let bytes = std::fs::read(bak)?;
+        write_atomic_bytes(target_path, &bytes)?;
+        report.restored_files.push(target_path.to_path_buf());
+    } else if target_path.exists() {
+        std::fs::remove_file(target_path)?;
+        report.removed_files.push(target_path.to_path_buf());
+    }
+    Ok(())
+}
+
+fn backup_filename_for(target: &Path) -> String {
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    format!("{name}.bak")
+}
+
+fn cli_shim_filename(app: &AppEntry) -> String {
+    match app.family {
+        AppFamily::Git => "agent-git.cmd".to_string(),
+        AppFamily::Codex => "codex.cmd".to_string(),
+        AppFamily::Claude => "claude.cmd".to_string(),
+        AppFamily::Gemini => "gemini.cmd".to_string(),
+        AppFamily::OpenCode => "opencode.cmd".to_string(),
+        _ => {
+            let base = app
+                .exe_path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&app.id);
+            let clean: String = base
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            format!("{clean}.cmd")
+        }
+    }
+}
+
+fn build_cmd_shim_script(shim_exe: &Path, app_id: &str) -> String {
+    format!(
+        "@echo off\r\n\"{}\" --launch {} -- %*\r\n",
+        shim_exe.display(),
+        app_id
+    )
+}
+
+fn load_manifest_if_present(app_backup_dir: &Path) -> Result<Option<BackupManifest>> {
+    let path = app_backup_dir.join("manifest.json");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&path)?;
+    let manifest: BackupManifest = serde_json::from_str(&raw).map_err(|e| {
+        AppManagerError::BackupIntegrity(format!(
+            "corrupt backup manifest `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    if manifest.version != MANIFEST_VERSION {
+        return Err(AppManagerError::BackupIntegrity(format!(
+            "unsupported backup manifest version {}",
+            manifest.version
+        )));
+    }
+    Ok(Some(manifest))
+}
+
+fn load_manifest_required(app_backup_dir: &Path) -> Result<BackupManifest> {
+    load_manifest_if_present(app_backup_dir)?.ok_or_else(|| {
+        AppManagerError::BackupIntegrity(format!(
+            "no backup manifest found in `{}`",
+            app_backup_dir.display()
+        ))
+    })
+}
+
+fn save_manifest(app_backup_dir: &Path, manifest: &BackupManifest) -> Result<()> {
+    let json = serde_json::to_vec_pretty(manifest)?;
+    write_atomic_bytes(&app_backup_dir.join("manifest.json"), &json)
+}
+
+fn verify_manifest_backups(manifest: &BackupManifest) -> Result<()> {
+    if let Some(cfg) = &manifest.config_file
+        && cfg.existed_before
+    {
+        verify_backup_entry(cfg.backup_path.as_deref(), cfg.backup_sha256.as_deref())?;
+    }
+    for shim in &manifest.shims {
+        if shim.existed_before {
+            verify_backup_entry(shim.backup_path.as_deref(), shim.backup_sha256.as_deref())?;
+        }
+    }
+    for sc in &manifest.shortcuts {
+        verify_backup_entry(Some(&sc.backup_path), Some(&sc.backup_sha256))?;
+    }
+    Ok(())
+}
+
+fn verify_backup_entry(path: Option<&Path>, expected_sha: Option<&str>) -> Result<()> {
+    let bak = path.ok_or_else(|| {
+        AppManagerError::BackupIntegrity("backup entry missing backup_path".to_string())
+    })?;
+    let expected = expected_sha.ok_or_else(|| {
+        AppManagerError::BackupIntegrity(format!(
+            "backup entry `{}` missing expected SHA-256",
+            bak.display()
+        ))
+    })?;
+    if !bak.is_file() {
+        return Err(AppManagerError::BackupIntegrity(format!(
+            "backup file `{}` is missing",
+            bak.display()
+        )));
+    }
+    if !verify_file_sha256(bak, expected)? {
+        return Err(AppManagerError::BackupIntegrity(format!(
+            "SHA-256 mismatch for backup file `{}`",
+            bak.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Parses JSON (or VS Code-style JSONC with comments / trailing commas) into a JSON object map.
+fn parse_json_or_jsonc_object(raw: &str) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let clean_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(clean_bom)
+    {
+        return Ok(map);
+    }
+
+    let stripped = strip_jsonc_comments_and_trailing_commas(clean_bom);
+    match serde_json::from_str::<serde_json::Value>(&stripped)? {
+        serde_json::Value::Object(map) => Ok(map),
+        _ => Err(AppManagerError::InvalidInput(
+            "settings.json root must be a JSON object".to_string(),
+        )),
+    }
+}
+
+fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut no_comments = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if in_string {
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if ch == '"' {
+            in_string = true;
+            no_comments.push(ch);
+            i += 1;
+            continue;
+        }
+
+        if ch == '/' && i + 1 < bytes.len() {
+            let next = bytes[i + 1] as char;
+            if next == '/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if next == '*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+        }
+
+        no_comments.push(ch);
+        i += 1;
+    }
+
+    // Strip trailing commas before `}` or `]`
+    let chars: Vec<char> = no_comments.chars().collect();
+    let mut out = String::with_capacity(no_comments.len());
+    in_string = false;
+    escaped = false;
+    for idx in 0..chars.len() {
+        let ch = chars[idx];
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            continue;
+        }
+        if ch == ',' {
+            let mut lookahead = idx + 1;
+            while lookahead < chars.len() && chars[lookahead].is_whitespace() {
+                lookahead += 1;
+            }
+            if lookahead < chars.len() && (chars[lookahead] == '}' || chars[lookahead] == ']') {
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+
+    out
+}
+
+fn user_writable_shortcut_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        let desktop = PathBuf::from(profile).join("Desktop");
+        if desktop.is_dir() {
+            dirs.push(desktop);
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        let start_programs = PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs");
+        if start_programs.is_dir() {
+            dirs.push(start_programs);
+        }
+    }
+    dirs
+}
+
+fn collect_lnk_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in dirs {
+        collect_lnk_recursive(dir, 0, 4, &mut out);
+    }
+    out
+}
+
+fn collect_lnk_recursive(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
+    if !dir.is_dir() || depth > max_depth {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_lnk_recursive(&path, depth + 1, max_depth, out);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ShortcutInfo {
+    lnk_path: PathBuf,
+    target_path: PathBuf,
+    arguments: String,
+    working_directory: String,
+    icon_location: String,
+}
+
+fn apply_shortcut_setup(
+    app_id: &str,
+    target_exe: &Path,
+    shim_exe: &Path,
+    shortcut_dirs: &[PathBuf],
+    app_backup_dir: &Path,
+    existing_shortcuts: &[ShortcutBackupRecord],
+) -> Result<Vec<ShortcutBackupRecord>> {
+    let lnk_files = collect_lnk_files(shortcut_dirs);
+    if lnk_files.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let inspected = inspect_shortcuts_via_powershell(&lnk_files)?;
+    let shortcuts_backup_dir = app_backup_dir.join("shortcuts");
+    let mut updated_records = Vec::new();
+
+    for (idx, info) in inspected.into_iter().enumerate() {
+        let points_to_target = paths_equal_ignore_case(&info.target_path, target_exe);
+        let already_shimmed = paths_equal_ignore_case(&info.target_path, shim_exe)
+            && info.arguments.contains(&format!("--launch {app_id}"));
+        if !points_to_target && !already_shimmed {
+            continue;
+        }
+
+        let record = if let Some(prev) = existing_shortcuts
+            .iter()
+            .find(|s| s.lnk_path == info.lnk_path)
+        {
+            prev.clone()
+        } else {
+            std::fs::create_dir_all(&shortcuts_backup_dir)?;
+            let stem = info
+                .lnk_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("shortcut.lnk");
+            let bak_path = shortcuts_backup_dir.join(format!("{idx}-{stem}.bak"));
+            let bytes = std::fs::read(&info.lnk_path)?;
+            write_atomic_bytes(&bak_path, &bytes)?;
+            let sha = file_sha256_hex(&bak_path)?;
+            ShortcutBackupRecord {
+                lnk_path: info.lnk_path.clone(),
+                backup_path: bak_path,
+                backup_sha256: sha,
+                original_target: info.target_path.to_string_lossy().into_owned(),
+                original_args: info.arguments.clone(),
+                original_workdir: info.working_directory.clone(),
+                original_icon: info.icon_location.clone(),
+            }
+        };
+
+        let new_args = build_shortcut_args(app_id, &record.original_args);
+        let workdir = if record.original_workdir.trim().is_empty() {
+            target_exe
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            record.original_workdir.clone()
+        };
+        let icon = if record.original_icon.trim().is_empty() {
+            format!("{},0", target_exe.display())
+        } else {
+            record.original_icon.clone()
+        };
+
+        update_shortcut_via_powershell(&record.lnk_path, shim_exe, &new_args, &workdir, &icon)?;
+        updated_records.push(record);
+    }
+
+    Ok(updated_records)
+}
+
+fn build_shortcut_args(app_id: &str, original_args: &str) -> String {
+    let trimmed = original_args.trim();
+    if trimmed.is_empty() {
+        format!("--launch {app_id}")
+    } else {
+        format!("--launch {app_id} -- {trimmed}")
+    }
+}
+
+fn paths_equal_ignore_case(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+fn explicit_powershell_exe() -> PathBuf {
+    let sys_root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    sys_root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
+fn inspect_shortcuts_via_powershell(lnk_paths: &[PathBuf]) -> Result<Vec<ShortcutInfo>> {
+    if lnk_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let joined = lnk_paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$shell = New-Object -ComObject WScript.Shell
+$paths = ($env:AGENT_AI_LNK_PATHS -split "`r?`n") | Where-Object { $_.Trim() -ne '' }
+$items = @()
+foreach ($p in $paths) {
+    if (Test-Path -LiteralPath $p) {
+        $sc = $shell.CreateShortcut($p)
+        $items += [PSCustomObject]@{
+            lnk_path = $p
+            target_path = [string]$sc.TargetPath
+            arguments = [string]$sc.Arguments
+            working_directory = [string]$sc.WorkingDirectory
+            icon_location = [string]$sc.IconLocation
+        }
+    }
+}
+$items | ConvertTo-Json -Depth 3 -Compress
+"#;
+
+    let stdout = run_powershell_with_env(script, &[("AGENT_AI_LNK_PATHS", &joined)])?;
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<ShortcutInfo>>(trimmed)
+            .map_err(|e| AppManagerError::Process(format!("failed to parse shortcut JSON: {e}")))
+    } else {
+        let single: ShortcutInfo = serde_json::from_str(trimmed)
+            .map_err(|e| AppManagerError::Process(format!("failed to parse shortcut JSON: {e}")))?;
+        Ok(vec![single])
+    }
+}
+
+fn update_shortcut_via_powershell(
+    lnk_path: &Path,
+    target_path: &Path,
+    arguments: &str,
+    working_directory: &str,
+    icon_location: &str,
+) -> Result<()> {
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$shell = New-Object -ComObject WScript.Shell
+$sc = $shell.CreateShortcut($env:AGENT_AI_LNK_PATH)
+$sc.TargetPath = $env:AGENT_AI_LNK_TARGET
+$sc.Arguments = $env:AGENT_AI_LNK_ARGS
+if ($env:AGENT_AI_LNK_WORKDIR) {
+    $sc.WorkingDirectory = $env:AGENT_AI_LNK_WORKDIR
+}
+if ($env:AGENT_AI_LNK_ICON) {
+    $sc.IconLocation = $env:AGENT_AI_LNK_ICON
+}
+$sc.Save()
+"#;
+
+    let lnk_str = lnk_path.to_string_lossy();
+    let target_str = target_path.to_string_lossy();
+    let _ = run_powershell_with_env(
+        script,
+        &[
+            ("AGENT_AI_LNK_PATH", &lnk_str),
+            ("AGENT_AI_LNK_TARGET", &target_str),
+            ("AGENT_AI_LNK_ARGS", arguments),
+            ("AGENT_AI_LNK_WORKDIR", working_directory),
+            ("AGENT_AI_LNK_ICON", icon_location),
+        ],
+    )?;
+    Ok(())
+}
+
+fn run_powershell_with_env(script: &str, envs: &[(&str, &str)]) -> Result<String> {
+    let ps_exe = explicit_powershell_exe();
+    let mut cmd = Command::new(&ps_exe);
+    cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .creation_flags(CREATE_NO_WINDOW);
+
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        AppManagerError::Process(format!("failed to spawn `{}`: {e}", ps_exe.display()))
+    })?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + PS_TIMEOUT;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AppManagerError::Process(
+                    "PowerShell shortcut operation timed out".to_string(),
+                ));
+            }
+            None => std::thread::sleep(Duration::from_millis(25)),
+        }
+    };
+
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        return Err(AppManagerError::Process(format!(
+            "PowerShell exited with {status}: {}",
+            stderr.trim()
+        )));
+    }
+
+    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+}

@@ -6,6 +6,8 @@ members = [
     "crates/dns-engine",
     "crates/wintun-engine",
     "crates/elevated-helper",
+    "crates/shim",
+    "crates/app-manager",
 ]
 
 [workspace.package]

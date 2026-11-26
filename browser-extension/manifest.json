@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "AgentAIProxy Browser Switcher",
+  "version": "1.0.0",
+  "description": "Selective AI-domain PAC routing with automatic direct fallback when AgentAIProxy is offline.",
+  "permissions": [
+    "proxy",
+    "storage",
+    "alarms"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "AgentAIProxy"
+  }
+}

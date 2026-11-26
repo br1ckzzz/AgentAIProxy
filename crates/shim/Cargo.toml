@@ -1,0 +1,24 @@
+[package]
+name = "agent-ai-proxy-shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "agent-ai-shim"
+path = "src/main.rs"
+
+[dependencies]
+agent-ai-proxy-app-manager = { path = "../app-manager" }
+agent-ai-proxy-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

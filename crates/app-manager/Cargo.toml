@@ -1,0 +1,29 @@
+[package]
+name = "agent-ai-proxy-app-manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+agent-ai-proxy-core = { path = "../core" }
+agent-ai-proxy-dns-engine = { path = "../dns-engine" }
+agent-ai-proxy-elevated-helper = { path = "../elevated-helper" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { version = "1.43", features = ["rt", "time"] }
+tracing.workspace = true
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinInet",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { version = "1.43", features = ["macros", "rt", "time"] }

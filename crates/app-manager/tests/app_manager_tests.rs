@@ -1,0 +1,415 @@
+use std::path::PathBuf;
+
+use agent_ai_proxy_app_manager::configurator::setup_app_with_paths;
+use agent_ai_proxy_app_manager::scanner::{
+    ScanRoots, parse_appx_manifest_metadata, parse_jetbrains_product_info, scan_installed_apps_in,
+};
+use agent_ai_proxy_app_manager::{
+    AppEntry, AppFamily, RecoveryOptions, build_launch_spec, export_browser_extension,
+    recover_internet, rollback_app, setup_app, uses_chromium_proxy_flag, verify_and_repair_app,
+    windows_pac,
+};
+
+fn fake_vscode_app(settings_path: &std::path::Path) -> AppEntry {
+    AppEntry {
+        id: "vscode-test".to_string(),
+        display_name: "VS Code Test".to_string(),
+        family: AppFamily::VsCode,
+        exe_path: None,
+        config_path: Some(settings_path.to_path_buf()),
+        is_cli: false,
+        is_msix: false,
+        installed: true,
+        configured: false,
+        custom: false,
+    }
+}
+
+fn fake_jetbrains_app(proxy_xml: &std::path::Path) -> AppEntry {
+    AppEntry {
+        id: "jetbrains-idea-test".to_string(),
+        display_name: "IntelliJ IDEA Test".to_string(),
+        family: AppFamily::JetBrains,
+        exe_path: None,
+        config_path: Some(proxy_xml.to_path_buf()),
+        is_cli: false,
+        is_msix: false,
+        installed: true,
+        configured: false,
+        custom: false,
+    }
+}
+
+#[test]
+fn vscode_settings_setup_and_rollback_preserves_later_user_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = tmp.path().join("settings.json");
+    std::fs::write(&settings, r#"{"editor.fontSize": 14}"#).unwrap();
+    let backup_dir = tmp.path().join("backups");
+    let app = fake_vscode_app(&settings);
+
+    setup_app(
+        &app,
+        &tmp.path().join("agent-ai-shim.exe"),
+        18080,
+        &backup_dir,
+    )
+    .unwrap();
+    let after_setup: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(after_setup["http.proxy"], "http://127.0.0.1:18080");
+
+    let mut edited = after_setup;
+    edited["editor.tabSize"] = serde_json::json!(2);
+    std::fs::write(&settings, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+
+    rollback_app(&app, &backup_dir).unwrap();
+    let restored: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert!(restored.get("http.proxy").is_none());
+    assert_eq!(restored["editor.fontSize"], 14);
+    assert_eq!(restored["editor.tabSize"], 2);
+}
+
+#[test]
+fn rollback_refuses_corrupted_backup_manifest_sha256() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = tmp.path().join("settings.json");
+    std::fs::write(&settings, r#"{"editor.fontSize": 14}"#).unwrap();
+    let backup_dir = tmp.path().join("backups");
+    let app = fake_vscode_app(&settings);
+    setup_app(
+        &app,
+        &tmp.path().join("agent-ai-shim.exe"),
+        18080,
+        &backup_dir,
+    )
+    .unwrap();
+    let bak = backup_dir.join(&app.id).join("settings.json.bak");
+    std::fs::write(&bak, b"corrupted").unwrap();
+    assert!(rollback_app(&app, &backup_dir).is_err());
+}
+
+#[test]
+fn jetbrains_proxy_xml_roundtrips_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let proxy_xml = tmp.path().join("options").join("proxy.settings.xml");
+    let backup_dir = tmp.path().join("backups");
+    let app = fake_jetbrains_app(&proxy_xml);
+
+    setup_app(
+        &app,
+        &tmp.path().join("agent-ai-shim.exe"),
+        18080,
+        &backup_dir,
+    )
+    .unwrap();
+    let content = std::fs::read_to_string(&proxy_xml).unwrap();
+    assert!(content.contains("USE_HTTP_PROXY"));
+    assert!(content.contains("127.0.0.1"));
+    assert!(content.contains("18080"));
+
+    rollback_app(&app, &backup_dir).unwrap();
+    assert!(!proxy_xml.exists());
+
+    // Now test updating an existing proxy.settings.xml and rolling back to exact original bytes
+    std::fs::create_dir_all(proxy_xml.parent().unwrap()).unwrap();
+    let original = "<application>\n  <component name=\"HttpConfigurable\">\n    <option name=\"USE_HTTP_PROXY\" value=\"false\" />\n  </component>\n</application>\n";
+    std::fs::write(&proxy_xml, original).unwrap();
+    setup_app(
+        &app,
+        &tmp.path().join("agent-ai-shim.exe"),
+        19090,
+        &backup_dir,
+    )
+    .unwrap();
+    let updated = std::fs::read_to_string(&proxy_xml).unwrap();
+    assert!(updated.contains("19090"));
+    assert!(updated.contains("value=\"true\""));
+
+    rollback_app(&app, &backup_dir).unwrap();
+    assert_eq!(std::fs::read_to_string(&proxy_xml).unwrap(), original);
+}
+
+#[test]
+fn browser_extension_export_writes_manifest_and_config_js_atomically() {
+    let tmp = tempfile::tempdir().unwrap();
+    export_browser_extension(
+        tmp.path(),
+        18080,
+        "function FindProxyForURL(){return 'DIRECT';}",
+    )
+    .unwrap();
+    assert!(tmp.path().join("manifest.json").exists());
+    assert!(
+        std::fs::read_to_string(tmp.path().join("config.js"))
+            .unwrap()
+            .contains("18080")
+    );
+}
+
+#[test]
+fn verify_and_repair_detects_and_fixes_settings_drift() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = tmp.path().join("settings.json");
+    std::fs::write(&settings, r#"{"editor.fontSize": 14}"#).unwrap();
+    let backup_dir = tmp.path().join("backups");
+    let shim_exe = tmp.path().join("agent-ai-shim.exe");
+    let app = fake_vscode_app(&settings);
+
+    setup_app(&app, &shim_exe, 18080, &backup_dir).unwrap();
+    let ok_report = verify_and_repair_app(&app, &shim_exe, 18080, &backup_dir, false).unwrap();
+    assert!(ok_report.ok);
+
+    // Drift port
+    std::fs::write(&settings, r#"{"editor.fontSize": 14, "http.proxy": "http://127.0.0.1:9999"}"#).unwrap();
+    let drift_report = verify_and_repair_app(&app, &shim_exe, 18080, &backup_dir, false).unwrap();
+    assert!(!drift_report.ok);
+    assert!(!drift_report.drifted_items.is_empty());
+
+    let repair_report = verify_and_repair_app(&app, &shim_exe, 18080, &backup_dir, true).unwrap();
+    assert!(repair_report.repaired);
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(after["http.proxy"], "http://127.0.0.1:18080");
+}
+
+#[test]
+fn recovery_dry_run_makes_no_changes_and_reports_planned_actions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = tmp.path().join("settings.json");
+    std::fs::write(&settings, r#"{"editor.fontSize": 14}"#).unwrap();
+    let backup_dir = tmp.path().join("backups");
+    let app = fake_vscode_app(&settings);
+    setup_app(
+        &app,
+        &tmp.path().join("agent-ai-shim.exe"),
+        18080,
+        &backup_dir,
+    )
+    .unwrap();
+
+    let before = std::fs::read_to_string(&settings).unwrap();
+    let report = recover_internet(RecoveryOptions {
+        dry_run: true,
+        gui_pid: None,
+        backup_dir,
+        app_entries: vec![AppEntry {
+            configured: true,
+            ..app
+        }],
+    });
+    assert!(report.dry_run);
+    assert!(!report.actions.is_empty());
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), before);
+}
+
+#[test]
+fn scanner_discovers_jetbrains_cli_and_custom_apps_and_parses_appx_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path().join("LocalAppData");
+    let appdata = tmp.path().join("AppData");
+    let bin_dir = tmp.path().join("PathBin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::write(bin_dir.join("codex.cmd"), "@echo off\r\n").unwrap();
+    std::fs::write(bin_dir.join("git.exe"), b"fake-git").unwrap();
+
+    // JetBrains product-info.json fixture
+    let idea_dir = local.join("Programs").join("IntelliJ IDEA");
+    std::fs::create_dir_all(idea_dir.join("bin")).unwrap();
+    std::fs::write(idea_dir.join("bin").join("idea64.exe"), b"fake-idea").unwrap();
+    let product_info = r#"{
+        "name": "IntelliJ IDEA Ultimate",
+        "dataDirectoryName": "IntelliJIdea2025.1",
+        "launch": [{"launcherPath": "bin/idea64.exe"}]
+    }"#;
+    std::fs::write(idea_dir.join("product-info.json"), product_info).unwrap();
+
+    let custom_exe = tmp.path().join("my-custom-ai.exe");
+    std::fs::write(&custom_exe, b"fake-custom").unwrap();
+    let custom = AppEntry {
+        id: "my-custom-ai".to_string(),
+        display_name: "My Custom AI".to_string(),
+        family: AppFamily::Custom,
+        exe_path: Some(custom_exe.clone()),
+        config_path: None,
+        is_cli: false,
+        is_msix: false,
+        installed: false,
+        configured: false,
+        custom: false,
+    };
+
+    let roots = ScanRoots {
+        appdata: Some(appdata.clone()),
+        local_appdata: Some(local),
+        path_dirs: vec![bin_dir],
+        backup_dir: Some(appdata.join("AgentAIProxy").join("app-backups")),
+        ..ScanRoots::default()
+    };
+
+    let apps = scan_installed_apps_in(&roots, &[custom], false);
+    assert!(apps.iter().any(|a| a.id == "codex-cli" && a.installed));
+    assert!(apps.iter().any(|a| a.id == "agent-git" && a.installed));
+    assert!(apps.iter().any(|a| {
+        a.family == AppFamily::JetBrains
+            && a.installed
+            && a.config_path
+                .as_ref()
+                .is_some_and(|p| p.ends_with("proxy.settings.xml"))
+    }));
+    assert!(
+        apps.iter()
+            .any(|a| a.id == "my-custom-ai" && a.installed && a.custom)
+    );
+
+    let jb = parse_jetbrains_product_info(product_info, &idea_dir, &roots).unwrap();
+    assert_eq!(jb.display_name, "IntelliJ IDEA Ultimate");
+
+    let appx = r#"<?xml version="1.0" encoding="utf-8"?>
+        <Package>
+          <Applications>
+            <Application Id="App" Executable="app\Codex.exe">
+              <uap5:Extension Category="windows.appExecutionAlias">
+                <uap5:AppExecutionAlias>
+                  <uap5:ExecutionAlias Alias="Codex.exe" />
+                </uap5:AppExecutionAlias>
+              </uap5:Extension>
+            </Application>
+          </Applications>
+        </Package>"#;
+    let meta = parse_appx_manifest_metadata(appx);
+    assert_eq!(meta.executable.as_deref(), Some(r"app\Codex.exe"));
+    assert_eq!(meta.execution_alias.as_deref(), Some("Codex.exe"));
+}
+
+#[test]
+fn launcher_builds_proxy_env_chromium_flag_and_cmd_wrapper() {
+    let desktop_app = AppEntry {
+        id: "cursor".to_string(),
+        display_name: "Cursor".to_string(),
+        family: AppFamily::Cursor,
+        exe_path: Some(PathBuf::from(r"C:\Apps\Cursor\Cursor.exe")),
+        config_path: None,
+        is_cli: false,
+        is_msix: false,
+        installed: true,
+        configured: false,
+        custom: false,
+    };
+    assert!(uses_chromium_proxy_flag(&desktop_app));
+    let spec = build_launch_spec(&desktop_app, 18080, &["--new-window".into()]).unwrap();
+    assert_eq!(
+        spec.args,
+        vec![
+            "--proxy-server=http://127.0.0.1:18080".to_string(),
+            "--new-window".to_string()
+        ]
+    );
+    assert_eq!(spec.env.get("HTTP_PROXY").map(String::as_str), Some("http://127.0.0.1:18080"));
+    assert_eq!(spec.env.get("https_proxy").map(String::as_str), Some("http://127.0.0.1:18080"));
+    assert_eq!(
+        spec.env.get("NO_PROXY").map(String::as_str),
+        Some("localhost,127.0.0.1,::1")
+    );
+    assert_eq!(spec.env.get("NODE_USE_ENV_PROXY").map(String::as_str), Some("1"));
+
+    let cli_app = AppEntry {
+        id: "codex-cli".to_string(),
+        display_name: "Codex CLI".to_string(),
+        family: AppFamily::Codex,
+        exe_path: Some(PathBuf::from(r"C:\Tools\codex.cmd")),
+        config_path: None,
+        is_cli: true,
+        is_msix: false,
+        installed: true,
+        configured: false,
+        custom: false,
+    };
+    assert!(!uses_chromium_proxy_flag(&cli_app));
+    let cli_spec = build_launch_spec(&cli_app, 18080, &["--help".into()]).unwrap();
+    assert_eq!(cli_spec.args[0], "/c");
+    assert_eq!(cli_spec.args[1], r"C:\Tools\codex.cmd");
+    assert_eq!(cli_spec.args[2], "--help");
+}
+
+#[test]
+fn cli_shim_setup_and_rollback_creates_and_removes_agent_git_shim() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shims_dir = tmp.path().join("shims");
+    let backup_dir = tmp.path().join("backups");
+    let shim_exe = tmp.path().join("agent-ai-shim.exe");
+    let git_app = AppEntry {
+        id: "agent-git".to_string(),
+        display_name: "Git (agent-git)".to_string(),
+        family: AppFamily::Git,
+        exe_path: Some(PathBuf::from(r"C:\Program Files\Git\cmd\git.exe")),
+        config_path: None,
+        is_cli: true,
+        is_msix: false,
+        installed: true,
+        configured: false,
+        custom: false,
+    };
+
+    let report = setup_app_with_paths(
+        &git_app,
+        &shim_exe,
+        18080,
+        &backup_dir,
+        Some(&shims_dir),
+        &[],
+    )
+    .unwrap();
+    let expected_shim = shims_dir.join("agent-git.cmd");
+    assert_eq!(report.created_shims, vec![expected_shim.clone()]);
+    let content = std::fs::read_to_string(&expected_shim).unwrap();
+    assert!(content.contains("--launch agent-git -- %*"));
+
+    rollback_app(&git_app, &backup_dir).unwrap();
+    assert!(!expected_shim.exists());
+}
+
+#[test]
+fn windows_pac_ownership_preserves_third_party_entries() {
+    let pid = std::process::id();
+    let internet_key = format!(r"Software\AgentAIProxy\Test\{pid}\InternetSettings");
+    let env_key = format!(r"Software\AgentAIProxy\Test\{pid}\Env");
+    let state_key = format!(r"Software\AgentAIProxy\Test\{pid}\State");
+
+    // 1. Owned PAC roundtrip
+    windows_pac::enable_selective_pac_at(&internet_key, &state_key, 18080, false).unwrap();
+    assert_eq!(
+        windows_pac::active_owned_pac_at(&internet_key, &state_key).unwrap(),
+        Some("http://127.0.0.1:18080/proxy.pac".to_string())
+    );
+    assert!(windows_pac::disable_owned_pac_at(&internet_key, &state_key, false).unwrap());
+    assert_eq!(
+        windows_pac::active_owned_pac_at(&internet_key, &state_key).unwrap(),
+        None
+    );
+
+    // 2. Owned proxy env roundtrip
+    windows_pac::set_user_proxy_env_at(&env_key, &state_key, 18080, false).unwrap();
+    assert!(windows_pac::has_owned_proxy_env_at(&env_key, &state_key).unwrap());
+    assert!(windows_pac::clear_owned_proxy_env_at(&env_key, &state_key, false).unwrap());
+    assert!(!windows_pac::has_owned_proxy_env_at(&env_key, &state_key).unwrap());
+
+    // 3. Clearing when nothing is owned returns false cleanly
+    assert!(!windows_pac::disable_owned_pac_at(&internet_key, &state_key, false).unwrap());
+    assert!(!windows_pac::clear_owned_proxy_env_at(&env_key, &state_key, false).unwrap());
+
+    // 4. Third-party PAC written after AgentAIProxy is NEVER removed by disable_owned_pac_at
+    let third_party_state = format!(r"Software\AgentAIProxy\Test\{pid}\ThirdPartyState");
+    windows_pac::enable_selective_pac_at(&internet_key, &state_key, 18080, false).unwrap();
+    windows_pac::enable_selective_pac_at(&internet_key, &third_party_state, 3128, false).unwrap();
+    assert!(!windows_pac::disable_owned_pac_at(&internet_key, &state_key, false).unwrap());
+    assert_eq!(
+        windows_pac::active_owned_pac_at(&internet_key, &third_party_state).unwrap(),
+        Some("http://127.0.0.1:3128/proxy.pac".to_string())
+    );
+    assert!(windows_pac::disable_owned_pac_at(&internet_key, &third_party_state, false).unwrap());
+}
+
+#[allow(dead_code)]
+fn _unused(_p: PathBuf) {}

@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>AgentAIProxy</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, sans-serif;
+      width: 240px;
+      margin: 0;
+      padding: 12px;
+      background: #0f172a;
+      color: #e2e8f0;
+    }
+    h1 {
+      font-size: 14px;
+      margin: 0 0 8px 0;
+    }
+    .status {
+      font-size: 12px;
+      margin-bottom: 10px;
+      color: #94a3b8;
+    }
+    button {
+      width: 100%;
+      padding: 8px;
+      border: 0;
+      border-radius: 6px;
+      background: #2563eb;
+      color: #ffffff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary {
+      margin-top: 6px;
+      background: #334155;
+    }
+  </style>
+</head>
+<body>
+  <h1>AgentAIProxy</h1>
+  <div id="status" class="status">Checking proxy status...</div>
+  <button id="toggleBtn" type="button">Toggle Selective Proxy</button>
+  <button id="refreshBtn" class="secondary" type="button">Re-check Bridge</button>
+  <script src="popup.js"></script>
+</body>
+</html>

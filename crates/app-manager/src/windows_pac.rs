@@ -1,0 +1,430 @@
+use std::ptr::{null, null_mut};
+
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HWND, LPARAM, WPARAM,
+};
+use windows_sys::Win32::Networking::WinInet::{
+    INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+};
+
+use crate::{AppManagerError, Result};
+
+const INTERNET_SETTINGS_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+const USER_ENV_SUBKEY: &str = r"Environment";
+const OWNERSHIP_STATE_SUBKEY: &str = r"Software\AgentAIProxy\State";
+
+const VAL_AUTO_CONFIG_URL: &str = "AutoConfigURL";
+const VAL_OWNED_PAC_URL: &str = "OwnedPacUrl";
+const VAL_OWNED_PROXY_ENV: &str = "OwnedProxyEnv";
+const OWNED_NO_PROXY: &str = "localhost,127.0.0.1,::1";
+const PROXY_ENV_VARS: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
+
+/// Enables selective PAC in `HKCU\...\Internet Settings\AutoConfigURL` pointing to
+/// `http://127.0.0.1:<port>/proxy.pac` and marks ownership so `disable_owned_pac` never
+/// removes third-party/corporate PAC configurations.
+pub fn enable_selective_pac(port: u16) -> Result<()> {
+    enable_selective_pac_at(
+        INTERNET_SETTINGS_SUBKEY,
+        OWNERSHIP_STATE_SUBKEY,
+        port,
+        true,
+    )
+}
+
+/// Disables `AutoConfigURL` ONLY if it is currently owned by `AgentAIProxy`.
+/// Returns `true` if an owned PAC entry was removed.
+pub fn disable_owned_pac() -> Result<bool> {
+    disable_owned_pac_at(INTERNET_SETTINGS_SUBKEY, OWNERSHIP_STATE_SUBKEY, true)
+}
+
+/// Returns the active `AutoConfigURL` if and only if it is currently owned by `AgentAIProxy`.
+pub fn active_owned_pac() -> Result<Option<String>> {
+    active_owned_pac_at(INTERNET_SETTINGS_SUBKEY, OWNERSHIP_STATE_SUBKEY)
+}
+
+/// Sets per-user `HKCU\Environment` proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+/// `NO_PROXY`) and broadcasts `WM_SETTINGCHANGE`.
+pub fn set_user_proxy_env(port: u16) -> Result<()> {
+    set_user_proxy_env_at(USER_ENV_SUBKEY, OWNERSHIP_STATE_SUBKEY, port, true)
+}
+
+/// Removes `HKCU\Environment` proxy variables ONLY if their values are owned by `AgentAIProxy`.
+/// Returns `true` if any owned variable was removed.
+pub fn clear_owned_proxy_env() -> Result<bool> {
+    clear_owned_proxy_env_at(USER_ENV_SUBKEY, OWNERSHIP_STATE_SUBKEY, true)
+}
+
+/// Returns `true` if `AgentAIProxy` currently owns proxy variables in `HKCU\Environment`.
+pub fn has_owned_proxy_env() -> Result<bool> {
+    has_owned_proxy_env_at(USER_ENV_SUBKEY, OWNERSHIP_STATE_SUBKEY)
+}
+
+#[doc(hidden)]
+pub fn enable_selective_pac_at(
+    internet_subkey: &str,
+    state_subkey: &str,
+    port: u16,
+    notify: bool,
+) -> Result<()> {
+    if port == 0 {
+        return Err(AppManagerError::InvalidInput(
+            "PAC port must be non-zero".to_string(),
+        ));
+    }
+    let pac_url = format!("http://127.0.0.1:{port}/proxy.pac");
+    reg_write_sz(internet_subkey, VAL_AUTO_CONFIG_URL, &pac_url)?;
+    reg_write_sz(state_subkey, VAL_OWNED_PAC_URL, &pac_url)?;
+    if notify {
+        notify_wininet_changed();
+    }
+    Ok(())
+}
+
+#[doc(hidden)]
+pub fn active_owned_pac_at(internet_subkey: &str, state_subkey: &str) -> Result<Option<String>> {
+    let Some(owned) = reg_read_sz(state_subkey, VAL_OWNED_PAC_URL)? else {
+        return Ok(None);
+    };
+    let Some(current) = reg_read_sz(internet_subkey, VAL_AUTO_CONFIG_URL)? else {
+        return Ok(None);
+    };
+    if current == owned {
+        Ok(Some(current))
+    } else {
+        Ok(None)
+    }
+}
+
+#[doc(hidden)]
+pub fn disable_owned_pac_at(
+    internet_subkey: &str,
+    state_subkey: &str,
+    notify: bool,
+) -> Result<bool> {
+    let Some(owned) = reg_read_sz(state_subkey, VAL_OWNED_PAC_URL)? else {
+        return Ok(false);
+    };
+    let current = reg_read_sz(internet_subkey, VAL_AUTO_CONFIG_URL)?;
+    let mut removed = false;
+    if current.as_deref() == Some(owned.as_str()) {
+        reg_delete_value(internet_subkey, VAL_AUTO_CONFIG_URL)?;
+        removed = true;
+    }
+    reg_delete_value(state_subkey, VAL_OWNED_PAC_URL)?;
+    if removed && notify {
+        notify_wininet_changed();
+    }
+    Ok(removed)
+}
+
+#[doc(hidden)]
+pub fn set_user_proxy_env_at(
+    env_subkey: &str,
+    state_subkey: &str,
+    port: u16,
+    notify: bool,
+) -> Result<()> {
+    if port == 0 {
+        return Err(AppManagerError::InvalidInput(
+            "proxy env port must be non-zero".to_string(),
+        ));
+    }
+    let proxy_val = format!("http://127.0.0.1:{port}");
+    for var in PROXY_ENV_VARS {
+        reg_write_sz(env_subkey, var, &proxy_val)?;
+    }
+    reg_write_sz(env_subkey, "NO_PROXY", OWNED_NO_PROXY)?;
+    reg_write_sz(state_subkey, VAL_OWNED_PROXY_ENV, &proxy_val)?;
+    if notify {
+        broadcast_environment_change();
+    }
+    Ok(())
+}
+
+#[doc(hidden)]
+pub fn has_owned_proxy_env_at(env_subkey: &str, state_subkey: &str) -> Result<bool> {
+    let Some(owned_proxy) = reg_read_sz(state_subkey, VAL_OWNED_PROXY_ENV)? else {
+        return Ok(false);
+    };
+    for var in PROXY_ENV_VARS {
+        if let Some(cur) = reg_read_sz(env_subkey, var)?
+            && cur == owned_proxy
+        {
+            return Ok(true);
+        }
+    }
+    if let Some(cur_no_proxy) = reg_read_sz(env_subkey, "NO_PROXY")?
+        && cur_no_proxy == OWNED_NO_PROXY
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[doc(hidden)]
+pub fn clear_owned_proxy_env_at(
+    env_subkey: &str,
+    state_subkey: &str,
+    notify: bool,
+) -> Result<bool> {
+    let Some(owned_proxy) = reg_read_sz(state_subkey, VAL_OWNED_PROXY_ENV)? else {
+        return Ok(false);
+    };
+
+    let mut removed_any = false;
+    for var in PROXY_ENV_VARS {
+        if let Some(cur) = reg_read_sz(env_subkey, var)?
+            && cur == owned_proxy
+        {
+            reg_delete_value(env_subkey, var)?;
+            removed_any = true;
+        }
+    }
+    if let Some(cur_no_proxy) = reg_read_sz(env_subkey, "NO_PROXY")?
+        && cur_no_proxy == OWNED_NO_PROXY
+    {
+        reg_delete_value(env_subkey, "NO_PROXY")?;
+        removed_any = true;
+    }
+
+    reg_delete_value(state_subkey, VAL_OWNED_PROXY_ENV)?;
+    if removed_any && notify {
+        broadcast_environment_change();
+    }
+    Ok(removed_any)
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            close_reg_key(self.0);
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn close_reg_key(hkey: HKEY) {
+    // SAFETY: `hkey` is an owned handle opened by `RegOpenKeyExW` or `RegCreateKeyExW`.
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+}
+
+#[allow(unsafe_code)]
+fn reg_write_sz(subkey: &str, value_name: &str, data: &str) -> Result<()> {
+    let subkey_w = to_wide_null(subkey);
+    let name_w = to_wide_null(value_name);
+    let data_w = to_wide_null(data);
+    let byte_len = u32::try_from(data_w.len() * std::mem::size_of::<u16>())
+        .map_err(|_| AppManagerError::InvalidInput("registry string too long".to_string()))?;
+
+    let mut hkey: HKEY = null_mut();
+    // SAFETY: Null-terminated UTF-16 subkey under `HKEY_CURRENT_USER`; `hkey` receives
+    // an owned registry key handle wrapped immediately in `RegKeyGuard`.
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            null(),
+            &raw mut hkey,
+            null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(AppManagerError::Win32 {
+            op: "RegCreateKeyExW",
+            code: status,
+        });
+    }
+    let _guard = RegKeyGuard(hkey);
+
+    // SAFETY: `hkey` is open with `KEY_WRITE`, `name_w` is null-terminated UTF-16, and
+    // `data_w` is valid for `byte_len` bytes including its null terminator.
+    let set_status = unsafe {
+        RegSetValueExW(
+            hkey,
+            name_w.as_ptr(),
+            0,
+            REG_SZ,
+            data_w.as_ptr().cast::<u8>(),
+            byte_len,
+        )
+    };
+    if set_status != ERROR_SUCCESS {
+        return Err(AppManagerError::Win32 {
+            op: "RegSetValueExW",
+            code: set_status,
+        });
+    }
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+fn reg_read_sz(subkey: &str, value_name: &str) -> Result<Option<String>> {
+    let subkey_w = to_wide_null(subkey);
+    let name_w = to_wide_null(value_name);
+
+    let mut hkey: HKEY = null_mut();
+    // SAFETY: `subkey_w` is null-terminated UTF-16; `hkey` receives an owned handle wrapped in `RegKeyGuard`.
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            KEY_READ,
+            &raw mut hkey,
+        )
+    };
+    if open_status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if open_status != ERROR_SUCCESS {
+        return Err(AppManagerError::Win32 {
+            op: "RegOpenKeyExW",
+            code: open_status,
+        });
+    }
+    let _guard = RegKeyGuard(hkey);
+
+    let mut val_type: u32 = 0;
+    let mut byte_len: u32 = 0;
+    // SAFETY: Querying size only (`lpData = null_mut()`).
+    let size_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            null_mut(),
+            &raw mut val_type,
+            null_mut(),
+            &raw mut byte_len,
+        )
+    };
+    if size_status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if size_status != ERROR_SUCCESS && size_status != ERROR_MORE_DATA {
+        return Err(AppManagerError::Win32 {
+            op: "RegQueryValueExW(size)",
+            code: size_status,
+        });
+    }
+    if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+        return Ok(None);
+    }
+
+    let word_len = (byte_len as usize).div_ceil(2).max(1);
+    let mut buf = vec![0u16; word_len];
+    let mut actual_bytes = u32::try_from(buf.len() * std::mem::size_of::<u16>())
+        .map_err(|_| AppManagerError::InvalidInput("registry value too large".to_string()))?;
+
+    // SAFETY: `buf` is allocated with `actual_bytes` capacity matching `hkey` and `name_w`.
+    let read_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            null_mut(),
+            &raw mut val_type,
+            buf.as_mut_ptr().cast::<u8>(),
+            &raw mut actual_bytes,
+        )
+    };
+    if read_status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if read_status != ERROR_SUCCESS {
+        return Err(AppManagerError::Win32 {
+            op: "RegQueryValueExW",
+            code: read_status,
+        });
+    }
+
+    let used_words = (actual_bytes as usize) / 2;
+    let slice = &buf[..used_words.min(buf.len())];
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    Ok(Some(String::from_utf16_lossy(&slice[..end])))
+}
+
+#[allow(unsafe_code)]
+fn reg_delete_value(subkey: &str, value_name: &str) -> Result<()> {
+    let subkey_w = to_wide_null(subkey);
+    let name_w = to_wide_null(value_name);
+
+    let mut hkey: HKEY = null_mut();
+    // SAFETY: `subkey_w` is null-terminated UTF-16; `hkey` receives an owned handle wrapped in `RegKeyGuard`.
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            KEY_WRITE,
+            &raw mut hkey,
+        )
+    };
+    if open_status == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if open_status != ERROR_SUCCESS {
+        return Err(AppManagerError::Win32 {
+            op: "RegOpenKeyExW",
+            code: open_status,
+        });
+    }
+    let _guard = RegKeyGuard(hkey);
+
+    // SAFETY: `hkey` is open with `KEY_WRITE` and `name_w` is null-terminated UTF-16.
+    let del_status = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
+    if del_status != ERROR_SUCCESS && del_status != ERROR_FILE_NOT_FOUND {
+        return Err(AppManagerError::Win32 {
+            op: "RegDeleteValueW",
+            code: del_status,
+        });
+    }
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+fn notify_wininet_changed() {
+    // SAFETY: `InternetSetOptionW` with `INTERNET_OPTION_SETTINGS_CHANGED` / `REFRESH`
+    // takes null handle, null buffer, and zero length per WinINET documentation.
+    unsafe {
+        let _ = InternetSetOptionW(null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, null(), 0);
+        let _ = InternetSetOptionW(null_mut(), INTERNET_OPTION_REFRESH, null(), 0);
+    }
+}
+
+#[allow(unsafe_code)]
+fn broadcast_environment_change() {
+    let env_w = to_wide_null("Environment");
+    let mut result: usize = 0;
+    // SAFETY: `env_w` is a valid null-terminated UTF-16 string pointer cast to `LPARAM`,
+    // and `SendMessageTimeoutW` uses `SMTO_ABORTIFHUNG` with a 1000ms timeout.
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST as HWND,
+            WM_SETTINGCHANGE,
+            0 as WPARAM,
+            env_w.as_ptr() as LPARAM,
+            SMTO_ABORTIFHUNG,
+            1000,
+            &raw mut result,
+        );
+    }
+}
