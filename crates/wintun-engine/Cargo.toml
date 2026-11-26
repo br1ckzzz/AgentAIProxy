@@ -10,7 +10,7 @@ agent-ai-proxy-core = { path = "../core" }
 agent-ai-proxy-dns-engine = { path = "../dns-engine" }
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
 thiserror.workspace = true
-tokio = { version = "1.43", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio = { version = "1.43", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

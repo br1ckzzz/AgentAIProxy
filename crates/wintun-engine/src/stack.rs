@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::windows::io::AsRawSocket;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use agent_ai_proxy_core::{
@@ -16,7 +16,7 @@ use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{
     Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState,
 };
-use smoltcp::time::Instant as SmolInstant;
+use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket as TokioTcpSocket, TcpStream};
@@ -250,11 +250,14 @@ enum FlowAction {
     DirectBypass { domain: String, port: u16 },
 }
 
+const TCP_IDLE_TIMEOUT_SECS: u64 = 60;
+const TCP_KEEP_ALIVE_SECS: u64 = 30;
+
 struct FlowEntry {
     handle: SocketHandle,
     to_upstream_tx: Option<mpsc::Sender<Vec<u8>>>,
     from_upstream_rx: mpsc::Receiver<Vec<u8>>,
-    upstream_closed: Arc<AtomicBool>,
+    from_upstream_eof: bool,
     pending_tx: Vec<u8>,
     pending_offset: usize,
 }
@@ -510,11 +513,14 @@ impl TunStack {
                 }
             }
 
-            // If client half-closed (FIN received from TUN), close our upstream sender so EOF propagates.
-            if matches!(
-                sock.state(),
-                TcpState::CloseWait | TcpState::LastAck | TcpState::Closing | TcpState::Closed
-            ) {
+            // If client half-closed (FIN received from TUN), close our upstream sender only after
+            // all buffered RX bytes in smoltcp have been drained into the relay channel.
+            if !sock.can_recv()
+                && matches!(
+                    sock.state(),
+                    TcpState::CloseWait | TcpState::LastAck | TcpState::Closing | TcpState::Closed
+                )
+            {
                 flow.to_upstream_tx.take();
             }
 
@@ -529,9 +535,12 @@ impl TunStack {
                         Ok(data) if !data.is_empty() => {
                             flow.pending_tx = data;
                         }
-                        Ok(_) => continue,
+                        Ok(_) => {
+                            wrote_any = true;
+                            continue;
+                        }
                         Err(mpsc::error::TryRecvError::Disconnected) => {
-                            flow.upstream_closed.store(true, Ordering::Relaxed);
+                            flow.from_upstream_eof = true;
                             break;
                         }
                         Err(mpsc::error::TryRecvError::Empty) => break,
@@ -552,7 +561,7 @@ impl TunStack {
                 }
             }
 
-            if flow.upstream_closed.load(Ordering::Relaxed)
+            if flow.from_upstream_eof
                 && flow.pending_offset >= flow.pending_tx.len()
                 && sock.may_send()
             {
@@ -598,6 +607,8 @@ impl TunStack {
         let rx_buf = TcpSocketBuffer::new(vec![0u8; TCP_RING_CAPACITY]);
         let tx_buf = TcpSocketBuffer::new(vec![0u8; TCP_RING_CAPACITY]);
         let mut sock = TcpSocket::new(rx_buf, tx_buf);
+        sock.set_timeout(Some(SmolDuration::from_secs(TCP_IDLE_TIMEOUT_SECS)));
+        sock.set_keep_alive(Some(SmolDuration::from_secs(TCP_KEEP_ALIVE_SECS)));
         let endpoint = IpListenEndpoint {
             addr: Some(IpAddress::Ipv4(Ipv4Address::from_octets(
                 key.dst_ip.octets(),
@@ -611,8 +622,6 @@ impl TunStack {
 
         let (to_upstream_tx, to_upstream_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
         let (from_upstream_tx, from_upstream_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
-        let upstream_closed = Arc::new(AtomicBool::new(false));
-        let closed_clone = Arc::clone(&upstream_closed);
         let bridge_port = self.bridge_port;
         let tun_if_index = self.tun_if_index;
         let logger = self.logger.clone();
@@ -645,7 +654,6 @@ impl TunStack {
             {
                 log.push(LogLevel::Warn, "Wintun", msg);
             }
-            closed_clone.store(true, Ordering::Relaxed);
         });
 
         self.flows.insert(
@@ -654,7 +662,7 @@ impl TunStack {
                 handle,
                 to_upstream_tx: Some(to_upstream_tx),
                 from_upstream_rx,
-                upstream_closed,
+                from_upstream_eof: false,
                 pending_tx: Vec::new(),
                 pending_offset: 0,
             },

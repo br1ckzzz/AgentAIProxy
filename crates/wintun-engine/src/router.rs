@@ -78,6 +78,21 @@ pub fn netsh_configure_commands(adapter_name: &str) -> Vec<Vec<String>> {
     ]
 }
 
+/// Builds the `netsh` fallback argument list used to update an existing `198.18.0.0/15` route
+/// (for example, the automatic on-link `/15` route created by `netsh interface ipv4 set address`).
+pub fn netsh_set_route_command(adapter_name: &str) -> Vec<String> {
+    vec![
+        "interface".into(),
+        "ipv4".into(),
+        "set".into(),
+        "route".into(),
+        format!("prefix={WINTUN_ROUTE_PREFIX}"),
+        format!("interface={adapter_name}"),
+        "metric=5".into(),
+        "store=active".into(),
+    ]
+}
+
 /// Builds the `netsh` argument list used to remove the `198.18.0.0/15` route on shutdown.
 pub fn netsh_cleanup_commands(adapter_name: &str) -> Vec<Vec<String>> {
     vec![vec![
@@ -123,14 +138,7 @@ impl WintunRouter {
         let adapter = WintunAdapter::create(lib, WINTUN_ADAPTER_NAME, WINTUN_TUNNEL_TYPE)?;
         let tun_if_index = adapter.interface_index().ok();
 
-        for args in netsh_configure_commands(WINTUN_ADAPTER_NAME) {
-            if args.iter().any(|a| a.contains("0.0.0.0/0")) {
-                return Err(WintunError::Route(
-                    "refusing to install 0.0.0.0/0 default route in split-tunnel mode".into(),
-                ));
-            }
-            run_netsh(&args)?;
-        }
+        configure_interface_and_routes(WINTUN_ADAPTER_NAME)?;
 
         let session = match adapter.start_session(WINTUN_SESSION_RING_CAPACITY) {
             Ok(s) => s,
@@ -228,7 +236,8 @@ fn run_router_loop(
     stop_flag: Arc<AtomicBool>,
     logger: Option<Arc<LogRingBuffer>>,
 ) {
-    let rt = match tokio::runtime::Builder::new_current_thread()
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
     {
@@ -255,52 +264,82 @@ fn run_router_loop(
         logger.clone(),
     );
 
-    rt.block_on(async move {
-        while !stop_flag.load(Ordering::Relaxed) {
-            let mut processed = 0usize;
-            for _ in 0..64 {
-                match session.receive_packet() {
-                    Ok(Some(pkt)) => {
-                        stack.process_inbound_packet(&pkt, &rt_handle);
-                        processed += 1;
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        if let Some(log) = &logger {
-                            log.push(
-                                LogLevel::Warn,
-                                "Wintun",
-                                format!("Wintun receive error: {err}"),
-                            );
-                        }
-                        break;
-                    }
+    // Run the synchronous Wintun wait/poll loop on this dedicated OS thread so
+    // `wait_read_event` never stalls async upstream relay tasks on the 2-thread Tokio pool.
+    while !stop_flag.load(Ordering::Relaxed) {
+        let mut processed = 0usize;
+        for _ in 0..64 {
+            match session.receive_packet() {
+                Ok(Some(pkt)) => {
+                    stack.process_inbound_packet(&pkt, &rt_handle);
+                    processed += 1;
                 }
-            }
-
-            stack.poll_and_relay(&rt_handle);
-
-            let outbound = stack.drain_outbound_packets();
-            let sent_count = outbound.len();
-            for pkt in outbound {
-                if let Err(err) = session.send_packet(&pkt)
-                    && let Some(log) = &logger
-                {
-                    log.push(
-                        LogLevel::Warn,
-                        "Wintun",
-                        format!("Wintun send error: {err}"),
-                    );
+                Ok(None) => break,
+                Err(err) => {
+                    if let Some(log) = &logger {
+                        log.push(
+                            LogLevel::Warn,
+                            "Wintun",
+                            format!("Wintun receive error: {err}"),
+                        );
+                    }
+                    break;
                 }
-            }
-
-            tokio::task::yield_now().await;
-
-            if processed == 0 && sent_count == 0 {
-                let _ = session.wait_read_event(5);
             }
         }
-    });
+
+        stack.poll_and_relay(&rt_handle);
+
+        let outbound = stack.drain_outbound_packets();
+        let sent_count = outbound.len();
+        for pkt in outbound {
+            if let Err(err) = session.send_packet(&pkt)
+                && let Some(log) = &logger
+            {
+                log.push(
+                    LogLevel::Warn,
+                    "Wintun",
+                    format!("Wintun send error: {err}"),
+                );
+            }
+        }
+
+        if processed == 0 && sent_count == 0 {
+            let _ = session.wait_read_event(5);
+        }
+    }
+}
+
+fn configure_interface_and_routes(adapter_name: &str) -> Result<()> {
+    let commands = netsh_configure_commands(adapter_name);
+    let set_route_fallback = netsh_set_route_command(adapter_name);
+
+    for (idx, args) in commands.iter().enumerate() {
+        if args.iter().any(|a| a.contains("0.0.0.0/0")) {
+            cleanup_routes_best_effort();
+            return Err(WintunError::Route(
+                "refusing to install 0.0.0.0/0 default route in split-tunnel mode".into(),
+            ));
+        }
+
+        let is_add_route = idx + 1 == commands.len() && args.iter().any(|a| a == "add");
+        if let Err(err) = run_netsh(args) {
+            if is_add_route {
+                if set_route_fallback.iter().any(|a| a.contains("0.0.0.0/0")) {
+                    cleanup_routes_best_effort();
+                    return Err(WintunError::Route(
+                        "refusing to install 0.0.0.0/0 default route in split-tunnel mode".into(),
+                    ));
+                }
+                if run_netsh(&set_route_fallback).is_ok() {
+                    continue;
+                }
+            }
+            cleanup_routes_best_effort();
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 fn cleanup_routes_best_effort() {

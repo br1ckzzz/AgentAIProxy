@@ -38,6 +38,7 @@ pub use pid::resolve_tcp_v4_owner_exe;
 pub use router::{
     SplitTunConfig, TunStats, WINTUN_ADAPTER_IP, WINTUN_ADAPTER_MASK, WINTUN_ADAPTER_NAME,
     WINTUN_ROUTE_PREFIX, WintunRouter, netsh_cleanup_commands, netsh_configure_commands,
+    netsh_set_route_command,
 };
 pub use stack::{
     PacketDecision, TUN_MTU, TunStack, TunStatsCounters, build_icmp_port_unreachable,

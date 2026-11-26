@@ -10,7 +10,7 @@ use agent_ai_proxy_wintun_engine::{
     PacketDecision, SplitTunConfig, TUN_MTU, TunStack, TunStatsCounters, WINTUN_ADAPTER_NAME,
     WINTUN_ROUTE_PREFIX, WintunRouter, build_icmp_port_unreachable, handle_ipv4_packet,
     handle_ipv4_packet_with_pid_lookup, netsh_cleanup_commands, netsh_configure_commands,
-    resolve_tcp_v4_owner_exe,
+    netsh_set_route_command, resolve_tcp_v4_owner_exe,
 };
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -223,9 +223,15 @@ fn icmp_port_unreachable_has_type3_code3_and_valid_checksums() {
 #[test]
 fn netsh_routes_never_install_default_gateway_only_fake_ip_cidr() {
     let setup = netsh_configure_commands(WINTUN_ADAPTER_NAME);
+    let fallback = netsh_set_route_command(WINTUN_ADAPTER_NAME);
     let cleanup = netsh_cleanup_commands(WINTUN_ADAPTER_NAME);
 
-    let all_args: Vec<String> = setup.into_iter().chain(cleanup).flatten().collect();
+    let all_args: Vec<String> = setup
+        .into_iter()
+        .chain(std::iter::once(fallback))
+        .chain(cleanup)
+        .flatten()
+        .collect();
     assert!(
         all_args.iter().all(|a| !a.contains("0.0.0.0/0")),
         "0.0.0.0/0 must NEVER appear in split-tunnel route commands"
@@ -449,4 +455,147 @@ async fn tun_stack_relays_tcp_through_connect_bridge_and_drops_quic_with_icmp() 
     assert!(stats.bytes_rx.load(Ordering::Relaxed) >= 14);
     assert!(stats.bytes_tx.load(Ordering::Relaxed) >= 14);
     bridge_task.await.expect("bridge task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_upstream_transfer_with_immediate_eof_delivers_all_bytes_without_truncation() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        const PAYLOAD_LEN: usize = 160 * 1024; // >128 KiB and >2.5x smoltcp's 64 KiB TX buffer
+        let expected: Vec<u8> = (0..PAYLOAD_LEN).map(|i| (i % 251) as u8).collect();
+        let expected_clone = expected.clone();
+
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind mock bridge");
+        let bridge_port = listener.local_addr().expect("addr").port();
+
+        let bridge_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            loop {
+                let n = stream.read(&mut tmp).await.expect("read CONNECT");
+                assert!(n > 0, "unexpected EOF waiting for CONNECT");
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .expect("write 200");
+            stream
+                .write_all(&expected_clone)
+                .await
+                .expect("write large upstream payload");
+            stream.shutdown().await.expect("immediate upstream EOF");
+        });
+
+        let fake_ip = Arc::new(FakeIpTable::new());
+        let dst_ip = fake_ip.assign("generativelanguage.googleapis.com");
+        let stats = Arc::new(TunStatsCounters::default());
+        let rt_handle = tokio::runtime::Handle::current();
+
+        let mut stack = TunStack::new(
+            bridge_port,
+            Arc::clone(&fake_ip),
+            None,
+            None,
+            Arc::clone(&stats),
+            None,
+        );
+
+        let mut client_dev = MockClientDevice {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        };
+        let mut client_iface = Interface::new(
+            IfaceConfig::new(HardwareAddress::Ip),
+            &mut client_dev,
+            SmolInstant::from_millis(0),
+        );
+        client_iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(
+                IpAddress::Ipv4(Ipv4Address::new(198, 18, 0, 1)),
+                15,
+            ));
+        });
+
+        let mut client_sockets = SocketSet::new(vec![]);
+        let client_sock = SmolTcpSocket::new(
+            SmolTcpBuffer::new(vec![0u8; 32768]),
+            SmolTcpBuffer::new(vec![0u8; 8192]),
+        );
+        let client_handle = client_sockets.add(client_sock);
+        client_sockets
+            .get_mut::<SmolTcpSocket>(client_handle)
+            .connect(
+                client_iface.context(),
+                (
+                    IpAddress::Ipv4(Ipv4Address::from_octets(dst_ip.octets())),
+                    443,
+                ),
+                55222,
+            )
+            .expect("client connect");
+
+        let start = Instant::now();
+        let mut received = Vec::with_capacity(PAYLOAD_LEN);
+        let mut was_established = false;
+        let mut saw_remote_eof = false;
+
+        while start.elapsed() < Duration::from_secs(10) {
+            let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
+            client_iface.poll(now, &mut client_dev, &mut client_sockets);
+
+            let mut progressed = false;
+            {
+                let sock = client_sockets.get_mut::<SmolTcpSocket>(client_handle);
+                if sock.may_recv() {
+                    was_established = true;
+                }
+                while sock.can_recv() {
+                    let _ = sock.recv(|b| {
+                        received.extend_from_slice(b);
+                        progressed = true;
+                        (b.len(), ())
+                    });
+                }
+                if was_established && !sock.can_recv() && !sock.may_recv() {
+                    saw_remote_eof = true;
+                    break;
+                }
+            }
+
+            while let Some(pkt) = client_dev.tx.pop_front() {
+                stack.process_inbound_packet(&pkt, &rt_handle);
+                progressed = true;
+            }
+            stack.poll_and_relay(&rt_handle);
+            for pkt in stack.drain_outbound_packets() {
+                client_dev.rx.push_back(pkt);
+                progressed = true;
+            }
+
+            if progressed {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        // Drop TunStack before awaiting bridge_task so any stalled relay unblocks on closed channel.
+        drop(stack);
+        tokio::time::timeout(Duration::from_secs(5), bridge_task)
+            .await
+            .expect("bridge task timed out")
+            .expect("bridge task");
+        assert!(saw_remote_eof, "expected clean FIN/EOF after full transfer");
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
+        assert_eq!(stats.bytes_tx.load(Ordering::Relaxed), PAYLOAD_LEN as u64);
+    })
+    .await
+    .expect("large_upstream_transfer_with_immediate_eof_delivers_all_bytes_without_truncation timed out");
 }
