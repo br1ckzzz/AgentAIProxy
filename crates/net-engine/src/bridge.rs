@@ -1,0 +1,671 @@
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use agent_ai_proxy_core::{DpiStrategy, LogLevel, LogRingBuffer, RouteAction, RoutingConfig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+use crate::pac::generate_pac;
+use crate::upstream::{BoxedStream, PrefixedStream, UpstreamTarget, dial_upstream};
+use crate::{NetError, Result};
+
+const MAX_HTTP_REQ_HEADER_BYTES: usize = 64 * 1024;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Optional async domain resolver (used for Smart DNS routing).
+pub trait AsyncDomainLookup: Send + Sync {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>>> + Send + 'a>>;
+}
+
+struct BridgeState {
+    bound_port: u16,
+    socks_port: Option<u16>,
+    upstream: RwLock<UpstreamTarget>,
+    routing: Arc<RwLock<RoutingConfig>>,
+    dpi: RwLock<DpiStrategy>,
+    dns_lookup: Option<Arc<dyn AsyncDomainLookup>>,
+    logger: Option<Arc<LogRingBuffer>>,
+    active: AtomicUsize,
+}
+
+impl BridgeState {
+    fn log(&self, level: LogLevel, message: impl AsRef<str>) {
+        if let Some(logger) = &self.logger {
+            logger.push(level, "Proxy", message);
+        }
+    }
+
+    fn current_upstream(&self) -> UpstreamTarget {
+        self.upstream
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn current_dpi(&self) -> DpiStrategy {
+        self.dpi.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn classify(&self, host: &str) -> RouteAction {
+        self.routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .classify(host)
+    }
+
+    fn pac_script(&self, browser_fallback: bool) -> String {
+        let routing = self.routing.read().unwrap_or_else(|p| p.into_inner());
+        generate_pac(&routing, self.bound_port, browser_fallback)
+    }
+}
+
+struct ActiveConnGuard {
+    state: Arc<BridgeState>,
+}
+
+impl ActiveConnGuard {
+    fn enter(state: Arc<BridgeState>) -> Self {
+        state.active.fetch_add(1, Ordering::Relaxed);
+        Self { state }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.state.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Localhost-only (`127.0.0.1`) HTTP CONNECT + `/proxy.pac` + optional SOCKS5 split-tunnel bridge.
+pub struct LocalProxyBridge {
+    state: Arc<BridgeState>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl LocalProxyBridge {
+    pub async fn start(
+        bind_port: u16,
+        socks_port: Option<u16>,
+        upstream: UpstreamTarget,
+        routing: Arc<RwLock<RoutingConfig>>,
+        dpi: DpiStrategy,
+        dns_lookup: Option<Arc<dyn AsyncDomainLookup>>,
+        logger: Option<Arc<LogRingBuffer>>,
+    ) -> Result<Self> {
+        // Strictly bind to 127.0.0.1 ONLY; never 0.0.0.0.
+        let http_listener =
+            TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, bind_port))).await?;
+        let bound_port = http_listener.local_addr()?.port();
+
+        let socks_listener = match socks_port {
+            Some(sp) => Some(TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, sp))).await?),
+            None => None,
+        };
+        let actual_socks_port = match &socks_listener {
+            Some(l) => Some(l.local_addr()?.port()),
+            None => None,
+        };
+
+        let state = Arc::new(BridgeState {
+            bound_port,
+            socks_port: actual_socks_port,
+            upstream: RwLock::new(upstream),
+            routing,
+            dpi: RwLock::new(dpi),
+            dns_lookup,
+            logger,
+            active: AtomicUsize::new(0),
+        });
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        spawn_http_accept_loop(http_listener, state.clone(), shutdown_rx.clone());
+        if let Some(s_listener) = socks_listener {
+            spawn_socks_accept_loop(s_listener, state.clone(), shutdown_rx);
+        }
+
+        state.log(
+            LogLevel::Info,
+            format!(
+                "LocalProxyBridge listening on 127.0.0.1:{bound_port}{}",
+                actual_socks_port
+                    .map(|p| format!(" (SOCKS5 on 127.0.0.1:{p})"))
+                    .unwrap_or_default()
+            ),
+        );
+
+        Ok(Self { state, shutdown_tx })
+    }
+
+    pub fn bound_port(&self) -> u16 {
+        self.state.bound_port
+    }
+
+    pub fn socks_port(&self) -> Option<u16> {
+        self.state.socks_port
+    }
+
+    pub fn swap_upstream(&self, target: UpstreamTarget) {
+        *self
+            .state
+            .upstream
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = target;
+        self.state
+            .log(LogLevel::Info, "Updated active bridge upstream target");
+    }
+
+    pub fn swap_dpi(&self, dpi: DpiStrategy) {
+        *self.state.dpi.write().unwrap_or_else(|p| p.into_inner()) = dpi;
+        self.state
+            .log(LogLevel::Info, "Updated active bridge DPI strategy");
+    }
+
+    pub fn active_connections(&self) -> usize {
+        self.state.active.load(Ordering::Relaxed)
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+impl Drop for LocalProxyBridge {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn spawn_http_accept_loop(
+    listener: TcpListener,
+    state: Arc<BridgeState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nodelay(true);
+                            let st = state.clone();
+                            tokio::spawn(async move {
+                                let _guard = ActiveConnGuard::enter(st.clone());
+                                if let Err(err) = handle_http_client(stream, &st).await {
+                                    st.log(LogLevel::Debug, format!("HTTP client closed: {err}"));
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            state.log(LogLevel::Warn, format!("HTTP accept error: {err}"));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn spawn_socks_accept_loop(
+    listener: TcpListener,
+    state: Arc<BridgeState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nodelay(true);
+                            let st = state.clone();
+                            tokio::spawn(async move {
+                                let _guard = ActiveConnGuard::enter(st.clone());
+                                if let Err(err) = handle_socks5_client(stream, &st).await {
+                                    st.log(LogLevel::Debug, format!("SOCKS5 client closed: {err}"));
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            state.log(LogLevel::Warn, format!("SOCKS5 accept error: {err}"));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Result<()> {
+    let (head_bytes, leftover) =
+        tokio::time::timeout(HEADER_READ_TIMEOUT, read_http_head(&mut client))
+            .await
+            .map_err(|_| NetError::Timeout)??;
+
+    let head = String::from_utf8_lossy(&head_bytes);
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let _version = parts.next().unwrap_or("HTTP/1.1");
+
+    if method.eq_ignore_ascii_case("GET")
+        && (target == "/proxy.pac" || target.starts_with("/proxy.pac?"))
+    {
+        let fallback = target.contains("fallback=1");
+        let body = state.pac_script(fallback);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        client.write_all(resp.as_bytes()).await?;
+        client.flush().await?;
+        return Ok(());
+    }
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let Some((dest_host, dest_port)) = parse_host_port(target, 443) else {
+            send_http_error(&mut client, 400, "Bad Request").await;
+            return Ok(());
+        };
+        let action = state.classify(&dest_host);
+        if action == RouteAction::BlockUpdater {
+            state.log(
+                LogLevel::Info,
+                format!("Blocked updater host {dest_host}:{dest_port}"),
+            );
+            send_http_error(&mut client, 403, "Forbidden").await;
+            return Ok(());
+        }
+
+        let mut upstream = match dial_for_action(state, action, &dest_host, dest_port).await {
+            Ok(s) => s,
+            Err(err) => {
+                state.log(
+                    LogLevel::Warn,
+                    format!("CONNECT dial failed for {dest_host}:{dest_port}: {err}"),
+                );
+                send_http_error(&mut client, 502, "Bad Gateway").await;
+                return Ok(());
+            }
+        };
+
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+        client.flush().await?;
+
+        let mut inbound = PrefixedStream::new(leftover, client);
+        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await;
+        return Ok(());
+    }
+
+    // Plain HTTP proxy request (GET/POST/etc.)
+    let header_lines: Vec<&str> = lines.collect();
+    let Some((dest_host, dest_port, path_and_query)) =
+        parse_http_proxy_target(target, &header_lines)
+    else {
+        send_http_error(&mut client, 400, "Bad Request").await;
+        return Ok(());
+    };
+
+    let action = state.classify(&dest_host);
+    if action == RouteAction::BlockUpdater {
+        state.log(
+            LogLevel::Info,
+            format!("Blocked updater HTTP request {dest_host}:{dest_port}"),
+        );
+        send_http_error(&mut client, 403, "Forbidden").await;
+        return Ok(());
+    }
+
+    let mut upstream = match dial_for_action(state, action, &dest_host, dest_port).await {
+        Ok(s) => s,
+        Err(err) => {
+            state.log(
+                LogLevel::Warn,
+                format!("HTTP dial failed for {dest_host}:{dest_port}: {err}"),
+            );
+            send_http_error(&mut client, 502, "Bad Gateway").await;
+            return Ok(());
+        }
+    };
+
+    let rewritten = rewrite_http_request(
+        method,
+        &path_and_query,
+        &dest_host,
+        dest_port,
+        &header_lines,
+    );
+    upstream.write_all(rewritten.as_bytes()).await?;
+    upstream.flush().await?;
+
+    let mut inbound = PrefixedStream::new(leftover, client);
+    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await;
+    Ok(())
+}
+
+async fn handle_socks5_client(mut client: TcpStream, state: &BridgeState) -> Result<()> {
+    let mut greet = [0u8; 2];
+    tokio::time::timeout(HEADER_READ_TIMEOUT, client.read_exact(&mut greet))
+        .await
+        .map_err(|_| NetError::Timeout)??;
+    if greet[0] != 0x05 {
+        return Err(NetError::SocksError("expected SOCKS5 greeting".to_string()));
+    }
+    let nmethods = greet[1] as usize;
+    let mut methods = vec![0u8; nmethods];
+    client.read_exact(&mut methods).await?;
+    if !methods.contains(&0x00) {
+        let _ = client.write_all(&[0x05, 0xff]).await;
+        return Err(NetError::SocksError(
+            "client did not offer NoAuth".to_string(),
+        ));
+    }
+    client.write_all(&[0x05, 0x00]).await?;
+
+    let mut req_head = [0u8; 4];
+    client.read_exact(&mut req_head).await?;
+    if req_head[0] != 0x05 {
+        return Err(NetError::SocksError(
+            "invalid SOCKS5 request version".to_string(),
+        ));
+    }
+    let cmd = req_head[1];
+    let atyp = req_head[3];
+
+    let dest_host = match atyp {
+        0x01 => {
+            let mut b = [0u8; 4];
+            client.read_exact(&mut b).await?;
+            Ipv4Addr::from(b).to_string()
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            client.read_exact(&mut len).await?;
+            let mut domain = vec![0u8; len[0] as usize];
+            client.read_exact(&mut domain).await?;
+            String::from_utf8(domain)
+                .map_err(|_| NetError::SocksError("invalid UTF-8 domain".to_string()))?
+        }
+        0x04 => {
+            let mut b = [0u8; 16];
+            client.read_exact(&mut b).await?;
+            Ipv6Addr::from(b).to_string()
+        }
+        _ => {
+            let _ = client
+                .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            return Err(NetError::SocksError(format!(
+                "unsupported ATYP 0x{atyp:02x}"
+            )));
+        }
+    };
+
+    let mut port_buf = [0u8; 2];
+    client.read_exact(&mut port_buf).await?;
+    let dest_port = u16::from_be_bytes(port_buf);
+
+    if cmd != 0x01 {
+        let _ = client
+            .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        return Err(NetError::SocksError(format!("unsupported CMD 0x{cmd:02x}")));
+    }
+
+    let action = state.classify(&dest_host);
+    if action == RouteAction::BlockUpdater {
+        state.log(
+            LogLevel::Info,
+            format!("Blocked updater SOCKS5 target {dest_host}:{dest_port}"),
+        );
+        let _ = client
+            .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        return Ok(());
+    }
+
+    let mut upstream = match dial_for_action(state, action, &dest_host, dest_port).await {
+        Ok(s) => s,
+        Err(err) => {
+            state.log(
+                LogLevel::Warn,
+                format!("SOCKS5 dial failed for {dest_host}:{dest_port}: {err}"),
+            );
+            let _ = client
+                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            return Ok(());
+        }
+    };
+
+    client
+        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await?;
+    client.flush().await?;
+
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    Ok(())
+}
+
+async fn dial_for_action(
+    state: &BridgeState,
+    action: RouteAction,
+    dest_host: &str,
+    dest_port: u16,
+) -> Result<BoxedStream> {
+    match action {
+        RouteAction::Direct => {
+            dial_upstream(
+                &UpstreamTarget::Direct,
+                dest_host,
+                dest_port,
+                &DpiStrategy::Off,
+                UPSTREAM_DIAL_TIMEOUT,
+            )
+            .await
+        }
+        RouteAction::SmartDns => {
+            let dpi = state.current_dpi();
+            let resolved_ips = resolve_smart_dns(state, dest_host).await;
+            dial_upstream(
+                &UpstreamTarget::SmartDnsDirect { resolved_ips },
+                dest_host,
+                dest_port,
+                &dpi,
+                UPSTREAM_DIAL_TIMEOUT,
+            )
+            .await
+        }
+        RouteAction::Proxy => {
+            let mut upstream = state.current_upstream();
+            let dpi = state.current_dpi();
+            if let UpstreamTarget::SmartDnsDirect { resolved_ips } = &upstream
+                && resolved_ips.is_empty()
+            {
+                let ips = resolve_smart_dns(state, dest_host).await;
+                upstream = UpstreamTarget::SmartDnsDirect { resolved_ips: ips };
+            }
+            dial_upstream(&upstream, dest_host, dest_port, &dpi, UPSTREAM_DIAL_TIMEOUT).await
+        }
+        RouteAction::BlockUpdater => Err(NetError::ProxyRejected {
+            status: 403,
+            reason: "Blocked updater host".to_string(),
+        }),
+    }
+}
+
+async fn resolve_smart_dns(state: &BridgeState, host: &str) -> Vec<IpAddr> {
+    if let Some(lookup) = &state.dns_lookup {
+        match lookup.resolve(host).await {
+            Ok(ips) => return ips,
+            Err(err) => {
+                state.log(
+                    LogLevel::Warn,
+                    format!("Smart DNS lookup failed for {host}: {err}"),
+                );
+            }
+        }
+    }
+    Vec::new()
+}
+
+async fn send_http_error(client: &mut TcpStream, status: u16, reason: &str) {
+    let resp =
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let _ = client.write_all(resp.as_bytes()).await;
+    let _ = client.flush().await;
+}
+
+async fn read_http_head(stream: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 2048];
+    loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head_end = pos + 4;
+            let leftover = buf[head_end..].to_vec();
+            buf.truncate(head_end);
+            return Ok((buf, leftover));
+        }
+        if buf.len() >= MAX_HTTP_REQ_HEADER_BYTES {
+            return Err(NetError::InvalidTarget(
+                "HTTP request headers exceeded limit".to_string(),
+            ));
+        }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(NetError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "EOF before end of HTTP headers",
+            )));
+        }
+        let take = n.min(MAX_HTTP_REQ_HEADER_BYTES - buf.len());
+        buf.extend_from_slice(&tmp[..take]);
+        if take < n {
+            return Err(NetError::InvalidTarget(
+                "HTTP request headers exceeded limit".to_string(),
+            ));
+        }
+    }
+}
+
+fn parse_host_port(input: &str, default_port: u16) -> Option<(String, u16)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if let Some(port_str) = after.strip_prefix(':') {
+            let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+            return Some((host.to_string(), port));
+        }
+        if after.is_empty() {
+            return Some((host.to_string(), default_port));
+        }
+        return None;
+    }
+
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+    {
+        let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+        if host.is_empty() {
+            return None;
+        }
+        return Some((host.to_string(), port));
+    }
+
+    Some((trimmed.to_string(), default_port))
+}
+
+fn parse_http_proxy_target(target: &str, headers: &[&str]) -> Option<(String, u16, String)> {
+    if let Some(rest) = target.strip_prefix("http://") {
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        let (host, port) = parse_host_port(authority, 80)?;
+        return Some((host, port, path.to_string()));
+    }
+    if target.starts_with('/') {
+        let host_hdr = headers.iter().find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("host") {
+                Some(val.trim())
+            } else {
+                None
+            }
+        })?;
+        let (host, port) = parse_host_port(host_hdr, 80)?;
+        return Some((host, port, target.to_string()));
+    }
+    None
+}
+
+fn rewrite_http_request(
+    method: &str,
+    path: &str,
+    host: &str,
+    port: u16,
+    headers: &[&str],
+) -> String {
+    let mut out = format!("{method} {path} HTTP/1.1\r\n");
+    let mut has_host = false;
+    for line in headers {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, _)) = line.split_once(':') {
+            let key = name.trim();
+            if key.eq_ignore_ascii_case("proxy-connection")
+                || key.eq_ignore_ascii_case("proxy-authorization")
+                || key.eq_ignore_ascii_case("connection")
+            {
+                continue;
+            }
+            if key.eq_ignore_ascii_case("host") {
+                has_host = true;
+            }
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    if !has_host {
+        if port == 80 {
+            out.push_str(&format!("Host: {host}\r\n"));
+        } else {
+            out.push_str(&format!("Host: {host}:{port}\r\n"));
+        }
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    out
+}

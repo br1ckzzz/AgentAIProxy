@@ -11,6 +11,7 @@
 
 pub mod config;
 pub mod dpapi;
+pub mod dpi;
 pub mod job_object;
 pub mod logging;
 pub mod paths;
