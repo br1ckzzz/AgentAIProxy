@@ -9,6 +9,8 @@ authors.workspace = true
 agent-ai-proxy-core = { path = "../core" }
 agent-ai-proxy-dns-engine = { path = "../dns-engine" }
 agent-ai-proxy-elevated-helper = { path = "../elevated-helper" }
+agent-ai-proxy-net-engine = { path = "../net-engine" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -17,7 +19,9 @@ tokio = { version = "1.43", features = ["rt", "time"] }
 tracing.workspace = true
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinInet",
+    "Win32_Networking_WinSock",
     "Win32_Storage_Packaging_Appx",
     "Win32_System_Registry",
     "Win32_System_Threading",
@@ -26,4 +30,4 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { version = "1.43", features = ["macros", "rt", "time"] }
+tokio = { version = "1.43", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }

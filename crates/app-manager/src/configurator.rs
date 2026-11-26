@@ -1226,7 +1226,7 @@ $sc.Save()
     Ok(())
 }
 
-fn run_powershell_with_env(script: &str, envs: &[(&str, &str)]) -> Result<String> {
+pub(crate) fn run_powershell_with_env(script: &str, envs: &[(&str, &str)]) -> Result<String> {
     const UTF8_PRELUDE: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::InputEncoding = [System.Text.Encoding]::UTF8;";
     let full_script = format!("{UTF8_PRELUDE}\n{script}");
     let ps_exe = explicit_powershell_exe();

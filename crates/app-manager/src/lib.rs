@@ -4,10 +4,13 @@
 //! setup, selective Windows PAC, browser extension exporter, and offline recovery.
 
 pub mod configurator;
+pub mod diagnostics;
 pub mod extension;
 pub mod launcher;
+mod net_inspect;
 pub mod recovery;
 pub mod scanner;
+pub mod updater;
 pub mod windows_pac;
 
 use std::fs::OpenOptions;
@@ -19,6 +22,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use configurator::{rollback_app, setup_app, verify_and_repair_app};
+pub use diagnostics::{
+    ClientAuditItem, DiagnosticsReport, SystemConflictReport, format_copyable_report,
+    run_client_audit, run_full_diagnostics, run_service_diagnostics, run_system_conflict_scan,
+};
 pub use extension::export_browser_extension;
 pub use launcher::{
     LaunchOutcome, LaunchSpec, build_launch_spec, launch_via_proxy, launch_with_options,
@@ -26,6 +33,10 @@ pub use launcher::{
 };
 pub use recovery::{RecoveryOptions, RecoveryReport, recover_internet};
 pub use scanner::scan_installed_apps;
+pub use updater::{
+    DEFAULT_GITHUB_REPO, UpdateStatus, check_github_release, check_github_release_with_base,
+    download_and_verify_release, is_newer_version, lookup_checksum,
+};
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -52,6 +63,12 @@ pub enum AppManagerError {
 
     #[error("Win32 API `{op}` failed with error code {code}")]
     Win32 { op: &'static str, code: u32 },
+
+    #[error("HTTP request failed: {0}")]
+    Http(String),
+
+    #[error("update verification failed: {0}")]
+    Update(String),
 }
 
 pub type Result<T> = std::result::Result<T, AppManagerError>;

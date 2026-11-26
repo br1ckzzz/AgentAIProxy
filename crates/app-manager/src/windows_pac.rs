@@ -7,8 +7,9 @@ use windows_sys::Win32::Networking::WinInet::{
     INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
@@ -273,7 +274,7 @@ fn reg_write_sz(subkey: &str, value_name: &str, data: &str) -> Result<()> {
 }
 
 #[allow(unsafe_code)]
-fn reg_read_sz(subkey: &str, value_name: &str) -> Result<Option<String>> {
+pub(crate) fn reg_read_sz(subkey: &str, value_name: &str) -> Result<Option<String>> {
     let subkey_w = to_wide_null(subkey);
     let name_w = to_wide_null(value_name);
 
@@ -355,6 +356,62 @@ fn reg_read_sz(subkey: &str, value_name: &str) -> Result<Option<String>> {
     let slice = &buf[..used_words.min(buf.len())];
     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     Ok(Some(String::from_utf16_lossy(&slice[..end])))
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn reg_read_dword(subkey: &str, value_name: &str) -> Result<Option<u32>> {
+    let subkey_w = to_wide_null(subkey);
+    let name_w = to_wide_null(value_name);
+
+    let mut hkey: HKEY = null_mut();
+    // SAFETY: `subkey_w` is null-terminated UTF-16; `hkey` receives an owned handle wrapped in `RegKeyGuard`.
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            KEY_READ,
+            &raw mut hkey,
+        )
+    };
+    if open_status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if open_status != ERROR_SUCCESS {
+        return Err(AppManagerError::Win32 {
+            op: "RegOpenKeyExW",
+            code: open_status,
+        });
+    }
+    let _guard = RegKeyGuard(hkey);
+
+    let mut val_type: u32 = 0;
+    let mut value: u32 = 0;
+    let mut byte_len: u32 = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+    // SAFETY: `value` is a 4-byte stack buffer sized to `byte_len`.
+    let read_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            null_mut(),
+            &raw mut val_type,
+            (&raw mut value).cast::<u8>(),
+            &raw mut byte_len,
+        )
+    };
+    if read_status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if read_status != ERROR_SUCCESS {
+        return Err(AppManagerError::Win32 {
+            op: "RegQueryValueExW(dword)",
+            code: read_status,
+        });
+    }
+    if val_type != REG_DWORD || byte_len != 4 {
+        return Ok(None);
+    }
+    Ok(Some(value))
 }
 
 #[allow(unsafe_code)]

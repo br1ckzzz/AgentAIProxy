@@ -1,0 +1,531 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agent_ai_proxy_app_manager::configurator::setup_app_with_paths;
+use agent_ai_proxy_app_manager::diagnostics::{
+    self, ClientAuditItem, DiagnosticsReport, SystemConflictReport,
+};
+use agent_ai_proxy_app_manager::updater;
+use agent_ai_proxy_app_manager::{AppEntry, AppFamily, VerifyReport};
+use agent_ai_proxy_core::AiService;
+use agent_ai_proxy_net_engine::probe::{EndpointProbeDetail, ServiceProbeResult};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+fn sample_diag_with_secret_url() -> DiagnosticsReport {
+    DiagnosticsReport {
+        service: AiService::Claude,
+        service_probe: ServiceProbeResult {
+            ok: false,
+            latency_ms: 42,
+            exit_ip: Some("203.0.113.10".to_string()),
+            exit_country: Some("NL".to_string()),
+            details: vec![EndpointProbeDetail::failed(
+                "api.anthropic.com",
+                None,
+                42,
+                "upstream vless://user@1.2.3.4:443?pbk=supersecretpass&sid=abcd failed; Authorization: Bearer ghp_1234567890abcdef123456",
+            )],
+            failure: Some("http://user:supersecretpass@127.0.0.1:8888/proxy.pac".to_string()),
+        },
+        client_audits: vec![ClientAuditItem {
+            app_id: "vscode".to_string(),
+            display_name: "VS Code".to_string(),
+            report: VerifyReport {
+                app_id: "vscode".to_string(),
+                ok: true,
+                drifted_items: Vec::new(),
+                repaired: false,
+            },
+        }],
+        system_conflicts: SystemConflictReport {
+            port_53_in_use_by: Some("dnscrypt-proxy.exe (PID 999)".to_string()),
+            active_vpn_adapters: vec!["WireGuard Tunnel".to_string()],
+            has_fake_ip_dns: true,
+            proxy_loop_detected: false,
+            browser_doh_notes: vec!["Chrome: DoH mode is 'secure'".to_string()],
+            summary: "password=supersecretpass detected".to_string(),
+        },
+        formatted_text: String::new(),
+    }
+}
+
+#[test]
+fn semver_comparison_handles_v_prefix_and_prereleases() {
+    assert!(updater::is_newer_version("0.1.0", "v0.1.1"));
+    assert!(updater::is_newer_version("0.1.0-beta.1", "v0.1.0"));
+    assert!(updater::is_newer_version("0.1.0-alpha.2", "0.1.0-alpha.10"));
+    assert!(updater::is_newer_version("0.1.0-alpha.1", "0.1.0-beta.1"));
+    assert!(!updater::is_newer_version("0.2.0", "v0.1.9"));
+    assert!(!updater::is_newer_version("v0.2.0", "0.2.0"));
+    assert!(!updater::is_newer_version("0.2.0", "0.2.0-rc.1"));
+}
+
+#[test]
+fn sha256sums_parser_matches_target_asset_and_rejects_mismatch() {
+    let sums = "deadbeef00000000000000000000000000000000000000000000000000000000  AgentAIProxy-v0.2.0-windows-x64.zip\n\
+                CAFEBABE11111111111111111111111111111111111111111111111111111111 *./AgentAIProxy-v0.2.0-arm64.zip\n";
+    assert_eq!(
+        updater::lookup_checksum(sums, "AgentAIProxy-v0.2.0-windows-x64.zip").as_deref(),
+        Some("deadbeef00000000000000000000000000000000000000000000000000000000")
+    );
+    assert_eq!(
+        updater::lookup_checksum(sums, "AgentAIProxy-v0.2.0-arm64.zip").as_deref(),
+        Some("cafebabe11111111111111111111111111111111111111111111111111111111")
+    );
+    assert!(updater::lookup_checksum(sums, "other.zip").is_none());
+    assert!(updater::lookup_checksum("not_a_hash  other.zip\n", "other.zip").is_none());
+}
+
+#[test]
+fn diagnostics_report_redacts_secrets_and_formats_copyable_text() {
+    let report = diagnostics::format_copyable_report(&sample_diag_with_secret_url());
+    assert!(!report.contains("supersecretpass"));
+    assert!(!report.contains("ghp_1234567890abcdef123456"));
+    assert!(report.contains("Claude"));
+    assert!(report.contains("api.anthropic.com"));
+    assert!(report.contains("VS Code"));
+    assert!(report.contains("dnscrypt-proxy.exe"));
+}
+
+#[test]
+fn conflict_detectors_identify_vpn_fake_ip_doh_and_proxy_loops() {
+    assert!(diagnostics::is_fake_ip_dns("198.18.0.2"));
+    assert!(diagnostics::is_fake_ip_dns("198.19.255.1"));
+    assert!(!diagnostics::is_fake_ip_dns("1.1.1.1"));
+
+    assert!(diagnostics::is_vpn_adapter_name(
+        "WireGuard",
+        "WireGuard Tunnel"
+    ));
+    assert!(diagnostics::is_vpn_adapter_name(
+        "Clash",
+        "Meta Wintun Adapter"
+    ));
+    assert!(!diagnostics::is_vpn_adapter_name(
+        "Wi-Fi",
+        "Intel(R) Wi-Fi 6 AX200"
+    ));
+    assert!(!diagnostics::is_vpn_adapter_name(
+        "AgentAIProxy",
+        "Wintun Userspace Tunnel"
+    ));
+
+    // ProxyEnable=1 pointing directly to bridge_port -> loop
+    assert!(diagnostics::detect_wininet_proxy_loop(
+        Some(1),
+        Some("127.0.0.1:18080"),
+        None,
+        18080,
+        |_| true,
+    ));
+    // ProxyEnable=1 pointing to dead loopback port -> dead proxy / loop
+    assert!(diagnostics::detect_wininet_proxy_loop(
+        Some(1),
+        Some("http=127.0.0.1:29999;https=127.0.0.1:29999"),
+        None,
+        18080,
+        |_| false,
+    ));
+    // Active selective PAC pointing to live bridge_port is normal
+    assert!(!diagnostics::detect_wininet_proxy_loop(
+        Some(0),
+        None,
+        Some("http://127.0.0.1:18080/proxy.pac"),
+        18080,
+        |p| p == 18080,
+    ));
+    // Dead PAC URL
+    assert!(diagnostics::detect_wininet_proxy_loop(
+        Some(0),
+        None,
+        Some("http://127.0.0.1:18080/proxy.pac"),
+        18080,
+        |_| false,
+    ));
+
+    let local_state = r#"{
+        "dns_over_https": {
+            "mode": "secure",
+            "templates": "https://dns.google/dns-query{?dns}"
+        }
+    }"#;
+    let note = diagnostics::inspect_browser_local_state_json("Chrome", local_state)
+        .expect("should report active DoH");
+    assert!(note.contains("Chrome"));
+    assert!(note.contains("secure"));
+
+    let off_state = r#"{"dns_over_https": {"mode": "off"}}"#;
+    assert!(diagnostics::inspect_browser_local_state_json("Edge", off_state).is_none());
+}
+
+#[test]
+fn live_system_conflict_scan_completes_with_summary() {
+    let report = diagnostics::run_system_conflict_scan(18080);
+    assert!(!report.summary.is_empty());
+}
+
+#[test]
+fn client_audit_reports_clean_and_drifted_apps() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("settings.json");
+    std::fs::write(&cfg_path, "{}").unwrap();
+    let backup_dir = dir.path().join("backups");
+    let shim_exe = dir.path().join("agent-ai-proxy-shim.exe");
+    std::fs::write(&shim_exe, b"shim").unwrap();
+
+    let app = AppEntry {
+        id: "vscode".to_string(),
+        display_name: "VS Code".to_string(),
+        family: AppFamily::VsCode,
+        exe_path: None,
+        config_path: Some(cfg_path.clone()),
+        is_cli: false,
+        is_msix: false,
+        installed: true,
+        configured: true,
+        custom: false,
+    };
+
+    setup_app_with_paths(&app, &shim_exe, 18080, &backup_dir, None, &[]).unwrap();
+
+    let clean =
+        diagnostics::run_client_audit(std::slice::from_ref(&app), &shim_exe, 18080, &backup_dir);
+    assert_eq!(clean.len(), 1);
+    assert!(clean[0].report.ok);
+
+    // Mutate config externally to create drift.
+    std::fs::write(&cfg_path, r#"{"http.proxy": "http://127.0.0.1:9999"}"#).unwrap();
+    let drifted = diagnostics::run_client_audit(&[app], &shim_exe, 18080, &backup_dir);
+    assert_eq!(drifted.len(), 1);
+    assert!(!drifted[0].report.ok);
+    assert!(!drifted[0].report.drifted_items.is_empty());
+}
+
+#[derive(Clone)]
+struct MockResponse {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+}
+
+async fn spawn_mock_github_server(
+    routes: Vec<(&'static str, MockResponse)>,
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let recorded_requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded_clone = recorded_requests.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let routes = routes.clone();
+            let recorded = recorded_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16384 {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let req_text = String::from_utf8_lossy(&buf).into_owned();
+                if let Ok(mut guard) = recorded.lock() {
+                    guard.push(req_text.clone());
+                }
+                let path = req_text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let resp = routes
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map(|(_, r)| r.clone())
+                    .unwrap_or(MockResponse {
+                        status: 404,
+                        content_type: "text/plain",
+                        body: b"not found".to_vec(),
+                    });
+
+                let reason = match resp.status {
+                    200 => "OK",
+                    404 => "Not Found",
+                    _ => "Error",
+                };
+                let head = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp.status,
+                    reason,
+                    resp.content_type,
+                    resp.body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&resp.body).await;
+            });
+        }
+    });
+
+    (format!("http://{addr}"), recorded_requests)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn github_release_check_supports_pat_prereleases_and_verified_download() {
+    let payload = b"fake-zip-release-payload-bytes".to_vec();
+    let digest = hex_sha256(&payload);
+    let checksums_body = format!("{digest}  AgentAIProxy-v0.2.0-rc.1-windows-x64.zip\n");
+
+    // We need the base URL inside the JSON response, so bind first or use a two-step placeholder:
+    // Actually we can bind a listener, format base_url, and populate routes before spawning!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let latest_json = serde_json::json!({
+        "tag_name": "v0.1.5",
+        "prerelease": false,
+        "draft": false,
+        "html_url": "https://github.com/br1ckzzz/AgentAIProxy/releases/tag/v0.1.5",
+        "body": "Stable release",
+        "assets": [
+            {
+                "name": "AgentAIProxy-v0.1.5-windows-x64.zip",
+                "browser_download_url": format!("{base_url}/dl/stable.zip")
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": format!("{base_url}/dl/SHA256SUMS.txt")
+            }
+        ]
+    })
+    .to_string();
+
+    let list_json = serde_json::json!([
+        {
+            "tag_name": "v0.2.0-rc.1",
+            "prerelease": true,
+            "draft": false,
+            "html_url": "https://github.com/br1ckzzz/AgentAIProxy/releases/tag/v0.2.0-rc.1",
+            "body": "Release candidate",
+            "assets": [
+                {
+                    "name": "AgentAIProxy-v0.2.0-rc.1-windows-x64.zip",
+                    "browser_download_url": format!("{base_url}/dl/rc.zip")
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": format!("{base_url}/dl/SHA256SUMS.txt")
+                }
+            ]
+        }
+    ])
+    .to_string();
+
+    let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded_clone = recorded.clone();
+    let routes = vec![
+        (
+            "/repos/br1ckzzz/AgentAIProxy/releases/latest",
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: latest_json.into_bytes(),
+            },
+        ),
+        (
+            "/repos/br1ckzzz/AgentAIProxy/releases?per_page=10",
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: list_json.into_bytes(),
+            },
+        ),
+        (
+            "/dl/rc.zip",
+            MockResponse {
+                status: 200,
+                content_type: "application/octet-stream",
+                body: payload.clone(),
+            },
+        ),
+        (
+            "/dl/SHA256SUMS.txt",
+            MockResponse {
+                status: 200,
+                content_type: "text/plain",
+                body: checksums_body.into_bytes(),
+            },
+        ),
+    ];
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let routes = routes.clone();
+            let rec = recorded_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16384 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_text = String::from_utf8_lossy(&buf).into_owned();
+                if let Ok(mut guard) = rec.lock() {
+                    guard.push(req_text.clone());
+                }
+                let path = req_text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = routes
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map(|(_, r)| r.clone())
+                    .unwrap_or(MockResponse {
+                        status: 404,
+                        content_type: "text/plain",
+                        body: b"not found".to_vec(),
+                    });
+                let head = format!(
+                    "HTTP/1.1 {} OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp.status,
+                    resp.content_type,
+                    resp.body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&resp.body).await;
+            });
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // 1. Stable check with PAT
+        let stable = updater::check_github_release_with_base(
+            &base_url,
+            "br1ckzzz/AgentAIProxy",
+            "0.1.0",
+            false,
+            Some("ghp_test_token_value"),
+        )
+        .await;
+        assert!(
+            stable.error.is_none(),
+            "unexpected error: {:?}",
+            stable.error
+        );
+        assert!(stable.update_available);
+        assert_eq!(stable.latest_version.as_deref(), Some("v0.1.5"));
+
+        // 2. Prerelease check
+        let pre = updater::check_github_release_with_base(
+            &base_url,
+            "br1ckzzz/AgentAIProxy",
+            "0.1.5",
+            true,
+            Some("ghp_test_token_value"),
+        )
+        .await;
+        assert!(pre.error.is_none(), "unexpected error: {:?}", pre.error);
+        assert!(pre.update_available);
+        assert_eq!(pre.latest_version.as_deref(), Some("v0.2.0-rc.1"));
+
+        // Verify Authorization header was sent
+        let reqs = recorded.lock().unwrap().clone();
+        assert!(reqs.iter().any(|r| {
+            r.to_ascii_lowercase()
+                .contains("authorization: bearer ghp_test_token_value")
+        }));
+
+        // 3. Verified download succeeds
+        let dir = TempDir::new().unwrap();
+        let downloaded = updater::download_and_verify_release(
+            pre.asset_url.as_deref().unwrap(),
+            pre.checksums_url.as_deref().unwrap(),
+            "AgentAIProxy-v0.2.0-rc.1-windows-x64.zip",
+            dir.path(),
+            Some("ghp_test_token_value"),
+        )
+        .await
+        .expect("verified download should succeed");
+        assert_eq!(std::fs::read(&downloaded).unwrap(), payload);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn download_and_verify_release_rejects_checksum_mismatch() {
+    let (base_url, _rec) = spawn_mock_github_server(vec![
+        (
+            "/dl/bad.zip",
+            MockResponse {
+                status: 200,
+                content_type: "application/octet-stream",
+                body: b"tampered-payload".to_vec(),
+            },
+        ),
+        (
+            "/dl/SHA256SUMS.txt",
+            MockResponse {
+                status: 200,
+                content_type: "text/plain",
+                body:
+                    b"0000000000000000000000000000000000000000000000000000000000000000  bad.zip\n"
+                        .to_vec(),
+            },
+        ),
+    ])
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = TempDir::new().unwrap();
+        let res = updater::download_and_verify_release(
+            &format!("{base_url}/dl/bad.zip"),
+            &format!("{base_url}/dl/SHA256SUMS.txt"),
+            "bad.zip",
+            dir.path(),
+            None,
+        )
+        .await;
+        let err = res.expect_err("checksum mismatch must fail");
+        assert!(
+            err.to_string().contains("checksum mismatch"),
+            "unexpected error: {err}"
+        );
+        let target_path: PathBuf = dir.path().join("bad.zip");
+        assert!(
+            !target_path.exists(),
+            "tampered file must not remain at target path"
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
