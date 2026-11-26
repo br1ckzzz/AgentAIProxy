@@ -143,7 +143,12 @@ impl ElevatedClient {
 
         let caller_sid = pipe_acl::current_user_sid_string()?;
         let args = format!("--parent-pid {gui_pid} --caller-sid {caller_sid}");
-        let proc_guard = SpawnedProcessGuard(pipe_acl::shell_execute_runas(helper_exe, &args)?);
+        let exe_owned = helper_exe.to_path_buf();
+        let spawned =
+            tokio::task::spawn_blocking(move || pipe_acl::shell_execute_runas(&exe_owned, &args))
+                .await
+                .map_err(|e| HelperError::Ipc(format!("elevation launch task failed: {e}")))??;
+        let proc_guard = SpawnedProcessGuard(spawned);
 
         let deadline = Instant::now() + LAUNCH_READY_TIMEOUT;
         loop {

@@ -15,9 +15,28 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ICACLS_TIMEOUT: Duration = Duration::from_secs(10);
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Resolves an executable strictly inside `%SystemRoot%\System32\` (never via relative `PATH`).
+pub fn system32_exe(exe_name: &str) -> Result<PathBuf> {
+    if exe_name.is_empty()
+        || exe_name.contains(['\\', '/', ':'])
+        || exe_name == "."
+        || exe_name == ".."
+    {
+        return Err(HelperError::InvalidInput(format!(
+            "invalid System32 executable name `{exe_name}`"
+        )));
+    }
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    Ok(root.join("System32").join(exe_name))
+}
+
 /// Verifies `source_path` against release-pinned SHA-256 checksums in `pinned_artifacts()`,
-/// applies Admin-only write ACLs to `dest_dir` when running elevated, and atomically stages
-/// the binary into `dest_dir`.
+/// applies Admin-only write ACLs to `dest_dir` and `dest_path` when running elevated, and
+/// atomically stages the binary into `dest_dir`.
 pub fn verify_and_stage_elevated(
     kind: SidecarKind,
     source_path: &Path,
@@ -43,11 +62,13 @@ pub fn verify_and_stage_elevated(
 
     let dest_path = dest_dir.join(artifact.file_name);
     if dest_path.is_file() && verify_file_sha256(&dest_path, artifact.sha256).unwrap_or(false) {
+        ensure_admin_write_acl_if_elevated(&dest_path)?;
         return Ok(dest_path);
     }
 
     let bytes = std::fs::read(source_path)?;
     write_atomic_in_dir(&dest_path, &bytes)?;
+    ensure_admin_write_acl_if_elevated(&dest_path)?;
 
     if !verify_file_sha256(&dest_path, artifact.sha256)? {
         let _ = std::fs::remove_file(&dest_path);
@@ -117,28 +138,59 @@ fn verify_staged_artifact(artifact: &PinnedArtifact, staged_dir: &Path) -> Resul
     Ok(path)
 }
 
-/// Applies `Administrators` + `SYSTEM` full control and `Users` read/execute ACLs on `dir`
-/// when running inside an elevated helper process.
-pub fn ensure_admin_write_acl_if_elevated(dir: &Path) -> Result<()> {
+/// Resets pre-existing explicit ACEs and applies `SYSTEM` + `Administrators` full control
+/// and `Users` read/execute ACLs on `target` when running inside an elevated helper process.
+pub fn ensure_admin_write_acl_if_elevated(target: &Path) -> Result<()> {
     if !pipe_acl::is_process_elevated().unwrap_or(false) {
         tracing::debug!(
             subsystem = "ElevatedStaging",
-            dir = %dir.display(),
+            path = %target.display(),
             "Skipping restrictive Admin-only icacls ACL in non-elevated context"
         );
         return Ok(());
     }
 
-    let dir_str = dir.to_string_lossy().to_string();
-    let mut child = Command::new("icacls.exe")
-        .args([
-            &dir_str,
-            "/inheritance:r",
-            "/grant:r",
-            "*S-1-5-18:(OI)(CI)F",
-            "*S-1-5-32-544:(OI)(CI)F",
-            "*S-1-5-32-545:(OI)(CI)RX",
-        ])
+    let icacls = system32_exe("icacls.exe")?;
+    let target_str = target.to_string_lossy().to_string();
+
+    // First clear any pre-existing explicit ACEs (for example, on a user-created directory/file),
+    // then strip inherited ACEs and grant ONLY SYSTEM, Administrators, and Users (RX).
+    run_icacls_with_timeout(&icacls, &[&target_str, "/reset"], target)?;
+
+    if target.is_dir() {
+        run_icacls_with_timeout(
+            &icacls,
+            &[
+                &target_str,
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+                "*S-1-5-32-545:(OI)(CI)RX",
+            ],
+            target,
+        )?;
+    } else {
+        run_icacls_with_timeout(
+            &icacls,
+            &[
+                &target_str,
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:F",
+                "*S-1-5-32-544:F",
+                "*S-1-5-32-545:RX",
+            ],
+            target,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn run_icacls_with_timeout(icacls: &Path, args: &[&str], target: &Path) -> Result<()> {
+    let mut child = Command::new(icacls)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -152,7 +204,7 @@ pub fn ensure_admin_write_acl_if_elevated(dir: &Path) -> Result<()> {
             Some(status) => {
                 return Err(HelperError::Verification(format!(
                     "icacls failed on `{}` with exit status {status}",
-                    dir.display()
+                    target.display()
                 )));
             }
             None if Instant::now() >= deadline => {
@@ -160,7 +212,7 @@ pub fn ensure_admin_write_acl_if_elevated(dir: &Path) -> Result<()> {
                 let _ = child.wait();
                 return Err(HelperError::Timeout(format!(
                     "icacls timed out on `{}`",
-                    dir.display()
+                    target.display()
                 )));
             }
             None => std::thread::sleep(Duration::from_millis(25)),

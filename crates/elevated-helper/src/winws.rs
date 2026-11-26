@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use agent_ai_proxy_core::KillOnDropJob;
 use agent_ai_proxy_dns_engine::windows_dns::validate_domain_label;
 
-use crate::staging::{verify_staged_by_filename, write_atomic_in_dir};
+use crate::staging::{system32_exe, verify_staged_by_filename, write_atomic_in_dir};
 use crate::{HelperError, Result};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -140,7 +140,10 @@ fn validate_hosts(hosts: &[String]) -> Result<Vec<String>> {
 }
 
 fn stop_windivert_service_best_effort() {
-    let Ok(mut child) = Command::new("sc.exe")
+    let Ok(sc_exe) = system32_exe("sc.exe") else {
+        return;
+    };
+    let Ok(mut child) = Command::new(&sc_exe)
         .args(["stop", "WinDivert"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

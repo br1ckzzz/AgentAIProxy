@@ -1,6 +1,6 @@
 #![deny(unsafe_code)]
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -63,32 +63,52 @@ impl HelperState {
     ) -> Result<()> {
         *self.routing.write().unwrap_or_else(|p| p.into_inner()) = routing;
 
-        if let Some(router) = &self.dns_router {
-            router.update_servers(dns_servers, None);
-            router.update_dpi(dpi);
-            router.set_fake_ip_table(enable_fake_ip.then(|| Arc::clone(&self.fake_ip)));
+        let router = if let Some(existing) = &self.dns_router {
+            existing.update_servers(dns_servers, None);
+            existing.update_dpi(dpi);
+            existing.set_fake_ip_table(enable_fake_ip.then(|| Arc::clone(&self.fake_ip)));
+            Arc::clone(existing)
         } else {
-            let router = Arc::new(DomainDnsRouter::new(
+            let created = Arc::new(DomainDnsRouter::new(
                 Arc::clone(&self.routing),
                 dns_servers,
                 None,
                 dpi,
                 None,
             ));
-            router.set_fake_ip_table(enable_fake_ip.then(|| Arc::clone(&self.fake_ip)));
-            self.dns_router = Some(router);
-        }
+            created.set_fake_ip_table(enable_fake_ip.then(|| Arc::clone(&self.fake_ip)));
+            created
+        };
 
         if self.dns_server.is_none() {
-            let Some(router) = self.dns_router.clone() else {
-                return Err(HelperError::Ipc("DNS router missing".into()));
-            };
             let bind_v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 53));
-            let srv = LocalDnsServer::start(bind_v4, None, router).await?;
+            let bind_v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 53));
+            let srv = match LocalDnsServer::start(bind_v4, Some(bind_v6), Arc::clone(&router)).await
+            {
+                Ok(srv) => srv,
+                Err(err) => {
+                    tracing::warn!(
+                        subsystem = "ElevatedDns",
+                        error = %err,
+                        "Failed to bind IPv6 ::1:53 DNS listener; falling back to IPv4 127.0.0.1:53"
+                    );
+                    LocalDnsServer::start(bind_v4, None, Arc::clone(&router)).await?
+                }
+            };
             self.dns_server = Some(srv);
         }
 
+        self.dns_router = Some(router);
         Ok(())
+    }
+
+    fn shutdown_dns_if_no_wintun(&mut self) {
+        if self.wintun_router.is_none() {
+            if let Some(srv) = self.dns_server.take() {
+                srv.shutdown();
+            }
+            self.dns_router = None;
+        }
     }
 
     async fn ensure_dns_snapshot(&mut self) -> Result<()> {
@@ -264,11 +284,12 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
             }),
         )),
         HelperRequest::StageBinary { kind, source_path } => {
-            let dest = staging::verify_and_stage_elevated(
-                kind,
-                &source_path,
-                &state.paths.elevated_bin_dir(),
-            )?;
+            let dest_dir = state.paths.elevated_bin_dir();
+            let dest = tokio::task::spawn_blocking(move || {
+                staging::verify_and_stage_elevated(kind, &source_path, &dest_dir)
+            })
+            .await
+            .map_err(|e| HelperError::Ipc(format!("staging task join failed: {e}")))??;
             Ok(HelperResponse::ok_data(
                 "staged elevated binary",
                 serde_json::json!({ "path": dest }),
@@ -287,19 +308,17 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
             state
                 .ensure_dns_server(dns_servers, routing, dpi, state.wintun_router.is_some())
                 .await?;
-            windows_dns::apply_session_nrpt(&domains, 53).await?;
+            if let Err(err) = windows_dns::apply_session_nrpt(&domains, 53).await {
+                state.shutdown_dns_if_no_wintun();
+                return Err(HelperError::Dns(err));
+            }
             state.nrpt_active = true;
             Ok(HelperResponse::ok("session NRPT enabled"))
         }
         HelperRequest::DisableSessionNrpt => {
             windows_dns::remove_owned_nrpt().await?;
             state.nrpt_active = false;
-            if state.wintun_router.is_none() {
-                if let Some(srv) = state.dns_server.take() {
-                    srv.shutdown();
-                }
-                state.dns_router = None;
-            }
+            state.shutdown_dns_if_no_wintun();
             Ok(HelperResponse::ok("session NRPT disabled"))
         }
         HelperRequest::ApplyManualAdapterDns { adapters, v4, v6 } => {
@@ -327,6 +346,7 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
             }
             state.nrpt_active = false;
             state.manual_dns_active = false;
+            state.shutdown_dns_if_no_wintun();
             Ok(HelperResponse::ok("DNS restored from snapshot"))
         }
         HelperRequest::FullResetDns => {
@@ -334,6 +354,7 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
             state.dns_snapshot = None;
             state.nrpt_active = false;
             state.manual_dns_active = false;
+            state.shutdown_dns_if_no_wintun();
             Ok(HelperResponse::ok("full DNS and NRPT reset completed"))
         }
         HelperRequest::StartSplitTun {
@@ -349,20 +370,34 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
                     "bridge_port must be non-zero".into(),
                 ));
             }
-            let wintun_dll = staging::verify_staged_wintun(&state.paths.elevated_bin_dir())?;
             for d in &domains {
                 windows_dns::validate_domain_label(d)?;
             }
 
+            let bin_dir = state.paths.elevated_bin_dir();
+            let wintun_dll =
+                tokio::task::spawn_blocking(move || staging::verify_staged_wintun(&bin_dir))
+                    .await
+                    .map_err(|e| {
+                        HelperError::Ipc(format!("wintun verification task failed: {e}"))
+                    })??;
+
             if let Some(mut existing) = state.wintun_router.take() {
-                let _ = existing.stop();
+                let _ = tokio::task::spawn_blocking(move || existing.stop()).await;
             }
             state.fake_ip.clear();
             state.ensure_dns_snapshot().await?;
             state
                 .ensure_dns_server(dns_servers, routing, dpi, true)
                 .await?;
-            windows_dns::apply_session_nrpt(&domains, 53).await?;
+            if let Err(err) = windows_dns::apply_session_nrpt(&domains, 53).await {
+                if let Some(router) = &state.dns_router {
+                    router.set_fake_ip_table(None);
+                }
+                state.fake_ip.clear();
+                state.shutdown_dns_if_no_wintun();
+                return Err(HelperError::Dns(err));
+            }
             state.nrpt_active = true;
 
             let cfg = SplitTunConfig {
@@ -371,7 +406,12 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
                 allowed_exe_names: allowed_exes,
                 allow_non443_udp_socks_port: None,
             };
-            match WintunRouter::start(cfg, Arc::clone(&state.fake_ip)) {
+            let fake_ip = Arc::clone(&state.fake_ip);
+            let start_res = tokio::task::spawn_blocking(move || WintunRouter::start(cfg, fake_ip))
+                .await
+                .map_err(|e| HelperError::Ipc(format!("wintun start task failed: {e}")))?;
+
+            match start_res {
                 Ok(router) => {
                     state.wintun_router = Some(router);
                     Ok(HelperResponse::ok("split-tunnel Wintun started"))
@@ -383,17 +423,16 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
                         router.set_fake_ip_table(None);
                     }
                     state.fake_ip.clear();
-                    if let Some(srv) = state.dns_server.take() {
-                        srv.shutdown();
-                    }
-                    state.dns_router = None;
+                    state.shutdown_dns_if_no_wintun();
                     Err(HelperError::Wintun(err))
                 }
             }
         }
         HelperRequest::StopSplitTun => {
             if let Some(mut router) = state.wintun_router.take() {
-                router.stop()?;
+                tokio::task::spawn_blocking(move || router.stop())
+                    .await
+                    .map_err(|e| HelperError::Ipc(format!("wintun stop task failed: {e}")))??;
             }
             if let Some(router) = &state.dns_router {
                 router.set_fake_ip_table(None);
@@ -401,43 +440,178 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
             state.fake_ip.clear();
             windows_dns::remove_owned_nrpt().await?;
             state.nrpt_active = false;
-            if let Some(srv) = state.dns_server.take() {
-                srv.shutdown();
-            }
-            state.dns_router = None;
+            state.shutdown_dns_if_no_wintun();
             Ok(HelperResponse::ok("split-tunnel Wintun stopped"))
         }
         HelperRequest::StartWinws { preset, hosts } => {
-            state
-                .winws
-                .start(&state.paths.elevated_bin_dir(), &preset, &hosts)?;
+            let mut mgr = std::mem::take(&mut state.winws);
+            let bin_dir = state.paths.elevated_bin_dir();
+            let (mgr, res) = tokio::task::spawn_blocking(move || {
+                let r = mgr.start(&bin_dir, &preset, &hosts);
+                (mgr, r)
+            })
+            .await
+            .map_err(|e| HelperError::Ipc(format!("winws start task failed: {e}")))?;
+            state.winws = mgr;
+            res?;
             Ok(HelperResponse::ok("winws started"))
         }
         HelperRequest::StopWinws => {
-            state.winws.stop();
+            stop_winws_blocking(state).await;
             Ok(HelperResponse::ok("winws stopped"))
         }
-        HelperRequest::Shutdown => Ok(HelperResponse::ok("shutting down")),
+        HelperRequest::Shutdown => {
+            teardown_locked(state).await;
+            Ok(HelperResponse::ok("shutting down"))
+        }
+    }
+}
+
+async fn stop_winws_blocking(state: &mut HelperState) {
+    let mut mgr = std::mem::take(&mut state.winws);
+    if let Ok(mgr_back) = tokio::task::spawn_blocking(move || {
+        mgr.stop();
+        mgr
+    })
+    .await
+    {
+        state.winws = mgr_back;
     }
 }
 
 async fn teardown_all(state: &Arc<Mutex<HelperState>>) {
     let mut guard = state.lock().await;
-    if let Some(mut router) = guard.wintun_router.take() {
-        let _ = router.stop();
+    teardown_locked(&mut guard).await;
+}
+
+async fn teardown_locked(state: &mut HelperState) {
+    if let Some(mut router) = state.wintun_router.take() {
+        let _ = tokio::task::spawn_blocking(move || router.stop()).await;
     }
-    guard.winws.stop();
-    if let Some(srv) = guard.dns_server.take() {
+    stop_winws_blocking(state).await;
+    if let Some(srv) = state.dns_server.take() {
         srv.shutdown();
     }
-    guard.dns_router = None;
-    guard.fake_ip.clear();
+    state.dns_router = None;
+    state.fake_ip.clear();
 
-    if let Some(snap) = guard.dns_snapshot.take() {
+    if let Some(snap) = state.dns_snapshot.take() {
         let _ = windows_dns::restore_from_snapshot(&snap).await;
-    } else if guard.nrpt_active {
+    } else if state.nrpt_active {
         let _ = windows_dns::remove_owned_nrpt().await;
     }
-    guard.nrpt_active = false;
-    guard.manual_dns_active = false;
+    state.nrpt_active = false;
+    state.manual_dns_active = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state(tmp: &tempfile::TempDir) -> HelperState {
+        let root = tmp.path().to_path_buf();
+        HelperState::new(AppPaths::from_roots(
+            root.join("cfg"),
+            root.join("data"),
+            root.join("progdata"),
+        ))
+    }
+
+    #[tokio::test]
+    async fn teardown_locked_is_idempotent_and_clears_dns_server_and_router() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(&tmp);
+
+        let router = Arc::new(DomainDnsRouter::new(
+            Arc::clone(&state.routing),
+            Vec::new(),
+            None,
+            DpiStrategy::Off,
+            None,
+        ));
+        let srv = LocalDnsServer::start(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            None,
+            Arc::clone(&router),
+        )
+        .await
+        .expect("start loopback DNS server on ephemeral port");
+        state.dns_router = Some(router);
+        state.dns_server = Some(srv);
+        state.manual_dns_active = true;
+        state.fake_ip.assign("api.openai.com");
+
+        teardown_locked(&mut state).await;
+        assert!(state.dns_server.is_none());
+        assert!(state.dns_router.is_none());
+        assert!(!state.nrpt_active);
+        assert!(!state.manual_dns_active);
+        assert!(state.fake_ip.lookup(Ipv4Addr::new(198, 18, 0, 2)).is_none());
+
+        // Second invocation must remain idempotent and never error/panic.
+        teardown_locked(&mut state).await;
+        assert!(state.dns_server.is_none());
+        assert!(state.dns_router.is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_dns_if_no_wintun_cleans_up_router_and_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(&tmp);
+
+        let router = Arc::new(DomainDnsRouter::new(
+            Arc::clone(&state.routing),
+            Vec::new(),
+            None,
+            DpiStrategy::Off,
+            None,
+        ));
+        let srv = LocalDnsServer::start(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            None,
+            Arc::clone(&router),
+        )
+        .await
+        .expect("start loopback DNS server on ephemeral port");
+        state.dns_router = Some(router);
+        state.dns_server = Some(srv);
+
+        state.shutdown_dns_if_no_wintun();
+        assert!(state.dns_server.is_none());
+        assert!(state.dns_router.is_none());
+    }
+
+    #[tokio::test]
+    async fn dispatch_shutdown_tears_down_state_before_returning_ok() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(&tmp);
+
+        let router = Arc::new(DomainDnsRouter::new(
+            Arc::clone(&state.routing),
+            Vec::new(),
+            None,
+            DpiStrategy::Off,
+            None,
+        ));
+        let srv = LocalDnsServer::start(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            None,
+            Arc::clone(&router),
+        )
+        .await
+        .expect("start loopback DNS server on ephemeral port");
+        state.dns_router = Some(router);
+        state.dns_server = Some(srv);
+        state.manual_dns_active = true;
+
+        let resp = dispatch_request(&mut state, HelperRequest::Shutdown)
+            .await
+            .expect("shutdown response");
+        assert!(
+            matches!(resp, HelperResponse::Ok { ref message, .. } if message == "shutting down")
+        );
+        assert!(state.dns_server.is_none());
+        assert!(state.dns_router.is_none());
+        assert!(!state.manual_dns_active);
+    }
 }

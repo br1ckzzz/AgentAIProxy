@@ -166,6 +166,29 @@ fn winws_rejects_invalid_preset_and_unpinned_binaries() {
     );
 }
 
+#[test]
+fn system32_executables_resolve_to_explicit_system32_paths() {
+    let icacls = staging::system32_exe("icacls.exe").expect("resolve icacls.exe");
+    let sc = staging::system32_exe("sc.exe").expect("resolve sc.exe");
+
+    assert!(icacls.is_absolute());
+    assert!(sc.is_absolute());
+    assert!(
+        icacls
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(r"\system32\icacls.exe")
+    );
+    assert!(
+        sc.to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(r"\system32\sc.exe")
+    );
+    assert!(icacls.is_file(), "expected {} to exist", icacls.display());
+    assert!(sc.is_file(), "expected {} to exist", sc.display());
+    assert!(staging::system32_exe(r"..\evil.exe").is_err());
+}
+
 #[tokio::test]
 async fn acl_named_pipe_roundtrips_ping_and_shutdown_via_elevated_client() {
     let test_pid = std::process::id().wrapping_add(900_000);
