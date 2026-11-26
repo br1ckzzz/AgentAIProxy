@@ -47,6 +47,14 @@ fn dpapi_secret_store_roundtrips_without_plaintext_on_disk() {
     let on_disk = std::fs::read_to_string(&path).unwrap();
     assert!(!on_disk.contains("SECRET_PBK"));
     assert!(!on_disk.contains("11111111-2222"));
+
+    // Verify persistence across a fresh re-open from disk (put & delete).
+    let reopened = SecretStore::open(path.clone()).unwrap();
+    assert_eq!(reopened.get(&key).unwrap().as_deref(), Some(secret));
+    reopened.delete(&key).unwrap();
+
+    let after_delete = SecretStore::open(path).unwrap();
+    assert_eq!(after_delete.get(&key).unwrap(), None);
 }
 
 #[test]
@@ -117,9 +125,36 @@ fn log_ring_buffer_bounds_capacity_and_redacts_entries() {
 }
 
 #[test]
-fn kill_on_drop_job_can_be_created() {
+fn kill_on_drop_job_terminates_assigned_child_and_rejects_invalid_pid() {
     let job = KillOnDropJob::new().unwrap();
+    assert!(job.assign_pid(0).is_err());
+    assert!(job.assign_pid(u32::MAX).is_err());
+
+    let mut child = std::process::Command::new("ping")
+        .args(["-n", "30", "127.0.0.1"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    job.assign_pid(child.id()).unwrap();
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "child should still be running while KillOnDropJob is alive"
+    );
+
     drop(job);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child did not terminate after KillOnDropJob drop"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -176,6 +211,17 @@ fn dpapi_secret_store_delete_and_missing_key() {
     );
     store.delete(&key).unwrap();
     assert_eq!(store.get(&key).unwrap(), None);
+}
+
+#[test]
+fn dpapi_secret_store_does_not_mutate_memory_if_persist_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Create a file where the parent directory would need to be, so persist fails.
+    let blocking_file = tmp.path().join("not-a-dir");
+    std::fs::write(&blocking_file, b"x").unwrap();
+    let store = SecretStore::open(blocking_file.join("secrets.dpapi.json")).unwrap();
+    assert!(store.put("p1", "secret").is_err());
+    assert_eq!(store.get("p1").unwrap(), None);
 }
 
 #[test]

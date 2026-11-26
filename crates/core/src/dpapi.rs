@@ -78,8 +78,10 @@ impl SecretStore {
             .entries
             .write()
             .map_err(|_| CoreError::InvalidInput("SecretStore lock poisoned".to_string()))?;
-        guard.insert(trimmed.to_string(), encoded);
-        self.persist_locked(&guard)?;
+        let mut staged = guard.clone();
+        staged.insert(trimmed.to_string(), encoded);
+        self.persist_locked(&staged)?;
+        *guard = staged;
         Ok(trimmed.to_string())
     }
 
@@ -104,8 +106,11 @@ impl SecretStore {
             .entries
             .write()
             .map_err(|_| CoreError::InvalidInput("SecretStore lock poisoned".to_string()))?;
-        if guard.remove(secret_ref).is_some() {
-            self.persist_locked(&guard)?;
+        if guard.contains_key(secret_ref) {
+            let mut staged = guard.clone();
+            staged.remove(secret_ref);
+            self.persist_locked(&staged)?;
+            *guard = staged;
         }
         Ok(())
     }
