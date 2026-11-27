@@ -1,0 +1,451 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  AiService,
+  AppEntry,
+  AppStateSnapshot,
+  AutoRouteProgress,
+  AutoRouteResult,
+  ClientAuditItem,
+  CustomAppInput,
+  DnsBenchRow,
+  DnsServerConfig,
+  DpiProbeReportView,
+  DpiStrategy,
+  LogEntry,
+  ProxyProfileView,
+  RecoveryReport,
+  RollbackReport,
+  RouteStateSnapshot,
+  RoutingConfig,
+  SaveProfileInput,
+  ScanProgress,
+  ServiceProbeResult,
+  SetupReport,
+  SidecarKind,
+  SidecarStatus,
+  SystemConflictReport,
+  ThemeMode,
+  UpdateStatus,
+  VerifiedTunnel,
+  VerifyReport,
+} from "../types/backend";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+async function callBackend<T>(cmd: string, args?: Record<string, unknown>, fallback?: () => T): Promise<T> {
+  if (!isTauriRuntime()) {
+    if (fallback) {
+      return fallback();
+    }
+    throw new Error(`Команда «${cmd}» доступна только в настольном приложении AgentAIProxy.`);
+  }
+  return invoke<T>(cmd, args);
+}
+
+// =============================================================================
+// Browser Preview Fallback State (only used when running outside Tauri webview)
+// =============================================================================
+
+const PREVIEW_STATE: AppStateSnapshot = {
+  version: "0.1.0",
+  theme: "dark",
+  check_prereleases: false,
+  github_pat_configured: false,
+  route: {
+    active_profile_id: "public-pool",
+    active_profile_name: "Public Tunnel Pool (Auto)",
+    target_label: "Smart DNS + DPI Desync",
+    bridge_port: 18080,
+    socks_port: 18081,
+    dpi_strategy: { mode: "auto_combo" },
+    exit_ip: null,
+    exit_country: null,
+    last_latency_ms: null,
+    windows_pac_enabled: false,
+    split_wintun_enabled: false,
+    windows_proxy_env_enabled: false,
+    system_nrpt_enabled: false,
+    public_pool_enabled: true,
+  },
+  routing: {
+    ai_domains: [
+      { kind: "suffix", pattern: "googleapis.com" },
+      { kind: "suffix", pattern: "openai.com" },
+      { kind: "suffix", pattern: "anthropic.com" },
+      { kind: "suffix", pattern: "cursor.sh" },
+    ],
+    custom_proxy_domains: [],
+    direct_bypass_domains: [
+      { kind: "suffix", pattern: ".ru" },
+      { kind: "suffix", pattern: ".su" },
+      { kind: "suffix", pattern: "localhost" },
+      { kind: "suffix", pattern: ".local" },
+    ],
+    smart_dns_domains: [],
+    updater_domains: [{ kind: "suffix", pattern: "update.code.visualstudio.com" }],
+    block_updater_domains: false,
+  },
+  active_dns_id: "comss",
+  public_sources: [
+    "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country=all&ssl=all&anonymity=all",
+    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
+  ],
+  blocked_countries: ["RU", "BY", "CN", "IR", "KP", "SY", "CU"],
+  wintun_allowed_exes: null,
+  sidecars: [
+    {
+      id: "xray-core",
+      kind: "xray",
+      version: "v26.11.9",
+      file_name: "xray.exe",
+      installed: false,
+      verified: false,
+      path: "%LOCALAPPDATA%\\AgentAIProxy\\bin\\xray.exe",
+    },
+    {
+      id: "wintun",
+      kind: "wintun",
+      version: "0.14.1",
+      file_name: "wintun.dll",
+      installed: false,
+      verified: false,
+      path: "%LOCALAPPDATA%\\AgentAIProxy\\bin\\wintun.dll",
+    },
+  ],
+  latest_update: null,
+};
+
+const PREVIEW_APPS: AppEntry[] = [
+  {
+    id: "antigravity",
+    display_name: "Google Antigravity",
+    family: "antigravity",
+    exe_path: "C:\\Users\\User\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe",
+    config_path: null,
+    is_cli: false,
+    is_msix: false,
+    installed: true,
+    configured: false,
+    custom: false,
+  },
+  {
+    id: "cursor",
+    display_name: "Cursor",
+    family: "cursor",
+    exe_path: "C:\\Users\\User\\AppData\\Local\\Programs\\cursor\\Cursor.exe",
+    config_path: "C:\\Users\\User\\AppData\\Roaming\\Cursor\\User\\settings.json",
+    is_cli: false,
+    is_msix: false,
+    installed: true,
+    configured: true,
+    custom: false,
+  },
+  {
+    id: "claude-code",
+    display_name: "Claude Code CLI",
+    family: "claude",
+    exe_path: "C:\\Users\\User\\AppData\\Roaming\\npm\\claude.cmd",
+    config_path: null,
+    is_cli: true,
+    is_msix: false,
+    installed: true,
+    configured: false,
+    custom: false,
+  },
+];
+
+const PREVIEW_PROFILES: ProxyProfileView[] = [
+  {
+    id: "public-pool",
+    name: "Public Tunnel Pool (Auto)",
+    kind_label: "PublicPool",
+    host: null,
+    port: null,
+    transport: null,
+    security: null,
+    sni: null,
+    has_secret: false,
+    enabled: true,
+    active: true,
+    last_latency_ms: null,
+    last_country: null,
+  },
+  {
+    id: "smart-dns-only",
+    name: "Smart DNS + DPI Desync",
+    kind_label: "SmartDnsOnly",
+    host: null,
+    port: null,
+    transport: null,
+    security: null,
+    sni: null,
+    has_secret: false,
+    enabled: true,
+    active: false,
+    last_latency_ms: null,
+    last_country: null,
+  },
+];
+
+const PREVIEW_DNS: DnsServerConfig[] = [
+  {
+    id: "comss",
+    name: "Comss.one DNS",
+    protocol: "doh",
+    endpoint: "https://dns.comss.one/dns-query",
+    bootstrap_ips: [],
+    port: 443,
+    sni_override: null,
+    use_dpi_desync: true,
+    routing_scope: { scope: "global_ai_domains" },
+    built_in: true,
+  },
+  {
+    id: "cloudflare",
+    name: "Cloudflare DNS",
+    protocol: "doh",
+    endpoint: "https://cloudflare-dns.com/dns-query",
+    bootstrap_ips: ["1.1.1.1", "1.0.0.1"],
+    port: 443,
+    sni_override: null,
+    use_dpi_desync: false,
+    routing_scope: { scope: "fallback_only" },
+    built_in: true,
+  },
+];
+
+// =============================================================================
+// General & Updates (7 commands)
+// =============================================================================
+
+export const getAppState = (): Promise<AppStateSnapshot> =>
+  callBackend("get_app_state", undefined, () => structuredClone(PREVIEW_STATE));
+
+export const setTheme = (theme: ThemeMode): Promise<ThemeMode> =>
+  callBackend("set_theme", { theme }, () => theme);
+
+export const checkUpdates = (includePrereleases?: boolean): Promise<UpdateStatus> =>
+  callBackend("check_updates", { includePrereleases }, () => ({
+    current_version: "0.1.0",
+    latest_version: "0.1.0",
+    update_available: false,
+    release_url: "https://github.com/br1ckzzz/AgentAIProxy/releases",
+    asset_url: null,
+    asset_name: null,
+    checksums_url: null,
+    release_notes: null,
+    checked_at_unix: Math.floor(Date.now() / 1000),
+    error: "Режим предпросмотра в браузере",
+  }));
+
+export const downloadAndApplyUpdate = (params?: {
+  assetUrl?: string;
+  checksumsUrl?: string;
+  latestVersion?: string;
+}): Promise<string> => callBackend("download_and_apply_update", params);
+
+export const saveGithubPat = (pat: string | null): Promise<boolean> =>
+  callBackend("save_github_pat", { pat }, () => Boolean(pat && pat.trim()));
+
+export const recoverInternet = (dryRun?: boolean): Promise<RecoveryReport> =>
+  callBackend("recover_internet", { dryRun }, () => ({
+    dry_run: Boolean(dryRun),
+    succeeded: true,
+    actions: ["Режим предпросмотра: системные настройки не изменены."],
+    errors: [],
+  }));
+
+export const downloadSidecar = (kind: SidecarKind): Promise<SidecarStatus> =>
+  callBackend("download_sidecar", { kind });
+
+// =============================================================================
+// Apps — Tab 1 (8 commands)
+// =============================================================================
+
+export const scanApps = (): Promise<AppEntry[]> =>
+  callBackend("scan_apps", undefined, () => structuredClone(PREVIEW_APPS));
+
+export const addCustomApp = (input: CustomAppInput): Promise<AppEntry> =>
+  callBackend("add_custom_app", { input });
+
+export const removeCustomApp = (appId: string): Promise<boolean> =>
+  callBackend("remove_custom_app", { appId });
+
+export const launchApp = (appId: string): Promise<number> =>
+  callBackend("launch_app", { appId });
+
+export const setupApp = (appId: string): Promise<SetupReport> =>
+  callBackend("setup_app", { appId });
+
+export const rollbackApp = (appId: string): Promise<RollbackReport> =>
+  callBackend("rollback_app", { appId });
+
+export const verifyRepairApp = (appId: string, repair?: boolean): Promise<VerifyReport> =>
+  callBackend("verify_repair_app", { appId, repair });
+
+export const setBlockUpdaters = (enabled: boolean): Promise<boolean> =>
+  callBackend("set_block_updaters", { enabled }, () => enabled);
+
+// =============================================================================
+// Connection & Routing — Tab 2 (14 commands)
+// =============================================================================
+
+export const listProfiles = (): Promise<ProxyProfileView[]> =>
+  callBackend("list_profiles", undefined, () => structuredClone(PREVIEW_PROFILES));
+
+export const importProfileUri = (uri: string): Promise<string> =>
+  callBackend("import_profile_uri", { uri });
+
+export const saveProfile = (input: SaveProfileInput): Promise<ProxyProfileView> =>
+  callBackend("save_profile", { input });
+
+export const deleteProfile = (profileId: string): Promise<boolean> =>
+  callBackend("delete_profile", { profileId });
+
+export const activateProfile = (profileId: string): Promise<RouteStateSnapshot> =>
+  callBackend("activate_profile", { profileId });
+
+export const runAutoRoute = (
+  service: AiService,
+  publicPoolEnabled?: boolean,
+): Promise<AutoRouteResult> =>
+  callBackend("run_auto_route", { service, publicPoolEnabled });
+
+export const scanPublicTunnels = (
+  service: AiService,
+  forceFresh?: boolean,
+): Promise<VerifiedTunnel[]> =>
+  callBackend("scan_public_tunnels", { service, forceFresh });
+
+export const setDpiStrategy = (strategy: DpiStrategy): Promise<DpiStrategy> =>
+  callBackend("set_dpi_strategy", { strategy }, () => strategy);
+
+export const probeDpiStrategies = (host?: string): Promise<DpiProbeReportView> =>
+  callBackend("probe_dpi_strategies", { host });
+
+export const toggleWindowsPac = (enabled: boolean): Promise<boolean> =>
+  callBackend("toggle_windows_pac", { enabled }, () => enabled);
+
+export const toggleSplitWintun = (enabled: boolean): Promise<boolean> =>
+  callBackend("toggle_split_wintun", { enabled }, () => enabled);
+
+export const toggleWindowsProxyEnv = (enabled: boolean): Promise<boolean> =>
+  callBackend("toggle_windows_proxy_env", { enabled }, () => enabled);
+
+export const exportBrowserExtension = (destDir?: string): Promise<string> =>
+  callBackend("export_browser_extension", { destDir });
+
+export const saveRoutingRules = (params: {
+  routing: RoutingConfig;
+  publicSources?: string[];
+  blockedCountries?: string[];
+  wintunAllowedExes?: string[] | null;
+  publicPoolEnabled?: boolean;
+}): Promise<RoutingConfig> =>
+  callBackend("save_routing_rules", params, () => params.routing);
+
+// =============================================================================
+// DNS — Tab 3 (10 commands)
+// =============================================================================
+
+export const listDnsServers = (): Promise<DnsServerConfig[]> =>
+  callBackend("list_dns_servers", undefined, () => structuredClone(PREVIEW_DNS));
+
+export const saveCustomDns = (server: DnsServerConfig): Promise<DnsServerConfig> =>
+  callBackend("save_custom_dns", { server });
+
+export const deleteCustomDns = (serverId: string): Promise<void> =>
+  callBackend("delete_custom_dns", { serverId });
+
+export const importMobileconfig = (params: {
+  path?: string;
+  contentBase64?: string;
+}): Promise<DnsServerConfig[]> => callBackend("import_mobileconfig", params);
+
+export const selectActiveDns = (serverId: string): Promise<string> =>
+  callBackend("select_active_dns", { serverId }, () => serverId);
+
+export const runDnsBenchmark = (params?: {
+  serverIds?: string[];
+  verifyApi?: boolean;
+}): Promise<DnsBenchRow[]> => callBackend("run_dns_benchmark", params);
+
+export const toggleSystemNrpt = (enabled: boolean): Promise<boolean> =>
+  callBackend("toggle_system_nrpt", { enabled }, () => enabled);
+
+export const applyManualAdapterDns = (params: {
+  adapters: string[];
+  ipv4: string[];
+  ipv6: string[];
+}): Promise<string> => callBackend("apply_manual_adapter_dns", params);
+
+export const restoreSystemDns = (): Promise<string> => callBackend("restore_system_dns");
+
+export const fullResetDnsNrpt = (): Promise<string> => callBackend("full_reset_dns_nrpt");
+
+// =============================================================================
+// Logs — Tab 4 (3 commands)
+// =============================================================================
+
+export const getLogs = (): Promise<LogEntry[]> =>
+  callBackend("get_logs", undefined, () => [
+    {
+      id: 1,
+      timestamp_ms: Date.now(),
+      level: "INFO",
+      subsystem: "Preview",
+      message: "Запущено в режиме предпросмотра браузера (без Tauri runtime).",
+    },
+  ]);
+
+export const clearLogs = (): Promise<void> => callBackend("clear_logs", undefined, () => undefined);
+
+export const exportRedactedLogs = (destPath?: string): Promise<string> =>
+  callBackend("export_redacted_logs", { destPath });
+
+// =============================================================================
+// Diagnostics — Tab 5 (3 commands)
+// =============================================================================
+
+export const runServiceDiagnostics = (service: AiService): Promise<ServiceProbeResult> =>
+  callBackend("run_service_diagnostics", { service });
+
+export const runClientAudit = (): Promise<ClientAuditItem[]> => callBackend("run_client_audit");
+
+export const runSystemConflictScan = (): Promise<SystemConflictReport> =>
+  callBackend("run_system_conflict_scan");
+
+// =============================================================================
+// Streaming Event Subscriptions (6 channels)
+// =============================================================================
+
+async function safeListen<T>(eventName: string, handler: (payload: T) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<T>(eventName, (event) => handler(event.payload));
+}
+
+export const onLogEntry = (handler: (entry: LogEntry) => void): Promise<UnlistenFn> =>
+  safeListen<LogEntry>("log-entry", handler);
+
+export const onAutoRouteProgress = (
+  handler: (progress: AutoRouteProgress) => void,
+): Promise<UnlistenFn> => safeListen<AutoRouteProgress>("autoroute-progress", handler);
+
+export const onTunnelScanProgress = (
+  handler: (progress: ScanProgress) => void,
+): Promise<UnlistenFn> => safeListen<ScanProgress>("tunnel-scan-progress", handler);
+
+export const onDnsBenchProgress = (handler: (row: DnsBenchRow) => void): Promise<UnlistenFn> =>
+  safeListen<DnsBenchRow>("dns-bench-progress", handler);
+
+export const onRouteStateChanged = (
+  handler: (route: RouteStateSnapshot) => void,
+): Promise<UnlistenFn> => safeListen<RouteStateSnapshot>("route-state-changed", handler);
+
+export const onUpdateStatus = (handler: (status: UpdateStatus) => void): Promise<UnlistenFn> =>
+  safeListen<UpdateStatus>("update-status", handler);

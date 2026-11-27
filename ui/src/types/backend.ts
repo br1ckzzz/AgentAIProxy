@@ -1,0 +1,320 @@
+// Exact TypeScript DTOs & enums mirroring Rust serde contracts across
+// crates/core, crates/dns-engine, crates/net-engine, crates/app-manager, and crates/desktop.
+
+export type ThemeMode = "system" | "dark" | "light";
+
+export type AiService = "antigravity" | "gemini" | "codex" | "claude" | "cursor";
+
+export type SidecarKind = "xray" | "wintun";
+
+export type AppFamily =
+  | "antigravity"
+  | "vs_code"
+  | "cursor"
+  | "windsurf"
+  | "vscodium"
+  | "codex"
+  | "claude"
+  | "gemini"
+  | "open_code"
+  | "jet_brains"
+  | "git"
+  | "custom";
+
+export type DnsProtocol = "doh" | "dot" | "doq" | "udp" | "tcp";
+
+export type DnsRoutingScope =
+  | { scope: "global_ai_domains" }
+  | { scope: "specific_domains"; domains: string[] }
+  | { scope: "fallback_only" };
+
+export interface DnsServerConfig {
+  id: string;
+  name: string;
+  protocol: DnsProtocol;
+  endpoint: string;
+  bootstrap_ips: string[];
+  port: number | null;
+  sni_override: string | null;
+  use_dpi_desync: boolean;
+  routing_scope: DnsRoutingScope;
+  built_in: boolean;
+}
+
+export type DnsVerdict = "good" | "slow" | "flaky" | "bogus" | "dead";
+
+export interface DnsBenchRow {
+  server_id: string;
+  name: string;
+  rtt_median_ms: number | null;
+  tls_ms: number | null;
+  availability: number;
+  bogus: boolean;
+  api_ok: boolean | null;
+  verdict: DnsVerdict;
+  resolved_sample: string[];
+  detail: string;
+}
+
+export type DpiStrategy =
+  | { mode: "off" }
+  | { mode: "tls_record_split" }
+  | { mode: "tls_record_multi_chunk"; chunk_size: number }
+  | { mode: "tcp_multi_split"; delay_ms: number }
+  | { mode: "auto_combo" }
+  | { mode: "external_packet_engine"; preset: string };
+
+export type DomainMatchKind = "exact" | "suffix" | "keyword";
+
+export interface DomainRule {
+  pattern: string;
+  kind: DomainMatchKind;
+}
+
+export interface RoutingConfig {
+  ai_domains: DomainRule[];
+  custom_proxy_domains: DomainRule[];
+  direct_bypass_domains: DomainRule[];
+  smart_dns_domains: DomainRule[];
+  updater_domains: DomainRule[];
+  block_updater_domains: boolean;
+}
+
+export type LogLevel = "TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR";
+
+export interface LogEntry {
+  id: number;
+  timestamp_ms: number;
+  level: LogLevel;
+  subsystem: string;
+  message: string;
+}
+
+export interface ProxyProfileView {
+  id: string;
+  name: string;
+  kind_label: string;
+  host: string | null;
+  port: number | null;
+  transport: string | null;
+  security: string | null;
+  sni: string | null;
+  has_secret: boolean;
+  enabled: boolean;
+  active: boolean;
+  last_latency_ms: number | null;
+  last_country: string | null;
+}
+
+export interface RouteStateSnapshot {
+  active_profile_id: string | null;
+  active_profile_name: string;
+  target_label: string;
+  bridge_port: number;
+  socks_port: number | null;
+  dpi_strategy: DpiStrategy;
+  exit_ip: string | null;
+  exit_country: string | null;
+  last_latency_ms: number | null;
+  windows_pac_enabled: boolean;
+  split_wintun_enabled: boolean;
+  windows_proxy_env_enabled: boolean;
+  system_nrpt_enabled: boolean;
+  public_pool_enabled: boolean;
+}
+
+export interface SidecarStatus {
+  id: string;
+  kind: SidecarKind;
+  version: string;
+  file_name: string;
+  installed: boolean;
+  verified: boolean;
+  path: string;
+}
+
+export interface UpdateStatus {
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  release_url: string | null;
+  asset_url: string | null;
+  asset_name: string | null;
+  checksums_url: string | null;
+  release_notes: string | null;
+  checked_at_unix: number;
+  error: string | null;
+}
+
+export interface AppStateSnapshot {
+  version: string;
+  theme: ThemeMode;
+  check_prereleases: boolean;
+  github_pat_configured: boolean;
+  route: RouteStateSnapshot;
+  routing: RoutingConfig;
+  active_dns_id: string | null;
+  public_sources: string[];
+  blocked_countries: string[];
+  wintun_allowed_exes: string[] | null;
+  sidecars: SidecarStatus[];
+  latest_update: UpdateStatus | null;
+}
+
+export interface SaveProfileInput {
+  id: string | null;
+  name: string;
+  protocol: string;
+  host: string | null;
+  port: number | null;
+  username: string | null;
+  password: string | null;
+  raw_uri: string | null;
+  enabled: boolean | null;
+}
+
+export interface CustomAppInput {
+  id: string | null;
+  display_name: string;
+  family: AppFamily | null;
+  exe_path: string;
+  config_path: string | null;
+  is_cli: boolean;
+}
+
+export interface AppEntry {
+  id: string;
+  display_name: string;
+  family: AppFamily;
+  exe_path: string | null;
+  config_path: string | null;
+  is_cli: boolean;
+  is_msix: boolean;
+  installed: boolean;
+  configured: boolean;
+  custom: boolean;
+}
+
+export interface SetupReport {
+  app_id: string;
+  modified_files: string[];
+  modified_shortcuts: string[];
+  created_shims: string[];
+}
+
+export interface RollbackReport {
+  app_id: string;
+  restored_files: string[];
+  removed_files: string[];
+}
+
+export interface VerifyReport {
+  app_id: string;
+  ok: boolean;
+  drifted_items: string[];
+  repaired: boolean;
+}
+
+export interface RecoveryReport {
+  dry_run: boolean;
+  succeeded: boolean;
+  actions: string[];
+  errors: string[];
+}
+
+export type RouteTier =
+  | "current"
+  | "private_profile"
+  | "direct_dpi"
+  | "smart_dns_dpi"
+  | "public_pool";
+
+export interface AutoRouteProgress {
+  stage: string;
+  tier: RouteTier;
+  candidate_label: string;
+  detail: string;
+}
+
+export interface AutoRouteAttempt {
+  tier: RouteTier;
+  candidate_label: string;
+  ok: boolean;
+  rolled_back: boolean;
+  detail: string;
+}
+
+export interface VerifiedTunnel {
+  uri: string;
+  protocol: string;
+  latency_ms: number;
+  country: string | null;
+  verified_at_unix: number;
+}
+
+export interface EndpointProbeDetail {
+  host: string;
+  status: number | null;
+  ok: boolean;
+  latency_ms: number;
+  detail: string;
+}
+
+export interface ServiceProbeResult {
+  ok: boolean;
+  latency_ms: number;
+  exit_ip: string | null;
+  exit_country: string | null;
+  details: EndpointProbeDetail[];
+  failure: string | null;
+}
+
+export interface AutoRouteResult {
+  selected_profile_id: string | null;
+  tier: RouteTier;
+  target_label: string;
+  probe: ServiceProbeResult;
+  selected_tunnel: VerifiedTunnel | null;
+  rolled_back: boolean;
+  attempts: AutoRouteAttempt[];
+}
+
+export interface ScanProgress {
+  stage: string;
+  fetched: number;
+  tcp_alive: number;
+  verified: number;
+  best_ms: number | null;
+}
+
+export interface DpiStrategyProbeResultView {
+  strategy: DpiStrategy;
+  label: string;
+  success: boolean;
+  latency_ms: number | null;
+  error: string | null;
+}
+
+export interface DpiProbeReportView {
+  host: string;
+  ip: string;
+  best_strategy: DpiStrategy | null;
+  results: DpiStrategyProbeResultView[];
+}
+
+export interface ClientAuditItem {
+  app_id: string;
+  display_name: string;
+  report: VerifyReport;
+}
+
+export interface SystemConflictReport {
+  port_53_in_use_by: string | null;
+  active_vpn_adapters: string[];
+  has_fake_ip_dns: boolean;
+  proxy_loop_detected: boolean;
+  browser_doh_notes: string[];
+  summary: string;
+}
+
+export type TabId = "apps" | "connection" | "dns" | "logs" | "diagnostics";

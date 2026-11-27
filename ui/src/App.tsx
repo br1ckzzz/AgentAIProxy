@@ -1,0 +1,440 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  checkUpdates,
+  downloadAndApplyUpdate,
+  getAppState,
+  getLogs,
+  listDnsServers,
+  listProfiles,
+  onAutoRouteProgress,
+  onDnsBenchProgress,
+  onLogEntry,
+  onRouteStateChanged,
+  onTunnelScanProgress,
+  onUpdateStatus,
+  runAutoRoute,
+  runDnsBenchmark,
+  saveGithubPat,
+  saveRoutingRules,
+  scanApps,
+  setTheme,
+} from "./api/tauri";
+import { Sidebar } from "./components/Sidebar";
+import { AppsPage } from "./pages/AppsPage";
+import { ConnectionPage } from "./pages/ConnectionPage";
+import { DiagnosticsPage } from "./pages/DiagnosticsPage";
+import { DnsPage } from "./pages/DnsPage";
+import { LogsPage } from "./pages/LogsPage";
+import type {
+  AiService,
+  AppEntry,
+  AppStateSnapshot,
+  AutoRouteProgress,
+  DnsBenchRow,
+  DnsServerConfig,
+  LogEntry,
+  ProxyProfileView,
+  ScanProgress,
+  TabId,
+  ThemeMode,
+  UpdateStatus,
+} from "./types/backend";
+import { formatCountryBadge, formatLatency } from "./utils/uiHelpers";
+
+interface ToastItem {
+  id: number;
+  kind: "info" | "success" | "warn" | "error";
+  text: string;
+}
+
+const MAX_UI_LOGS = 2000;
+
+function applyDocumentTheme(mode: ThemeMode) {
+  const root = document.documentElement;
+  if (mode === "system") {
+    const prefersLight = window.matchMedia("(prefers-color-scheme: light)").matches;
+    root.setAttribute("data-theme", prefersLight ? "light" : "dark");
+  } else {
+    root.setAttribute("data-theme", mode);
+  }
+}
+
+export function App() {
+  const [activeTab, setActiveTab] = useState<TabId>("apps");
+  const [state, setState] = useState<AppStateSnapshot | null>(null);
+  const [apps, setApps] = useState<AppEntry[]>([]);
+  const [profiles, setProfiles] = useState<ProxyProfileView[]>([]);
+  const [dnsServers, setDnsServers] = useState<DnsServerConfig[]>([]);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [selectedService, setSelectedService] = useState<AiService>("antigravity");
+
+  const [scanningApps, setScanningApps] = useState(false);
+  const [autoRouting, setAutoRouting] = useState(false);
+  const [autoRouteProgress, setAutoRouteProgress] = useState<AutoRouteProgress | null>(null);
+  const [tunnelScanProgress, setTunnelScanProgress] = useState<ScanProgress | null>(null);
+  const [benchRows, setBenchRows] = useState<Record<string, DnsBenchRow>>({});
+  const [benchmarking, setBenchmarking] = useState(false);
+
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [includePrereleases, setIncludePrereleases] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
+
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastSeq = useRef(1);
+
+  const notify = useCallback((kind: ToastItem["kind"], text: string) => {
+    const id = toastSeq.current++;
+    setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 5200);
+  }, []);
+
+  const refreshState = useCallback(async () => {
+    const snap = await getAppState();
+    setState(snap);
+    setIncludePrereleases(snap.check_prereleases);
+    if (snap.latest_update) {
+      setUpdateStatus(snap.latest_update);
+    }
+  }, []);
+
+  const refreshApps = useCallback(async () => {
+    setScanningApps(true);
+    try {
+      const list = await scanApps();
+      setApps(list);
+    } catch (err) {
+      notify("error", `Не удалось просканировать приложения: ${String(err)}`);
+    } finally {
+      setScanningApps(false);
+    }
+  }, [notify]);
+
+  const refreshProfiles = useCallback(async () => {
+    const list = await listProfiles();
+    setProfiles(list);
+  }, []);
+
+  const refreshDns = useCallback(async () => {
+    const list = await listDnsServers();
+    setDnsServers(list);
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    await Promise.all([refreshState(), refreshProfiles(), refreshDns()]);
+  }, [refreshState, refreshProfiles, refreshDns]);
+
+  // Initial hydration
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [snap, profs, dns, initialLogs] = await Promise.all([
+          getAppState(),
+          listProfiles(),
+          listDnsServers(),
+          getLogs(),
+        ]);
+        if (cancelled) return;
+        setState(snap);
+        setIncludePrereleases(snap.check_prereleases);
+        if (snap.latest_update) setUpdateStatus(snap.latest_update);
+        setProfiles(profs);
+        setDnsServers(dns);
+        setLogs(initialLogs.slice(-MAX_UI_LOGS));
+      } catch (err) {
+        if (!cancelled) notify("error", `Ошибка загрузки состояния: ${String(err)}`);
+      }
+      if (!cancelled) {
+        await refreshApps();
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [notify, refreshApps]);
+
+  // Theme application & system preference listener
+  useEffect(() => {
+    const mode = state?.theme ?? "dark";
+    applyDocumentTheme(mode);
+    if (mode !== "system") return;
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    const listener = () => applyDocumentTheme("system");
+    mq.addEventListener("change", listener);
+    return () => mq.removeEventListener("change", listener);
+  }, [state?.theme]);
+
+  // Live Tauri event listeners (6 channels)
+  useEffect(() => {
+    const unlisteners: Array<() => void> = [];
+    let disposed = false;
+
+    const register = async () => {
+      const fns = await Promise.all([
+        onLogEntry((entry) => {
+          setLogs((prev) => {
+            const next = [...prev, entry];
+            return next.length > MAX_UI_LOGS ? next.slice(next.length - MAX_UI_LOGS) : next;
+          });
+        }),
+        onAutoRouteProgress((prog) => {
+          setAutoRouteProgress(prog);
+        }),
+        onTunnelScanProgress((prog) => {
+          setTunnelScanProgress(prog);
+        }),
+        onDnsBenchProgress((row) => {
+          setBenchRows((prev) => ({ ...prev, [row.server_id]: row }));
+        }),
+        onRouteStateChanged((route) => {
+          setState((prev) => (prev ? { ...prev, route } : prev));
+        }),
+        onUpdateStatus((upd) => {
+          setUpdateStatus(upd);
+        }),
+      ]);
+
+      if (disposed) {
+        fns.forEach((u) => u());
+      } else {
+        unlisteners.push(...fns);
+      }
+    };
+
+    void register();
+    return () => {
+      disposed = true;
+      unlisteners.forEach((u) => u());
+    };
+  }, []);
+
+  const handleChangeTheme = async (theme: ThemeMode) => {
+    applyDocumentTheme(theme);
+    setState((prev) => (prev ? { ...prev, theme } : prev));
+    try {
+      await setTheme(theme);
+    } catch (err) {
+      notify("error", String(err));
+    }
+  };
+
+  const handleCheckUpdates = async (prereleases: boolean) => {
+    setCheckingUpdate(true);
+    try {
+      const status = await checkUpdates(prereleases);
+      setUpdateStatus(status);
+      if (status.error) {
+        notify("warn", `Проверка обновлений: ${status.error}`);
+      } else if (status.update_available) {
+        notify("success", `Доступна новая версия ${status.latest_version ?? ""}!`);
+      } else {
+        notify("info", `Установлена актуальная версия v${status.current_version}.`);
+      }
+    } catch (err) {
+      notify("error", `Ошибка проверки обновлений: ${String(err)}`);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    if (!updateStatus) return;
+    setApplyingUpdate(true);
+    try {
+      const msg = await downloadAndApplyUpdate({
+        assetUrl: updateStatus.asset_url ?? undefined,
+        checksumsUrl: updateStatus.checksums_url ?? undefined,
+        latestVersion: updateStatus.latest_version ?? undefined,
+      });
+      notify("success", msg || "Обновление загружено и применяется…");
+    } catch (err) {
+      notify("error", `Не удалось применить обновление: ${String(err)}`);
+    } finally {
+      setApplyingUpdate(false);
+    }
+  };
+
+  const handleSaveGithubPat = async (pat: string | null) => {
+    try {
+      const configured = await saveGithubPat(pat);
+      setState((prev) => (prev ? { ...prev, github_pat_configured: configured } : prev));
+      notify(
+        "success",
+        configured ? "GitHub PAT сохранён в Windows DPAPI." : "GitHub PAT удалён.",
+      );
+    } catch (err) {
+      notify("error", String(err));
+    }
+  };
+
+  const handleRunAutoRoute = async () => {
+    if (!state) return;
+    setAutoRouting(true);
+    setAutoRouteProgress(null);
+    try {
+      const res = await runAutoRoute(selectedService, state.route.public_pool_enabled);
+      await refreshAll();
+      if (res.probe.ok) {
+        notify(
+          "success",
+          `Маршрут выбран: ${res.target_label} (${formatCountryBadge(res.probe.exit_country)}, ${formatLatency(res.probe.latency_ms)}).`,
+        );
+      } else {
+        notify("warn", res.probe.failure || "Автоподбор завершён, но маршрут требует проверки.");
+      }
+    } catch (err) {
+      notify("error", `Автоподбор маршрута не удался: ${String(err)}`);
+    } finally {
+      setAutoRouting(false);
+    }
+  };
+
+  const handleTogglePublicPool = async (enabled: boolean) => {
+    if (!state) return;
+    try {
+      await saveRoutingRules({
+        routing: state.routing,
+        publicPoolEnabled: enabled,
+      });
+      await refreshState();
+    } catch (err) {
+      notify("error", String(err));
+    }
+  };
+
+  const handleStartDnsBenchmark = async (
+    serverIds?: string[],
+    verifyApi?: boolean,
+  ): Promise<DnsBenchRow[]> => {
+    setBenchmarking(true);
+    if (!serverIds) {
+      setBenchRows({});
+    }
+    try {
+      const rows = await runDnsBenchmark({ serverIds, verifyApi });
+      setBenchRows((prev) => {
+        const next = { ...prev };
+        for (const r of rows) {
+          next[r.server_id] = r;
+        }
+        return next;
+      });
+      return rows;
+    } finally {
+      setBenchmarking(false);
+    }
+  };
+
+  if (!state) {
+    return (
+      <div className="empty-state" style={{ margin: 24 }}>
+        Загрузка AgentAIProxy…
+      </div>
+    );
+  }
+
+  return (
+    <div className="app-shell">
+      <Sidebar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        theme={state.theme}
+        onChangeTheme={(t) => void handleChangeTheme(t)}
+        version={state.version}
+        updateStatus={updateStatus}
+        checkingUpdate={checkingUpdate}
+        applyingUpdate={applyingUpdate}
+        includePrereleases={includePrereleases}
+        githubPatConfigured={state.github_pat_configured}
+        onTogglePrereleases={setIncludePrereleases}
+        onCheckUpdates={(pre) => void handleCheckUpdates(pre)}
+        onApplyUpdate={() => void handleApplyUpdate()}
+        onSaveGithubPat={handleSaveGithubPat}
+      />
+
+      <main className="main-viewport">
+        {activeTab === "apps" && (
+          <AppsPage
+            route={state.route}
+            blockUpdaters={state.routing.block_updater_domains}
+            apps={apps}
+            scanningApps={scanningApps}
+            selectedService={selectedService}
+            onSelectService={setSelectedService}
+            autoRouting={autoRouting}
+            autoRouteProgress={autoRouteProgress}
+            onRunAutoRoute={() => void handleRunAutoRoute()}
+            onTogglePublicPool={(enabled) => void handleTogglePublicPool(enabled)}
+            onOpenSettings={() => setActiveTab("connection")}
+            onScanApps={refreshApps}
+            onRefreshState={refreshState}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === "connection" && (
+          <ConnectionPage
+            state={state}
+            profiles={profiles}
+            selectedService={selectedService}
+            onSelectService={setSelectedService}
+            tunnelScanProgress={tunnelScanProgress}
+            onRefreshAll={refreshAll}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === "dns" && (
+          <DnsPage
+            servers={dnsServers}
+            activeDnsId={state.active_dns_id}
+            systemNrptEnabled={state.route.system_nrpt_enabled}
+            benchRows={benchRows}
+            benchmarking={benchmarking}
+            onStartBenchmark={handleStartDnsBenchmark}
+            onRefreshDns={refreshDns}
+            onRefreshState={refreshState}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === "logs" && (
+          <LogsPage
+            logs={logs}
+            onClearLocalLogs={() => setLogs([])}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === "diagnostics" && (
+          <DiagnosticsPage
+            selectedService={selectedService}
+            onSelectService={setSelectedService}
+            onNotify={notify}
+          />
+        )}
+
+        {toasts.length > 0 && (
+          <div className="toast-stack" role="status" aria-live="polite">
+            {toasts.map((t) => (
+              <div key={t.id} className={`toast ${t.kind}`}>
+                <span>{t.text}</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
+export default App;

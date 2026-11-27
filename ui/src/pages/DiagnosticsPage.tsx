@@ -1,0 +1,289 @@
+import { useMemo, useState } from "react";
+import {
+  runClientAudit,
+  runServiceDiagnostics,
+  runSystemConflictScan,
+} from "../api/tauri";
+import { SplitPane } from "../components/SplitPane";
+import type {
+  AiService,
+  ClientAuditItem,
+  ServiceProbeResult,
+  SystemConflictReport,
+} from "../types/backend";
+import {
+  formatCountryBadge,
+  formatLatency,
+  formatServiceLabel,
+  redactPreviewText,
+} from "../utils/uiHelpers";
+
+const AI_SERVICES: AiService[] = ["antigravity", "gemini", "codex", "claude", "cursor"];
+
+interface DiagnosticsPageProps {
+  selectedService: AiService;
+  onSelectService: (service: AiService) => void;
+  onNotify: (kind: "info" | "success" | "warn" | "error", text: string) => void;
+}
+
+export function DiagnosticsPage({
+  selectedService,
+  onSelectService,
+  onNotify,
+}: DiagnosticsPageProps) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [serviceProbe, setServiceProbe] = useState<ServiceProbeResult | null>(null);
+  const [clientAudits, setClientAudits] = useState<ClientAuditItem[] | null>(null);
+  const [conflicts, setConflicts] = useState<SystemConflictReport | null>(null);
+
+  const formattedReport = useMemo(() => {
+    const lines: string[] = [];
+    lines.push(`=== AgentAIProxy Диагностика (${formatServiceLabel(selectedService)}) ===`);
+    lines.push(`Время: ${new Date().toLocaleString("ru-RU")}`);
+    lines.push("");
+
+    if (serviceProbe) {
+      lines.push("[1] Проверка маршрута ИИ-сервиса:");
+      lines.push(
+        `  Статус: ${serviceProbe.ok ? "OK" : "FAIL"} | Задержка: ${formatLatency(serviceProbe.latency_ms)} | Выход: ${formatCountryBadge(serviceProbe.exit_country)} (${serviceProbe.exit_ip ?? "—"})`,
+      );
+      if (serviceProbe.failure) {
+        lines.push(`  Причина: ${serviceProbe.failure}`);
+      }
+      for (const d of serviceProbe.details) {
+        lines.push(
+          `  - ${d.ok ? "[OK]" : "[ERR]"} ${d.host} -> ${d.detail} (${formatLatency(d.latency_ms)})`,
+        );
+      }
+      lines.push("");
+    }
+
+    if (clientAudits) {
+      lines.push(`[2] Аудит клиентов и ярлыков (${clientAudits.length}):`);
+      for (const item of clientAudits) {
+        const status = item.report.ok ? "OK" : "DRIFT";
+        lines.push(`  - [${status}] ${item.display_name} (${item.app_id})`);
+        for (const drift of item.report.drifted_items) {
+          lines.push(`      * ${drift}`);
+        }
+      }
+      lines.push("");
+    }
+
+    if (conflicts) {
+      lines.push("[3] Браузеры, порт 53 и VPN-конфликты:");
+      lines.push(`  Итог: ${conflicts.summary}`);
+      lines.push(`  Порт 53 занят: ${conflicts.port_53_in_use_by ?? "свободен"}`);
+      lines.push(
+        `  Активные VPN-адаптеры: ${conflicts.active_vpn_adapters.length > 0 ? conflicts.active_vpn_adapters.join(", ") : "не обнаружены"}`,
+      );
+      lines.push(`  Fake-IP DNS обнаружен: ${conflicts.has_fake_ip_dns ? "да" : "нет"}`);
+      lines.push(`  Петля прокси: ${conflicts.proxy_loop_detected ? "ДА" : "нет"}`);
+      for (const note of conflicts.browser_doh_notes) {
+        lines.push(`  - Браузер DoH: ${note}`);
+      }
+      lines.push("");
+    }
+
+    if (!serviceProbe && !clientAudits && !conflicts) {
+      lines.push(
+        "Нажмите «Проверить маршрут», «Проверить клиенты» или «Браузеры, порт 53 и VPN» для запуска диагностики.",
+      );
+    }
+
+    return redactPreviewText(lines.join("\n"));
+  }, [selectedService, serviceProbe, clientAudits, conflicts]);
+
+  const handleRunService = async () => {
+    setBusy("service");
+    try {
+      const res = await runServiceDiagnostics(selectedService);
+      setServiceProbe(res);
+      onNotify(
+        res.ok ? "success" : "warn",
+        res.ok
+          ? `Маршрут ${formatServiceLabel(selectedService)} доступен (${formatLatency(res.latency_ms)}).`
+          : res.failure || "Обнаружены проблемы на маршруте.",
+      );
+    } catch (err) {
+      onNotify("error", String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRunAudit = async () => {
+    setBusy("audit");
+    try {
+      const res = await runClientAudit();
+      setClientAudits(res);
+      const okCount = res.filter((r) => r.report.ok).length;
+      onNotify("info", `Аудит клиентов завершён: ${okCount} из ${res.length} в порядке.`);
+    } catch (err) {
+      onNotify("error", String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRunConflicts = async () => {
+    setBusy("conflicts");
+    try {
+      const res = await runSystemConflictScan();
+      setConflicts(res);
+      onNotify("info", res.summary);
+    } catch (err) {
+      onNotify("error", String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(formattedReport);
+      onNotify("success", "Отчёт диагностики скопирован в буфер обмена (без секретов).");
+    } catch (err) {
+      onNotify("error", `Не удалось скопировать отчёт: ${String(err)}`);
+    }
+  };
+
+  return (
+    <div className="page-fixed">
+      <div className="card-header">
+        <div>
+          <h2 className="card-title">Диагностика маршрута и системы</h2>
+          <p className="card-subtitle">
+            Проверка конечных точек ИИ-сервисов, страны выхода, целостности ярлыков/конфигов и
+            сетевых конфликтов (порт 53, DoH в браузерах, VPN).
+          </p>
+        </div>
+
+        <button type="button" className="btn btn-sm" onClick={() => void handleCopy()}>
+          Копировать отчёт
+        </button>
+      </div>
+
+      <div className="toolbar">
+        <div className="toolbar-group">
+          <select
+            aria-label="Сервис для диагностики"
+            className="select select-inline"
+            value={selectedService}
+            onChange={(e) => onSelectService(e.target.value as AiService)}
+          >
+            {AI_SERVICES.map((svc) => (
+              <option key={svc} value={svc}>
+                {formatServiceLabel(svc)}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={busy !== null}
+            onClick={() => void handleRunService()}
+          >
+            {busy === "service" ? "Проверка…" : "Проверить маршрут"}
+          </button>
+
+          <button
+            type="button"
+            className="btn"
+            disabled={busy !== null}
+            onClick={() => void handleRunAudit()}
+          >
+            {busy === "audit" ? "Аудит…" : "Проверить клиенты"}
+          </button>
+
+          <button
+            type="button"
+            className="btn"
+            disabled={busy !== null}
+            onClick={() => void handleRunConflicts()}
+          >
+            {busy === "conflicts" ? "Сканирование…" : "Браузеры, порт 53 и VPN"}
+          </button>
+        </div>
+      </div>
+
+      <SplitPane
+        direction="vertical"
+        initialPercent={44}
+        minPercent={24}
+        maxPercent={72}
+        stackOnNarrow={false}
+        ariaLabel="Разделитель карточек сводки и текстового отчёта диагностики"
+        first={
+          <div className="detail-scroll" style={{ paddingBottom: 4 }}>
+            <div className="grid-2">
+              <div className="card">
+                <div className="toolbar">
+                  <strong>Маршрут ({formatServiceLabel(selectedService)})</strong>
+                  {serviceProbe ? (
+                    <span className={`pill ${serviceProbe.ok ? "pill-success" : "pill-danger"}`}>
+                      {serviceProbe.ok ? "Доступен" : "Ошибка"}
+                    </span>
+                  ) : (
+                    <span className="pill">Не запускалось</span>
+                  )}
+                </div>
+                {serviceProbe && (
+                  <div className="toolbar-group">
+                    <span className="pill">{formatLatency(serviceProbe.latency_ms)}</span>
+                    <span className="pill">
+                      Выход: {formatCountryBadge(serviceProbe.exit_country)}
+                    </span>
+                    {serviceProbe.exit_ip && (
+                      <span className="pill mono">{serviceProbe.exit_ip}</span>
+                    )}
+                  </div>
+                )}
+                {serviceProbe?.failure && (
+                  <div className="inline-alert danger">{serviceProbe.failure}</div>
+                )}
+              </div>
+
+              <div className="card">
+                <div className="toolbar">
+                  <strong>Системные конфликты</strong>
+                  {conflicts ? (
+                    <span
+                      className={`pill ${
+                        conflicts.proxy_loop_detected || conflicts.port_53_in_use_by
+                          ? "pill-warn"
+                          : "pill-success"
+                      }`}
+                    >
+                      {conflicts.proxy_loop_detected ? "Петля прокси" : "Проверено"}
+                    </span>
+                  ) : (
+                    <span className="pill">Не запускалось</span>
+                  )}
+                </div>
+                {conflicts && (
+                  <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                    <div>Порт 53: {conflicts.port_53_in_use_by ?? "свободен"}</div>
+                    <div>
+                      VPN-адаптеры:{" "}
+                      {conflicts.active_vpn_adapters.length > 0
+                        ? conflicts.active_vpn_adapters.join(", ")
+                        : "нет"}
+                    </div>
+                    <div>Заметки DoH браузеров: {conflicts.browser_doh_notes.length}</div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        }
+        second={
+          <div className="diag-output" aria-label="Текстовый отчёт диагностики">
+            <pre className="diag-pre">{formattedReport}</pre>
+          </div>
+        }
+      />
+    </div>
+  );
+}
