@@ -701,6 +701,11 @@ impl AppCoordinator {
             false
         };
 
+        self.flags
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .latest_update = None;
+
         Ok(configured)
     }
 
@@ -749,7 +754,8 @@ impl AppCoordinator {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .latest_update
-            .clone();
+            .clone()
+            .filter(|u| u.asset_url.is_some() && u.checksums_url.is_some());
 
         // Reject untrusted caller-supplied URLs immediately before any network check
         // when no authoritative update metadata is cached.
@@ -1415,14 +1421,16 @@ impl AppCoordinator {
         Ok(report)
     }
 
-    pub fn set_block_updaters(&self, enabled: bool) -> Result<bool> {
+    pub async fn set_block_updaters(&self, enabled: bool) -> Result<bool> {
         let updated = {
             let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
             cfg.routing.block_updater_domains = enabled;
             cfg.clone()
         };
         *self.routing.write().unwrap_or_else(|p| p.into_inner()) = updated.routing.clone();
+        self.dns_router.clear_cache();
         self.persist_config(&updated)?;
+        self.sync_elevated_runtime_if_active().await;
         self.logger.push(
             LogLevel::Info,
             "Routing",
@@ -1620,6 +1628,12 @@ impl AppCoordinator {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| generate_profile_id(&proto, name));
+
+        if matches!(id.as_str(), "public-pool" | "smart-dns-only" | "direct") {
+            return Err(DesktopError::InvalidInput(format!(
+                "built-in profile `{id}` cannot be overwritten"
+            )));
+        }
 
         let kind = match proto.as_str() {
             "direct" => ProfileKind::Direct,
@@ -2135,6 +2149,7 @@ impl AppCoordinator {
         self.persist_config(&updated)?;
         self.bridge.swap_dpi(strategy.clone());
         self.dns_router.update_dpi(strategy.clone());
+        self.sync_elevated_runtime_if_active().await;
 
         self.emit_route_state();
         Ok(strategy)
@@ -2245,7 +2260,21 @@ impl AppCoordinator {
 
         if enabled {
             let elevated_wintun = self.paths.elevated_bin_dir().join("wintun.dll");
-            if !elevated_wintun.is_file() {
+            let expected_sha = pinned_artifacts()
+                .iter()
+                .find(|a| a.kind == SidecarKind::Wintun)
+                .map(|a| a.sha256);
+            let staged_valid = if let Some(sha) = expected_sha {
+                let check_path = elevated_wintun.clone();
+                tokio::task::spawn_blocking(move || {
+                    check_path.is_file() && verify_file_sha256(&check_path, sha).unwrap_or(false)
+                })
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            };
+            if !staged_valid {
                 let local_wintun = self.paths.local_bin_dir().join("wintun.dll");
                 if !local_wintun.is_file() {
                     return Err(DesktopError::NotFound(
@@ -2270,6 +2299,7 @@ impl AppCoordinator {
                     bridge_port: self.bridge.bound_port(),
                     domains,
                     dns_servers,
+                    active_dns_id: cfg.active_dns_id.clone(),
                     routing: cfg.routing,
                     dpi: cfg.dpi_strategy,
                     allowed_exes: cfg.wintun_allowed_exes,
@@ -2325,7 +2355,7 @@ impl AppCoordinator {
         Ok(target_dir)
     }
 
-    pub fn save_routing_rules(
+    pub async fn save_routing_rules(
         &self,
         routing: RoutingConfig,
         public_sources: Option<Vec<String>>,
@@ -2360,7 +2390,9 @@ impl AppCoordinator {
             cfg.clone()
         };
         *self.routing.write().unwrap_or_else(|p| p.into_inner()) = routing.clone();
+        self.dns_router.clear_cache();
         self.persist_config(&updated)?;
+        self.sync_elevated_runtime_if_active().await;
         self.emit_route_state();
         Ok(routing)
     }
@@ -2377,7 +2409,7 @@ impl AppCoordinator {
             .clone()
     }
 
-    pub fn save_custom_dns(&self, mut server: DnsServerConfig) -> Result<DnsServerConfig> {
+    pub async fn save_custom_dns(&self, mut server: DnsServerConfig) -> Result<DnsServerConfig> {
         if server.name.trim().is_empty() {
             return Err(DesktopError::InvalidInput(
                 "DNS server name must not be empty".to_string(),
@@ -2411,10 +2443,11 @@ impl AppCoordinator {
         self.persist_config(&updated)?;
         self.dns_router
             .update_servers(updated.dns_servers, updated.active_dns_id);
+        self.sync_elevated_runtime_if_active().await;
         Ok(server)
     }
 
-    pub fn delete_custom_dns(&self, server_id: &str) -> Result<()> {
+    pub async fn delete_custom_dns(&self, server_id: &str) -> Result<()> {
         let target = server_id.trim();
         let updated = {
             let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
@@ -2439,10 +2472,11 @@ impl AppCoordinator {
         self.persist_config(&updated)?;
         self.dns_router
             .update_servers(updated.dns_servers, updated.active_dns_id);
+        self.sync_elevated_runtime_if_active().await;
         Ok(())
     }
 
-    pub fn import_mobileconfig_cmd(
+    pub async fn import_mobileconfig_cmd(
         &self,
         path: Option<String>,
         content_base64: Option<String>,
@@ -2487,10 +2521,11 @@ impl AppCoordinator {
         self.persist_config(&updated)?;
         self.dns_router
             .update_servers(updated.dns_servers, updated.active_dns_id);
+        self.sync_elevated_runtime_if_active().await;
         Ok(parsed)
     }
 
-    pub fn select_active_dns(&self, server_id: &str) -> Result<String> {
+    pub async fn select_active_dns(&self, server_id: &str) -> Result<String> {
         let target = server_id.trim();
         let updated = {
             let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
@@ -2505,6 +2540,7 @@ impl AppCoordinator {
         self.persist_config(&updated)?;
         self.dns_router
             .update_servers(updated.dns_servers, updated.active_dns_id);
+        self.sync_elevated_runtime_if_active().await;
         Ok(target.to_string())
     }
 
@@ -2539,6 +2575,10 @@ impl AppCoordinator {
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
                 .system_nrpt_enabled = enabled;
+            if !enabled {
+                self.clear_split_wintun_state_if_active();
+            }
+            self.emit_route_state();
             return Ok(enabled);
         }
 
@@ -2550,6 +2590,7 @@ impl AppCoordinator {
                 .send_elevated(HelperRequest::EnableSessionNrpt {
                     domains,
                     dns_servers,
+                    active_dns_id: cfg.active_dns_id.clone(),
                     routing: cfg.routing,
                     dpi: cfg.dpi_strategy,
                 })
@@ -2566,6 +2607,9 @@ impl AppCoordinator {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .system_nrpt_enabled = enabled;
+        if !enabled {
+            self.clear_split_wintun_state_if_active();
+        }
         self.emit_route_state();
         Ok(enabled)
     }
@@ -2636,6 +2680,8 @@ impl AppCoordinator {
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
                 .system_nrpt_enabled = false;
+            self.clear_split_wintun_state_if_active();
+            self.emit_route_state();
             return Ok("system DNS restored (test mode)".to_string());
         }
 
@@ -2652,6 +2698,7 @@ impl AppCoordinator {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .system_nrpt_enabled = false;
+        self.clear_split_wintun_state_if_active();
         self.emit_route_state();
         Ok(msg)
     }
@@ -2662,6 +2709,8 @@ impl AppCoordinator {
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
                 .system_nrpt_enabled = false;
+            self.clear_split_wintun_state_if_active();
+            self.emit_route_state();
             return Ok("full DNS and NRPT reset (test mode)".to_string());
         }
 
@@ -2671,6 +2720,7 @@ impl AppCoordinator {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .system_nrpt_enabled = false;
+        self.clear_split_wintun_state_if_active();
         self.emit_route_state();
         Ok(msg)
     }
@@ -2808,6 +2858,84 @@ impl AppCoordinator {
             Err(_) => {
                 *guard = None;
                 Ok(None)
+            }
+        }
+    }
+
+    fn clear_split_wintun_state_if_active(&self) {
+        let was_wintun = {
+            let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            let prev = flags.split_wintun_enabled;
+            flags.split_wintun_enabled = false;
+            prev
+        };
+        if was_wintun {
+            let updated = {
+                let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+                cfg.wintun_enabled = false;
+                cfg.clone()
+            };
+            let _ = self.persist_config(&updated);
+        }
+    }
+
+    async fn sync_elevated_runtime_if_active(&self) {
+        if self.is_test {
+            return;
+        }
+        let (split_wintun, system_nrpt) = {
+            let flags = self.flags.read().unwrap_or_else(|p| p.into_inner());
+            (flags.split_wintun_enabled, flags.system_nrpt_enabled)
+        };
+        if !split_wintun && !system_nrpt {
+            return;
+        }
+
+        let cfg = self.snapshot_config();
+        let domains = collect_routing_domains(&cfg.routing);
+        let dns_servers = ordered_dns_servers_for_helper(&cfg);
+        let req = if split_wintun {
+            HelperRequest::StartSplitTun {
+                bridge_port: self.bridge.bound_port(),
+                domains,
+                dns_servers,
+                active_dns_id: cfg.active_dns_id.clone(),
+                routing: cfg.routing,
+                dpi: cfg.dpi_strategy,
+                allowed_exes: cfg.wintun_allowed_exes,
+            }
+        } else {
+            HelperRequest::EnableSessionNrpt {
+                domains,
+                dns_servers,
+                active_dns_id: cfg.active_dns_id.clone(),
+                routing: cfg.routing,
+                dpi: cfg.dpi_strategy,
+            }
+        };
+
+        match self.send_elevated_if_running(req).await {
+            Ok(Some(HelperResponse::Ok { .. })) => {}
+            Ok(Some(HelperResponse::Err { message })) => {
+                self.logger.push(
+                    LogLevel::Warn,
+                    "Elevated",
+                    format!("Live elevated helper config reload rejected: {message}"),
+                );
+            }
+            Ok(None) => {
+                self.logger.push(
+                    LogLevel::Warn,
+                    "Elevated",
+                    "Elevated helper is not running; skipped live config reload",
+                );
+            }
+            Err(err) => {
+                self.logger.push(
+                    LogLevel::Warn,
+                    "Elevated",
+                    format!("Live elevated helper config reload failed: {err}"),
+                );
             }
         }
     }
@@ -3416,11 +3544,15 @@ fn fallback_direct_id(cfg: &AppConfig) -> Option<String> {
         .map(|p| p.id.clone())
 }
 
-fn is_trusted_release_url(raw_url: &str) -> bool {
+#[doc(hidden)]
+pub fn is_trusted_release_url(raw_url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) else {
         return false;
     };
     if parsed.scheme() != "https" {
+        return false;
+    }
+    if parsed.port().is_some() || !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
     let Some(host) = parsed.host_str() else {
@@ -3451,7 +3583,8 @@ fn is_test_loopback_url(raw_url: &str) -> bool {
     )
 }
 
-fn derive_release_asset_name(
+#[doc(hidden)]
+pub fn derive_release_asset_name(
     asset_name: Option<&str>,
     latest_version: Option<&str>,
     asset_url: &str,

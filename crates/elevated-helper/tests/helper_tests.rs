@@ -88,6 +88,7 @@ fn rpc_request_response_roundtrips_json_lines() {
         HelperRequest::EnableSessionNrpt {
             domains: vec!["api.openai.com".into()],
             dns_servers: Vec::new(),
+            active_dns_id: Some("cloudflare-doh".into()),
             routing: RoutingConfig::default(),
             dpi: DpiStrategy::AutoCombo,
         },
@@ -103,6 +104,7 @@ fn rpc_request_response_roundtrips_json_lines() {
             bridge_port: 10808,
             domains: vec!["claude.ai".into()],
             dns_servers: Vec::new(),
+            active_dns_id: Some("google-doh".into()),
             routing: RoutingConfig::default(),
             dpi: DpiStrategy::TlsRecordSplit,
             allowed_exes: Some(vec!["codex.exe".into()]),
@@ -121,6 +123,19 @@ fn rpc_request_response_roundtrips_json_lines() {
         let back: HelperRequest = serde_json::from_str(&line).unwrap();
         assert_eq!(req, back);
     }
+
+    // Legacy JSON payloads omitting `active_dns_id` must deserialize cleanly via #[serde(default)].
+    let legacy_nrpt: HelperRequest = serde_json::from_str(
+        r#"{"op":"enable_session_nrpt","domains":["api.openai.com"],"dns_servers":[],"routing":{"ai_domains":[],"custom_proxy_domains":[],"smart_dns_domains":[],"direct_bypass_domains":[],"block_updater_domains":false},"dpi":{"mode":"off"}}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        legacy_nrpt,
+        HelperRequest::EnableSessionNrpt {
+            active_dns_id: None,
+            ..
+        }
+    ));
 
     let resp = HelperResponse::Ok {
         message: "pong".to_string(),

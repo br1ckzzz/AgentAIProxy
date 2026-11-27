@@ -10,6 +10,8 @@ use tokio::time::timeout;
 use crate::{DnsError, Result};
 
 const PS_TIMEOUT: Duration = Duration::from_secs(15);
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const PS_UTF8_PRELUDE: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::InputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;";
 const NRPT_COMMENT_OWNER: &str = "AgentAIProxy";
 const NRPT_REG_KEY: &str =
     r"HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
@@ -17,6 +19,8 @@ const NRPT_REG_KEY: &str =
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdapterDnsBackup {
     pub interface_alias: String,
+    #[serde(default)]
+    pub interface_index: u32,
     pub ipv4_servers: Vec<String>,
     pub ipv6_servers: Vec<String>,
 }
@@ -67,14 +71,15 @@ pub fn validate_manual_adapter_ips(v4: &[Ipv4Addr], v6: &[Ipv6Addr]) -> Result<(
 /// Validates a Windows network adapter alias before passing it to PowerShell.
 pub fn validate_adapter_name(name: &str) -> Result<()> {
     let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
+    if trimmed.is_empty() || trimmed.chars().count() > 128 {
         return Err(DnsError::InvalidInput(
             "adapter name must be 1..=128 characters".to_string(),
         ));
     }
-    let valid = trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '(' | ')' | '/'));
+    let valid = trimmed.chars().all(|c| {
+        !c.is_control()
+            && (c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '(' | ')' | '/' | '#'))
+    });
     if !valid {
         return Err(DnsError::InvalidInput(format!(
             "adapter name `{trimmed}` contains disallowed characters"
@@ -157,6 +162,7 @@ pub async fn create_snapshot(backup_dir: &Path) -> Result<NrptSnapshot> {
         .into_iter()
         .map(|a| AdapterDnsBackup {
             interface_alias: a.name,
+            interface_index: a.interface_index,
             ipv4_servers: a.ipv4_dns,
             ipv6_servers: a.ipv6_dns,
         })
@@ -270,9 +276,6 @@ pub async fn restore_from_snapshot(snapshot: &NrptSnapshot) -> Result<()> {
     remove_owned_nrpt().await?;
 
     for adapter in &snapshot.adapters {
-        if validate_adapter_name(&adapter.interface_alias).is_err() {
-            continue;
-        }
         let mut valid_ips = Vec::new();
         for s in adapter
             .ipv4_servers
@@ -284,14 +287,23 @@ pub async fn restore_from_snapshot(snapshot: &NrptSnapshot) -> Result<()> {
             }
         }
 
-        let escaped_name = escape_ps_single_quoted(&adapter.interface_alias);
+        let target_arg = if adapter.interface_index > 0 {
+            format!("-InterfaceIndex {}", adapter.interface_index)
+        } else {
+            if validate_adapter_name(&adapter.interface_alias).is_err() {
+                continue;
+            }
+            let escaped_name = escape_ps_single_quoted(&adapter.interface_alias);
+            format!("-InterfaceAlias '{escaped_name}'")
+        };
+
         let script = if valid_ips.is_empty() {
             format!(
-                "Set-DnsClientServerAddress -InterfaceAlias '{escaped_name}' -ResetServerAddresses -ErrorAction SilentlyContinue"
+                "Set-DnsClientServerAddress {target_arg} -ResetServerAddresses -ErrorAction SilentlyContinue"
             )
         } else {
             format!(
-                "Set-DnsClientServerAddress -InterfaceAlias '{escaped_name}' -ServerAddresses @({}) -ErrorAction SilentlyContinue",
+                "Set-DnsClientServerAddress {target_arg} -ServerAddresses @({}) -ErrorAction SilentlyContinue",
                 valid_ips.join(", ")
             )
         };
@@ -316,13 +328,35 @@ ipconfig /flushdns | Out-Null
     Ok(())
 }
 
+fn system32_exe(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+
+fn system32_powershell() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
 async fn export_nrpt_registry(dest: &Path) -> Result<bool> {
     let dest_str = dest.to_string_lossy().to_string();
-    let mut cmd = Command::new("reg.exe");
+    let mut cmd = Command::new(system32_exe("reg.exe"));
     cmd.args(["export", NRPT_REG_KEY, &dest_str, "/y"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
         .kill_on_drop(true);
 
     let output = timeout(PS_TIMEOUT, cmd.output())
@@ -334,7 +368,8 @@ async fn export_nrpt_registry(dest: &Path) -> Result<bool> {
 }
 
 async fn run_powershell(script: &str) -> Result<String> {
-    let mut cmd = Command::new("powershell.exe");
+    let full_script = format!("{PS_UTF8_PRELUDE}\n{script}");
+    let mut cmd = Command::new(system32_powershell());
     cmd.args([
         "-NoLogo",
         "-NoProfile",
@@ -342,11 +377,12 @@ async fn run_powershell(script: &str) -> Result<String> {
         "-ExecutionPolicy",
         "Bypass",
         "-Command",
-        script,
+        &full_script,
     ])
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
+    .creation_flags(CREATE_NO_WINDOW)
     .kill_on_drop(true);
 
     let output = timeout(PS_TIMEOUT, cmd.output())

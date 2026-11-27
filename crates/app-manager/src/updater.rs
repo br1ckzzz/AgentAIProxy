@@ -310,7 +310,7 @@ pub async fn check_github_release_with_base(
     let resp = match req.send().await {
         Ok(r) => r,
         Err(err) => {
-            status.error = Some(redact_secrets(&format!("GitHub API request failed: {err}")));
+            status.error = Some(format_reqwest_err("GitHub API request failed", &err));
             return status;
         }
     };
@@ -398,9 +398,10 @@ pub async fn download_and_verify_release(
     {
         sums_req = sums_req.bearer_auth(t);
     }
-    let sums_resp = sums_req.send().await.map_err(|e| {
-        AppManagerError::Http(redact_secrets(&format!("checksum fetch failed: {e}")))
-    })?;
+    let sums_resp = sums_req
+        .send()
+        .await
+        .map_err(|e| AppManagerError::Http(format_reqwest_err("checksum fetch failed", &e)))?;
     if !sums_resp.status().is_success() {
         return Err(AppManagerError::Http(format!(
             "checksum download returned HTTP {}",
@@ -435,7 +436,7 @@ pub async fn download_and_verify_release(
     let asset_resp = asset_req
         .send()
         .await
-        .map_err(|e| AppManagerError::Http(redact_secrets(&format!("asset fetch failed: {e}"))))?;
+        .map_err(|e| AppManagerError::Http(format_reqwest_err("asset fetch failed", &e)))?;
     if !asset_resp.status().is_success() {
         return Err(AppManagerError::Http(format!(
             "asset download returned HTTP {}",
@@ -668,7 +669,7 @@ fn validate_http_url(raw: &str) -> Result<()> {
 }
 
 /// Returns `true` only when `raw_url` targets a trusted GitHub HTTPS host
-/// (`api.github.com` or `github.com`) or a local loopback host for tests.
+/// (`api.github.com` or `github.com`, default port, no userinfo) or a local loopback host for tests.
 pub fn is_github_auth_host(raw_url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(raw_url) else {
         return false;
@@ -676,15 +677,14 @@ pub fn is_github_auth_host(raw_url: &str) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    match parsed.scheme() {
-        "https" => {
-            host.eq_ignore_ascii_case("api.github.com")
-                || host.eq_ignore_ascii_case("github.com")
-                || is_loopback_host(Some(host))
-        }
-        "http" => is_loopback_host(Some(host)),
-        _ => false,
+    if is_loopback_host(Some(host)) {
+        return matches!(parsed.scheme(), "http" | "https");
     }
+    parsed.scheme() == "https"
+        && parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && (host.eq_ignore_ascii_case("api.github.com") || host.eq_ignore_ascii_case("github.com"))
 }
 
 fn is_github_api_host(raw_url: &str) -> bool {
@@ -694,11 +694,24 @@ fn is_github_api_host(raw_url: &str) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    match parsed.scheme() {
-        "https" => host.eq_ignore_ascii_case("api.github.com") || is_loopback_host(Some(host)),
-        "http" => is_loopback_host(Some(host)),
-        _ => false,
+    if is_loopback_host(Some(host)) {
+        return matches!(parsed.scheme(), "http" | "https");
     }
+    parsed.scheme() == "https"
+        && parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && host.eq_ignore_ascii_case("api.github.com")
+}
+
+fn format_reqwest_err(context: &str, err: &reqwest::Error) -> String {
+    let mut msg = format!("{context}: {err}");
+    let mut cur = std::error::Error::source(err);
+    while let Some(src) = cur {
+        msg.push_str(&format!(": {src}"));
+        cur = src.source();
+    }
+    redact_secrets(&msg)
 }
 
 fn is_loopback_host(host: Option<&str>) -> bool {

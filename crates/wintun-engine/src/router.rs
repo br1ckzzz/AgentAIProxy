@@ -1,8 +1,11 @@
+use std::io::Read;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use agent_ai_proxy_core::{LogLevel, LogRingBuffer};
 use agent_ai_proxy_dns_engine::FakeIpTable;
@@ -22,6 +25,8 @@ pub const WINTUN_ADAPTER_MASK: &str = "255.254.0.0";
 /// ONLY route ever installed by `WintunRouter` — never `0.0.0.0/0`.
 pub const WINTUN_ROUTE_PREFIX: &str = "198.18.0.0/15";
 const WINTUN_SESSION_RING_CAPACITY: u32 = 0x40_0000; // 4 MiB
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const NETSH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Split-tunnel Wintun engine configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,22 +353,70 @@ fn cleanup_routes_best_effort() {
     }
 }
 
+fn system32_netsh() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join("netsh.exe")
+}
+
 fn run_netsh(args: &[String]) -> Result<()> {
-    let output = Command::new("netsh.exe")
+    let mut child = Command::new(system32_netsh())
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
         .map_err(WintunError::Io)?;
 
-    if !output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + NETSH_TIMEOUT;
+    let status = loop {
+        match child.try_wait().map_err(WintunError::Io)? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(WintunError::Route(format!(
+                    "netsh {} timed out after {}s",
+                    args.join(" "),
+                    NETSH_TIMEOUT.as_secs()
+                )));
+            }
+            None => thread::sleep(Duration::from_millis(25)),
+        }
+    };
+
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(WintunError::Route(format!(
             "netsh {} failed ({}): {} {}",
             args.join(" "),
-            output.status,
+            status,
             stdout.trim(),
             stderr.trim()
         )));

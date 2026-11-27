@@ -57,6 +57,7 @@ impl HelperState {
     async fn ensure_dns_server(
         &mut self,
         dns_servers: Vec<DnsServerConfig>,
+        active_dns_id: Option<String>,
         routing: RoutingConfig,
         dpi: DpiStrategy,
         enable_fake_ip: bool,
@@ -64,7 +65,7 @@ impl HelperState {
         *self.routing.write().unwrap_or_else(|p| p.into_inner()) = routing;
 
         let router = if let Some(existing) = &self.dns_router {
-            existing.update_servers(dns_servers, None);
+            existing.update_servers(dns_servers, active_dns_id);
             existing.update_dpi(dpi);
             existing.set_fake_ip_table(enable_fake_ip.then(|| Arc::clone(&self.fake_ip)));
             Arc::clone(existing)
@@ -72,7 +73,7 @@ impl HelperState {
             let created = Arc::new(DomainDnsRouter::new(
                 Arc::clone(&self.routing),
                 dns_servers,
-                None,
+                active_dns_id,
                 dpi,
                 None,
             ));
@@ -100,6 +101,21 @@ impl HelperState {
 
         self.dns_router = Some(router);
         Ok(())
+    }
+
+    async fn stop_wintun_if_running(&mut self) -> Result<bool> {
+        let Some(mut router) = self.wintun_router.take() else {
+            return Ok(false);
+        };
+        let stop_res = tokio::task::spawn_blocking(move || router.stop())
+            .await
+            .map_err(|e| HelperError::Ipc(format!("wintun stop task failed: {e}")))?;
+        if let Some(dns_router) = &self.dns_router {
+            dns_router.set_fake_ip_table(None);
+        }
+        self.fake_ip.clear();
+        stop_res?;
+        Ok(true)
     }
 
     fn shutdown_dns_if_no_wintun(&mut self) {
@@ -298,6 +314,7 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
         HelperRequest::EnableSessionNrpt {
             domains,
             dns_servers,
+            active_dns_id,
             routing,
             dpi,
         } => {
@@ -306,7 +323,13 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
             }
             state.ensure_dns_snapshot().await?;
             state
-                .ensure_dns_server(dns_servers, routing, dpi, state.wintun_router.is_some())
+                .ensure_dns_server(
+                    dns_servers,
+                    active_dns_id,
+                    routing,
+                    dpi,
+                    state.wintun_router.is_some(),
+                )
                 .await?;
             if let Err(err) = windows_dns::apply_session_nrpt(&domains, 53).await {
                 state.shutdown_dns_if_no_wintun();
@@ -316,10 +339,14 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
             Ok(HelperResponse::ok("session NRPT enabled"))
         }
         HelperRequest::DisableSessionNrpt => {
+            let wintun_stopped = state.stop_wintun_if_running().await?;
             windows_dns::remove_owned_nrpt().await?;
             state.nrpt_active = false;
             state.shutdown_dns_if_no_wintun();
-            Ok(HelperResponse::ok("session NRPT disabled"))
+            Ok(HelperResponse::ok_data(
+                "session NRPT disabled",
+                serde_json::json!({ "wintun_stopped": wintun_stopped }),
+            ))
         }
         HelperRequest::ApplyManualAdapterDns { adapters, v4, v6 } => {
             if adapters.is_empty() {
@@ -339,6 +366,7 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
             Ok(HelperResponse::ok("manual adapter DNS applied"))
         }
         HelperRequest::RestoreDns => {
+            let wintun_stopped = state.stop_wintun_if_running().await?;
             if let Some(snap) = state.dns_snapshot.take() {
                 windows_dns::restore_from_snapshot(&snap).await?;
             } else {
@@ -347,20 +375,28 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
             state.nrpt_active = false;
             state.manual_dns_active = false;
             state.shutdown_dns_if_no_wintun();
-            Ok(HelperResponse::ok("DNS restored from snapshot"))
+            Ok(HelperResponse::ok_data(
+                "DNS restored from snapshot",
+                serde_json::json!({ "wintun_stopped": wintun_stopped }),
+            ))
         }
         HelperRequest::FullResetDns => {
+            let wintun_stopped = state.stop_wintun_if_running().await?;
             windows_dns::full_reset_dns_and_nrpt().await?;
             state.dns_snapshot = None;
             state.nrpt_active = false;
             state.manual_dns_active = false;
             state.shutdown_dns_if_no_wintun();
-            Ok(HelperResponse::ok("full DNS and NRPT reset completed"))
+            Ok(HelperResponse::ok_data(
+                "full DNS and NRPT reset completed",
+                serde_json::json!({ "wintun_stopped": wintun_stopped }),
+            ))
         }
         HelperRequest::StartSplitTun {
             bridge_port,
             domains,
             dns_servers,
+            active_dns_id,
             routing,
             dpi,
             allowed_exes,
@@ -388,7 +424,7 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
             state.fake_ip.clear();
             state.ensure_dns_snapshot().await?;
             state
-                .ensure_dns_server(dns_servers, routing, dpi, true)
+                .ensure_dns_server(dns_servers, active_dns_id, routing, dpi, true)
                 .await?;
             if let Err(err) = windows_dns::apply_session_nrpt(&domains, 53).await {
                 if let Some(router) = &state.dns_router {

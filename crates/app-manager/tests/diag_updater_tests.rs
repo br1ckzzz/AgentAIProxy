@@ -122,6 +122,18 @@ fn github_auth_host_allows_only_trusted_https_github_and_loopback() {
     assert!(!updater::is_github_auth_host(
         "https://evil-github.com/repos/a/b"
     ));
+    assert!(!updater::is_github_auth_host(
+        "https://api.github.com:8443/repos/br1ckzzz/AgentAIProxy/releases/latest"
+    ));
+    assert!(!updater::is_github_auth_host(
+        "https://github.com:8443/br1ckzzz/AgentAIProxy/releases/download/v0.2.0/app.zip"
+    ));
+    assert!(!updater::is_github_auth_host(
+        "https://user:pass@github.com/br1ckzzz/AgentAIProxy/releases/download/v0.2.0/app.zip"
+    ));
+    assert!(!updater::is_github_auth_host(
+        "https://user@api.github.com/repos/br1ckzzz/AgentAIProxy/releases/latest"
+    ));
     assert!(!updater::is_github_auth_host("ftp://127.0.0.1/asset.zip"));
 }
 
@@ -630,6 +642,30 @@ async fn download_and_verify_release_rejects_checksum_mismatch() {
             !target_path.exists(),
             "tampered file must not remain at target path"
         );
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leftovers.iter().all(|name| !name.contains(".part.")),
+            "leftover .part.* files must be cleaned up on checksum mismatch: {leftovers:?}"
+        );
+
+        // Traversal asset_name must be rejected before any download occurs.
+        let trav_err = updater::download_and_verify_release(
+            &format!("{base_url}/dl/bad.zip"),
+            &format!("{base_url}/dl/SHA256SUMS.txt"),
+            "../evil.zip",
+            dir.path(),
+            None,
+        )
+        .await
+        .expect_err("traversal asset_name must be rejected");
+        assert!(
+            trav_err.to_string().contains("invalid release asset name"),
+            "unexpected traversal error: {trav_err}"
+        );
     })
     .await
     .expect("test timed out");
@@ -821,9 +857,8 @@ async fn asset_redirect_strips_authorization_on_cross_origin_and_blocks_insecure
         .await
         .expect_err("non-loopback http redirect must be rejected");
         assert!(
-            downgrade_err.to_string().contains("insecure HTTP")
-                || downgrade_err.to_string().contains("asset fetch failed"),
-            "unexpected downgrade error: {downgrade_err}"
+            downgrade_err.to_string().contains("insecure HTTP"),
+            "unexpected downgrade error (expected 'insecure HTTP'): {downgrade_err}"
         );
     })
     .await

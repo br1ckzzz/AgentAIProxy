@@ -37,6 +37,8 @@ pub enum HelperRequest {
     EnableSessionNrpt {
         domains: Vec<String>,
         dns_servers: Vec<DnsServerConfig>,
+        #[serde(default)]
+        active_dns_id: Option<String>,
         routing: RoutingConfig,
         dpi: DpiStrategy,
     },
@@ -52,6 +54,8 @@ pub enum HelperRequest {
         bridge_port: u16,
         domains: Vec<String>,
         dns_servers: Vec<DnsServerConfig>,
+        #[serde(default)]
+        active_dns_id: Option<String>,
         routing: RoutingConfig,
         dpi: DpiStrategy,
         allowed_exes: Option<Vec<String>>,

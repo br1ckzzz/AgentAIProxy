@@ -84,6 +84,11 @@ impl DomainDnsRouter {
             guard.servers = servers;
             guard.active_id = active_id;
         }
+        self.clear_cache();
+    }
+
+    /// Clears all cached DNS responses so subsequent queries reflect updated routing rules.
+    pub fn clear_cache(&self) {
         self.cache
             .write()
             .unwrap_or_else(|p| p.into_inner())
@@ -100,10 +105,7 @@ impl DomainDnsRouter {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .bypass_servers = servers;
-        self.cache
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        self.clear_cache();
     }
 
     pub fn set_fake_ip_table(&self, table: Option<Arc<FakeIpTable>>) {

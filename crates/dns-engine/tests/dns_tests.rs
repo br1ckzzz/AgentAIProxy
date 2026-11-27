@@ -150,8 +150,16 @@ fn manual_adapter_dns_rejects_loopback_addresses() {
 fn windows_dns_input_validation_rejects_injection_chars() {
     assert!(windows_dns::validate_adapter_name("Ethernet").is_ok());
     assert!(windows_dns::validate_adapter_name("Wi-Fi 2").is_ok());
+    assert!(windows_dns::validate_adapter_name("Беспроводная сеть").is_ok());
+    assert!(windows_dns::validate_adapter_name("Ethernet #2").is_ok());
     assert!(windows_dns::validate_adapter_name("Ethernet; calc.exe").is_err());
     assert!(windows_dns::validate_adapter_name("Ethernet' -Force").is_err());
+    assert!(windows_dns::validate_adapter_name("Ethernet'; calc").is_err());
+    assert!(windows_dns::validate_adapter_name("Wi-Fi`whoami`").is_err());
+    assert!(windows_dns::validate_adapter_name("a$b").is_err());
+    assert!(windows_dns::validate_adapter_name("a\nb").is_err());
+    assert!(windows_dns::validate_adapter_name("a\\b").is_err());
+    assert!(windows_dns::validate_adapter_name("").is_err());
 
     assert!(windows_dns::validate_domain_label(".openai.com").is_ok());
     assert!(windows_dns::validate_domain_label("api.openai.com").is_ok());
@@ -648,4 +656,64 @@ async fn router_applies_fake_ip_only_for_proxy_and_skips_for_smart_dns() {
     assert_eq!(smart_ips, vec![IpAddr::V4(real_smart_dns_ip)]);
 
     smart_handle.abort();
+}
+
+#[tokio::test]
+async fn router_clear_cache_evicts_cached_entries() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let answer_ip = Ipv4Addr::new(93, 184, 216, 88);
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((len, peer)) = sock.recv_from(&mut buf).await {
+                hits_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Ok(resp) = synthesize_a_response(&buf[..len], answer_ip, 300) {
+                    let _ = sock.send_to(&resp, peer).await;
+                }
+            }
+        });
+
+        let smart_server = DnsServerConfig {
+            id: "counting-smart".to_string(),
+            name: "Counting Smart".to_string(),
+            protocol: DnsProtocol::Udp,
+            endpoint: addr.to_string(),
+            bootstrap_ips: vec![addr.ip()],
+            port: Some(addr.port()),
+            sni_override: None,
+            use_dpi_desync: false,
+            routing_scope: DnsRoutingScope::GlobalAiDomains,
+            built_in: false,
+        };
+
+        let router = DomainDnsRouter::new(
+            Arc::new(RwLock::new(RoutingConfig::default())),
+            vec![smart_server],
+            Some("counting-smart".to_string()),
+            DpiStrategy::Off,
+            None,
+        );
+
+        let ips1 = router.resolve_a("api.openai.com").await.unwrap();
+        assert_eq!(ips1, vec![IpAddr::V4(answer_ip)]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // Second lookup should hit cache without touching upstream.
+        let ips2 = router.resolve_a("api.openai.com").await.unwrap();
+        assert_eq!(ips2, vec![IpAddr::V4(answer_ip)]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // Clearing cache forces a fresh upstream query.
+        router.clear_cache();
+        let ips3 = router.resolve_a("api.openai.com").await.unwrap();
+        assert_eq!(ips3, vec![IpAddr::V4(answer_ip)]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        handle.abort();
+    })
+    .await
+    .expect("test timed out");
 }

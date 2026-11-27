@@ -157,7 +157,7 @@ pub async fn set_block_updaters(
     state: State<'_, Arc<AppCoordinator>>,
     enabled: bool,
 ) -> CmdResult<bool> {
-    state.set_block_updaters(enabled).map_err(map_err)
+    state.set_block_updaters(enabled).await.map_err(map_err)
 }
 
 // =============================================================================
@@ -298,6 +298,7 @@ pub async fn save_routing_rules(
             wintun_allowed_exes,
             public_pool_enabled,
         )
+        .await
         .map_err(map_err)
 }
 
@@ -317,7 +318,7 @@ pub async fn save_custom_dns(
     state: State<'_, Arc<AppCoordinator>>,
     server: DnsServerConfig,
 ) -> CmdResult<DnsServerConfig> {
-    state.save_custom_dns(server).map_err(map_err)
+    state.save_custom_dns(server).await.map_err(map_err)
 }
 
 #[tauri::command]
@@ -325,7 +326,7 @@ pub async fn delete_custom_dns(
     state: State<'_, Arc<AppCoordinator>>,
     server_id: String,
 ) -> CmdResult<()> {
-    state.delete_custom_dns(&server_id).map_err(map_err)
+    state.delete_custom_dns(&server_id).await.map_err(map_err)
 }
 
 #[tauri::command]
@@ -336,6 +337,7 @@ pub async fn import_mobileconfig(
 ) -> CmdResult<Vec<DnsServerConfig>> {
     state
         .import_mobileconfig_cmd(path, content_base64)
+        .await
         .map_err(map_err)
 }
 
@@ -344,7 +346,7 @@ pub async fn select_active_dns(
     state: State<'_, Arc<AppCoordinator>>,
     server_id: String,
 ) -> CmdResult<String> {
-    state.select_active_dns(&server_id).map_err(map_err)
+    state.select_active_dns(&server_id).await.map_err(map_err)
 }
 
 #[tauri::command]

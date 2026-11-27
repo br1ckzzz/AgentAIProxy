@@ -466,5 +466,96 @@ fn windows_pac_ownership_preserves_third_party_entries() {
     assert!(windows_pac::disable_owned_pac_at(&internet_key, &third_party_state, false).unwrap());
 }
 
+#[test]
+fn recovery_rejects_traversal_app_id_in_dry_run_and_execute() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup_dir = tmp.path().join("backups");
+    let outside_dir = tmp.path().join("outside");
+    std::fs::create_dir_all(&backup_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(outside_dir.join("manifest.json"), "{}").unwrap();
+
+    let evil_app = AppEntry {
+        id: "../outside".to_string(),
+        display_name: "Evil Traversal".to_string(),
+        family: AppFamily::Custom,
+        exe_path: None,
+        config_path: None,
+        is_cli: false,
+        is_msix: false,
+        installed: true,
+        configured: true,
+        custom: true,
+    };
+
+    let dry = recover_internet(RecoveryOptions {
+        dry_run: true,
+        gui_pid: None,
+        backup_dir: backup_dir.clone(),
+        app_entries: vec![evil_app.clone()],
+    });
+    assert!(!dry.succeeded);
+    assert!(
+        dry.errors.iter().any(|e| e.contains("invalid app id")),
+        "expected invalid app id error in dry_run: {:?}",
+        dry.errors
+    );
+    assert!(
+        !dry.actions.iter().any(|a| a.contains("outside")),
+        "dry_run must not plan rollback for traversal id: {:?}",
+        dry.actions
+    );
+
+    let exec = recover_internet(RecoveryOptions {
+        dry_run: false,
+        gui_pid: None,
+        backup_dir,
+        app_entries: vec![evil_app],
+    });
+    assert!(!exec.succeeded);
+    assert!(
+        exec.errors.iter().any(|e| e.contains("invalid app id")),
+        "expected invalid app id error in execute: {:?}",
+        exec.errors
+    );
+    assert!(outside_dir.join("manifest.json").is_file());
+}
+
+#[test]
+fn scanner_skips_own_shims_directory_in_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path().join("LocalAppData");
+    let shims_dir = local.join("AgentAIProxy").join("shims");
+    let real_bin = tmp.path().join("RealBin");
+    std::fs::create_dir_all(&shims_dir).unwrap();
+    std::fs::create_dir_all(&real_bin).unwrap();
+
+    // Put shim first in PATH and real CLI second; scanner must resolve the real binary.
+    std::fs::write(shims_dir.join("codex.cmd"), "@echo shim\r\n").unwrap();
+    let real_codex = real_bin.join("codex.cmd");
+    std::fs::write(&real_codex, "@echo real\r\n").unwrap();
+
+    let roots = ScanRoots {
+        local_appdata: Some(local.clone()),
+        path_dirs: vec![shims_dir.clone(), real_bin],
+        ..ScanRoots::default()
+    };
+    let apps = scan_installed_apps_in(&roots, &[], false);
+    let codex = apps.iter().find(|a| a.id == "codex-cli").unwrap();
+    assert!(codex.installed);
+    assert_eq!(codex.exe_path.as_deref(), Some(real_codex.as_path()));
+
+    // When ONLY the generated shim exists in PATH, scanner must not report a real CLI installation.
+    let shim_only_roots = ScanRoots {
+        local_appdata: Some(local),
+        path_dirs: vec![shims_dir],
+        ..ScanRoots::default()
+    };
+    let apps_shim_only = scan_installed_apps_in(&shim_only_roots, &[], false);
+    let codex_only = apps_shim_only.iter().find(|a| a.id == "codex-cli").unwrap();
+    assert!(!codex_only.installed);
+    assert!(codex_only.exe_path.is_none());
+}
+
 #[allow(dead_code)]
 fn _unused(_p: PathBuf) {}

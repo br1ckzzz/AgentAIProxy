@@ -805,13 +805,29 @@ fn candidate_paths(roots: &ScanRoots, specs: &[(RootKind, &str)]) -> Vec<PathBuf
 }
 
 fn find_in_path(roots: &ScanRoots, names: &[&str]) -> Vec<PathBuf> {
+    let own_shims = roots
+        .local_appdata
+        .as_ref()
+        .map(|d| normalize_dir_for_compare(&d.join("AgentAIProxy").join("shims")));
     let mut out = Vec::new();
     for dir in &roots.path_dirs {
+        if let Some(ref shims) = own_shims
+            && normalize_dir_for_compare(dir) == *shims
+        {
+            continue;
+        }
         for name in names {
             out.push(dir.join(name));
         }
     }
     out
+}
+
+fn normalize_dir_for_compare(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
 }
 
 fn first_existing_file(paths: &[PathBuf]) -> Option<PathBuf> {

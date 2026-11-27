@@ -6,7 +6,8 @@ use agent_ai_proxy_core::{
     AppConfig, ConfigStore, DnsProtocol, DnsRoutingScope, DnsServerConfig, DpiStrategy, ThemeMode,
 };
 use agent_ai_proxy_desktop::state::{
-    CustomAppInput, ordered_dns_servers_for_helper, run_cli_recover,
+    CustomAppInput, SaveProfileInput, derive_release_asset_name, is_trusted_release_url,
+    ordered_dns_servers_for_helper, run_cli_recover,
 };
 use agent_ai_proxy_desktop::{AppCoordinator, CliCommand, parse_cli_args};
 
@@ -92,7 +93,7 @@ async fn custom_dns_crud_and_theme_persistence_roundtrip() {
             routing_scope: DnsRoutingScope::GlobalAiDomains,
             built_in: false,
         };
-        let saved = coord.save_custom_dns(custom_dns).unwrap();
+        let saved = coord.save_custom_dns(custom_dns).await.unwrap();
         assert_eq!(saved.id, "my-custom-doh");
         assert!(
             coord
@@ -101,10 +102,10 @@ async fn custom_dns_crud_and_theme_persistence_roundtrip() {
                 .any(|s| s.id == "my-custom-doh")
         );
 
-        let selected = coord.select_active_dns("my-custom-doh").unwrap();
+        let selected = coord.select_active_dns("my-custom-doh").await.unwrap();
         assert_eq!(selected, "my-custom-doh");
 
-        coord.delete_custom_dns("my-custom-doh").unwrap();
+        coord.delete_custom_dns("my-custom-doh").await.unwrap();
         assert!(
             !coord
                 .list_dns_servers()
@@ -225,7 +226,7 @@ async fn github_pat_stored_in_dpapi_never_returned_raw_and_extension_export_work
         assert!(!coord.get_app_state().await.github_pat_configured);
 
         // Toggle block updaters & export browser extension
-        assert!(coord.set_block_updaters(true).unwrap());
+        assert!(coord.set_block_updaters(true).await.unwrap());
         assert!(coord.get_app_state().await.routing.block_updater_domains);
 
         let ext_dir = tmp.path().join("ext-out");
@@ -455,6 +456,7 @@ async fn save_routing_rules_sets_preserves_and_clears_wintun_allowed_exes() {
                 ]),
                 None,
             )
+            .await
             .unwrap();
         assert_eq!(
             coord.get_app_state().await.wintun_allowed_exes,
@@ -464,6 +466,7 @@ async fn save_routing_rules_sets_preserves_and_clears_wintun_allowed_exes() {
         // 2. Passing None preserves existing allowlist unchanged.
         coord
             .save_routing_rules(routing.clone(), None, None, None, Some(false))
+            .await
             .unwrap();
         assert_eq!(
             coord.get_app_state().await.wintun_allowed_exes,
@@ -473,6 +476,7 @@ async fn save_routing_rules_sets_preserves_and_clears_wintun_allowed_exes() {
         // 3. Passing Some(vec![]) clears wintun_allowed_exes back to None.
         coord
             .save_routing_rules(routing, None, None, Some(vec![]), None)
+            .await
             .unwrap();
         assert_eq!(coord.get_app_state().await.wintun_allowed_exes, None);
 
@@ -484,4 +488,131 @@ async fn save_routing_rules_sets_preserves_and_clears_wintun_allowed_exes() {
     })
     .await
     .expect("test timed out");
+}
+
+#[tokio::test]
+async fn save_profile_rejects_builtin_ids_and_save_github_pat_clears_cached_update() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        for builtin_id in ["public-pool", "smart-dns-only", "direct"] {
+            let err = coord
+                .save_profile(SaveProfileInput {
+                    id: Some(builtin_id.to_string()),
+                    name: "Attempted Overwrite".to_string(),
+                    protocol: "http".to_string(),
+                    host: Some("127.0.0.1".to_string()),
+                    port: Some(8080),
+                    username: None,
+                    password: None,
+                    raw_uri: None,
+                    enabled: Some(true),
+                })
+                .await
+                .expect_err("built-in profile ID must be rejected by save_profile");
+            assert!(
+                err.to_string().contains("built-in profile"),
+                "unexpected error for {builtin_id}: {err}"
+            );
+        }
+
+        // Seeding an error UpdateStatus must be cleared when saving or clearing GitHub PAT.
+        coord.seed_update_status_for_test(UpdateStatus {
+            current_version: "0.1.0".to_string(),
+            latest_version: None,
+            update_available: false,
+            release_url: None,
+            asset_url: None,
+            asset_name: None,
+            checksums_url: None,
+            release_notes: None,
+            checked_at_unix: 1,
+            error: Some("GitHub API returned HTTP 403".to_string()),
+        });
+        assert!(coord.get_app_state().await.latest_update.is_some());
+
+        coord
+            .save_github_pat(Some("ghp_freshpatvalue1234567890".to_string()))
+            .unwrap();
+        assert!(
+            coord.get_app_state().await.latest_update.is_none(),
+            "save_github_pat must clear stale cached latest_update"
+        );
+
+        // Disabling NRPT or resetting DNS clears active split_wintun_enabled state too.
+        assert!(coord.toggle_split_wintun(true).await.unwrap());
+        assert!(coord.get_app_state().await.route.split_wintun_enabled);
+        assert!(!coord.toggle_system_nrpt(false).await.unwrap());
+        assert!(!coord.get_app_state().await.route.split_wintun_enabled);
+
+        assert!(coord.toggle_split_wintun(true).await.unwrap());
+        coord.restore_system_dns().await.unwrap();
+        assert!(!coord.get_app_state().await.route.split_wintun_enabled);
+
+        assert!(coord.toggle_split_wintun(true).await.unwrap());
+        coord.full_reset_dns_nrpt().await.unwrap();
+        assert!(!coord.get_app_state().await.route.split_wintun_enabled);
+
+        coord.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[test]
+fn trusted_release_url_rejects_custom_port_and_userinfo_and_asset_name_derivation_works() {
+    assert!(is_trusted_release_url(
+        "https://github.com/br1ckzzz/AgentAIProxy/releases/download/v0.2.0/AgentAIProxy-v0.2.0-windows-x64.zip"
+    ));
+    assert!(is_trusted_release_url(
+        "https://api.github.com/repos/br1ckzzz/AgentAIProxy/releases/assets/12345"
+    ));
+    assert!(!is_trusted_release_url(
+        "https://github.com:8443/br1ckzzz/AgentAIProxy/releases/download/v0.2.0/app.zip"
+    ));
+    assert!(!is_trusted_release_url(
+        "https://api.github.com:8443/repos/br1ckzzz/AgentAIProxy/releases/assets/12345"
+    ));
+    assert!(!is_trusted_release_url(
+        "https://user:pass@github.com/br1ckzzz/AgentAIProxy/releases/download/v0.2.0/app.zip"
+    ));
+    assert!(!is_trusted_release_url(
+        "https://user@api.github.com/repos/br1ckzzz/AgentAIProxy/releases/assets/12345"
+    ));
+
+    assert_eq!(
+        derive_release_asset_name(
+            Some("AgentAIProxy-v0.2.0-windows-x64.zip"),
+            Some("v0.2.0"),
+            "https://api.github.com/repos/br1ckzzz/AgentAIProxy/releases/assets/999"
+        ),
+        "AgentAIProxy-v0.2.0-windows-x64.zip"
+    );
+    assert_eq!(
+        derive_release_asset_name(
+            Some("../evil.zip"),
+            Some("v0.3.0"),
+            "https://api.github.com/repos/br1ckzzz/AgentAIProxy/releases/assets/999"
+        ),
+        "AgentAIProxy-v0.3.0-windows-x64.zip"
+    );
+    assert_eq!(
+        derive_release_asset_name(
+            None,
+            None,
+            "https://github.com/br1ckzzz/AgentAIProxy/releases/download/v0.4.0/AgentAIProxy-v0.4.0-windows-x64.zip?download=1"
+        ),
+        "AgentAIProxy-v0.4.0-windows-x64.zip"
+    );
+    assert_eq!(
+        derive_release_asset_name(
+            None,
+            None,
+            "https://api.github.com/repos/br1ckzzz/AgentAIProxy/releases/assets/999"
+        ),
+        "AgentAIProxy-windows-x64.zip"
+    );
 }

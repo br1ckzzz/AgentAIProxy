@@ -126,8 +126,10 @@ export function ConnectionPage({
   );
   const [dpiPreset, setDpiPreset] = useState(
     state.route.dpi_strategy.mode === "external_packet_engine"
-      ? state.route.dpi_strategy.preset
-      : "general-tls",
+      ? state.route.dpi_strategy.preset === "fake"
+        ? "fake"
+        : "multisplit"
+      : "multisplit",
   );
   const [dpiProbeReport, setDpiProbeReport] = useState<DpiProbeReportView | null>(null);
 
@@ -380,7 +382,10 @@ export function ConnectionPage({
       case "tcp_multi_split":
         return { mode: "tcp_multi_split", delay_ms: Math.max(0, Number(dpiDelayMs) || 2) };
       case "external_packet_engine":
-        return { mode: "external_packet_engine", preset: dpiPreset.trim() || "general-tls" };
+        return {
+          mode: "external_packet_engine",
+          preset: dpiPreset === "fake" ? "fake" : "multisplit",
+        };
       default:
         return { mode: "auto_combo" };
     }
@@ -731,7 +736,9 @@ export function ConnectionPage({
                 <option value="tls_record_multi_chunk">TLS Multi-Chunk</option>
                 <option value="tcp_multi_split">TCP Multi-Split</option>
                 <option value="off">Выкл</option>
-                <option value="external_packet_engine">External Packet Engine (WinDivert)</option>
+                <option value="external_packet_engine" disabled>
+                  External Packet Engine (WinDivert — недоступно в v1)
+                </option>
               </select>
             </div>
 
@@ -768,12 +775,20 @@ export function ConnectionPage({
             {dpiMode === "external_packet_engine" && (
               <div className="field">
                 <label htmlFor="dpi-preset">Пресет WinDivert (winws.exe)</label>
-                <input
+                <select
                   id="dpi-preset"
-                  className="input mono"
-                  value={dpiPreset}
+                  className="select mono"
+                  value={dpiPreset === "fake" ? "fake" : "multisplit"}
                   onChange={(e) => setDpiPreset(e.target.value)}
-                />
+                  disabled
+                >
+                  <option value="multisplit">multisplit</option>
+                  <option value="fake">fake</option>
+                </select>
+                <span className="card-subtitle">
+                  Недоступно в v1: внешний бинарник winws.exe не закреплён (unpinned) в релизе.
+                  Используйте встроенные userspace-стратегии выше.
+                </span>
               </div>
             )}
           </div>
@@ -782,7 +797,7 @@ export function ConnectionPage({
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              disabled={busyKey !== null}
+              disabled={busyKey !== null || dpiMode === "external_packet_engine"}
               onClick={() => void handleApplyDpiStrategy()}
             >
               Применить стратегию

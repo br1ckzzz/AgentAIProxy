@@ -61,15 +61,19 @@ pub fn recover_internet(opts: RecoveryOptions) -> RecoveryReport {
         }
 
         for app in &opts.app_entries {
+            let Ok(clean_id) = crate::validate_app_id(&app.id) else {
+                errors.push(format!("Skipped invalid app id `{}`", app.id));
+                continue;
+            };
             let has_manifest = opts
                 .backup_dir
-                .join(&app.id)
+                .join(clean_id)
                 .join("manifest.json")
                 .is_file();
             if app.configured || has_manifest {
                 actions.push(format!(
                     "Would roll back app configuration for {} ({})",
-                    app.display_name, app.id
+                    app.display_name, clean_id
                 ));
             }
         }
@@ -99,9 +103,13 @@ pub fn recover_internet(opts: RecoveryOptions) -> RecoveryReport {
     }
 
     for app in &opts.app_entries {
+        let Ok(clean_id) = crate::validate_app_id(&app.id) else {
+            errors.push(format!("Skipped invalid app id `{}`", app.id));
+            continue;
+        };
         let has_manifest = opts
             .backup_dir
-            .join(&app.id)
+            .join(clean_id)
             .join("manifest.json")
             .is_file();
         if !app.configured && !has_manifest {
