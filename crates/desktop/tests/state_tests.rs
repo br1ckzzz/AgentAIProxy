@@ -1,8 +1,13 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use agent_ai_proxy_core::{DnsProtocol, DnsRoutingScope, DnsServerConfig, ThemeMode};
-use agent_ai_proxy_desktop::state::{CustomAppInput, run_cli_recover};
+use agent_ai_proxy_app_manager::updater::UpdateStatus;
+use agent_ai_proxy_core::{
+    AppConfig, ConfigStore, DnsProtocol, DnsRoutingScope, DnsServerConfig, DpiStrategy, ThemeMode,
+};
+use agent_ai_proxy_desktop::state::{
+    CustomAppInput, ordered_dns_servers_for_helper, run_cli_recover,
+};
 use agent_ai_proxy_desktop::{AppCoordinator, CliCommand, parse_cli_args};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -206,22 +211,22 @@ async fn github_pat_stored_in_dpapi_never_returned_raw_and_extension_export_work
             .await
             .unwrap();
 
-        assert!(!coord.get_app_state().github_pat_configured);
+        assert!(!coord.get_app_state().await.github_pat_configured);
         let secret_pat = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
         assert!(coord.save_github_pat(Some(secret_pat.to_string())).unwrap());
 
-        let state = coord.get_app_state();
+        let state = coord.get_app_state().await;
         assert!(state.github_pat_configured);
         let state_json = serde_json::to_string(&state).unwrap();
         assert!(!state_json.contains(secret_pat));
 
         // Clear PAT cleanly
         assert!(!coord.save_github_pat(None).unwrap());
-        assert!(!coord.get_app_state().github_pat_configured);
+        assert!(!coord.get_app_state().await.github_pat_configured);
 
         // Toggle block updaters & export browser extension
         assert!(coord.set_block_updaters(true).unwrap());
-        assert!(coord.get_app_state().routing.block_updater_domains);
+        assert!(coord.get_app_state().await.routing.block_updater_domains);
 
         let ext_dir = tmp.path().join("ext-out");
         let exported_dir = coord
@@ -238,6 +243,187 @@ async fn github_pat_stored_in_dpapi_never_returned_raw_and_extension_export_work
         assert!(coord.delete_profile(&pid).await.unwrap());
         assert!(!coord.list_profiles().iter().any(|p| p.id == pid));
         assert!(coord.delete_profile("direct").await.is_err());
+
+        coord.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn download_and_apply_update_rejects_arbitrary_attacker_urls() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        // 1. Cold cache: attacker-supplied arbitrary URLs must be rejected immediately.
+        let err = coord
+            .download_and_apply_update(
+                Some("https://evil.example/evil.zip".to_string()),
+                Some("https://evil.example/SHA256SUMS.txt".to_string()),
+                Some("v9.9.9".to_string()),
+            )
+            .await
+            .expect_err("attacker URLs must be rejected");
+        assert!(
+            err.to_string().contains("untrusted"),
+            "unexpected error for cold-cache attacker URLs: {err}"
+        );
+
+        // 2. Warm authoritative cache: attacker URLs or non-matching URLs must still be rejected.
+        coord.seed_update_status_for_test(UpdateStatus {
+            current_version: "0.1.0".to_string(),
+            latest_version: Some("v0.2.0".to_string()),
+            update_available: true,
+            release_url: Some(
+                "https://github.com/br1ckzzz/AgentAIProxy/releases/tag/v0.2.0".to_string(),
+            ),
+            asset_url: Some(
+                "https://github.com/br1ckzzz/AgentAIProxy/releases/download/v0.2.0/AgentAIProxy-v0.2.0-windows-x64.zip"
+                    .to_string(),
+            ),
+            asset_name: Some("AgentAIProxy-v0.2.0-windows-x64.zip".to_string()),
+            checksums_url: Some(
+                "https://github.com/br1ckzzz/AgentAIProxy/releases/download/v0.2.0/SHA256SUMS.txt"
+                    .to_string(),
+            ),
+            release_notes: None,
+            checked_at_unix: 0,
+            error: None,
+        });
+
+        let err_mismatch = coord
+            .download_and_apply_update(
+                Some("https://evil.example/evil.zip".to_string()),
+                Some("https://evil.example/SHA256SUMS.txt".to_string()),
+                Some("v0.2.0".to_string()),
+            )
+            .await
+            .expect_err("mismatched attacker URLs must be rejected against cached release");
+        assert!(
+            err_mismatch.to_string().contains("does not match"),
+            "unexpected error for warm-cache mismatch: {err_mismatch}"
+        );
+
+        coord.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn startup_reports_direct_honestly_when_persisted_xray_cannot_start() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        let uri = "vless://12345678-1234-1234-1234-123456789abc@edge.example.com:443?type=xhttp&security=reality&sni=www.cloudflare.com&pbk=PublicKeyValue123456&sid=abcd#PersistedXray";
+        let xray_id = coord.import_uri(uri).await.unwrap();
+        coord.shutdown().await;
+
+        // Persist the Xray profile as `active_profile_id` on disk.
+        let store = ConfigStore::new(tmp.path().join("config"));
+        let mut cfg = store.load_or_default().unwrap();
+        cfg.active_profile_id = Some(xray_id.clone());
+        store.save_atomic(&cfg).unwrap();
+
+        // Re-initialize coordinator: Xray cannot start (test mode / missing sidecar),
+        // so runtime state must honestly report `direct`, never falsely claiming Xray is active.
+        let coord2 = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+        let state = coord2.get_app_state().await;
+        assert_eq!(state.route.active_profile_id.as_deref(), Some("direct"));
+        assert_eq!(state.route.active_profile_name, "Direct + DPI Desync");
+        assert_eq!(state.route.target_label, "direct");
+
+        let profiles = coord2.list_profiles();
+        let xray_view = profiles
+            .iter()
+            .find(|p| p.id == xray_id)
+            .expect("xray profile should still exist");
+        assert!(!xray_view.active, "unstarted Xray profile must not be marked active");
+        let direct_view = profiles
+            .iter()
+            .find(|p| p.id == "direct")
+            .expect("direct profile should exist");
+        assert!(direct_view.active, "direct fallback must be marked active");
+
+        coord2.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[test]
+fn ordered_dns_servers_for_helper_moves_selected_first_and_promotes_fallback_scope() {
+    let mut cfg = AppConfig::default();
+    let fallback_server = DnsServerConfig {
+        id: "selected-fallback".to_string(),
+        name: "Selected Fallback DoH".to_string(),
+        protocol: DnsProtocol::Doh,
+        endpoint: "https://dns.selected.example/dns-query".to_string(),
+        bootstrap_ips: vec!["9.9.9.9".parse::<IpAddr>().unwrap()],
+        port: Some(443),
+        sni_override: None,
+        use_dpi_desync: false,
+        routing_scope: DnsRoutingScope::FallbackOnly,
+        built_in: false,
+    };
+    cfg.dns_servers.push(fallback_server);
+    cfg.active_dns_id = Some("selected-fallback".to_string());
+
+    let ordered = ordered_dns_servers_for_helper(&cfg);
+    assert!(!ordered.is_empty());
+    assert_eq!(ordered[0].id, "selected-fallback");
+    assert_eq!(ordered[0].routing_scope, DnsRoutingScope::GlobalAiDomains);
+
+    // Original config must remain unmodified.
+    let original = cfg
+        .dns_servers
+        .iter()
+        .find(|s| s.id == "selected-fallback")
+        .unwrap();
+    assert_eq!(original.routing_scope, DnsRoutingScope::FallbackOnly);
+}
+
+#[tokio::test]
+async fn set_dpi_strategy_external_packet_engine_failure_leaves_config_unchanged() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        let previous = coord
+            .set_dpi_strategy(DpiStrategy::TlsRecordSplit)
+            .await
+            .unwrap();
+        assert_eq!(previous, DpiStrategy::TlsRecordSplit);
+
+        let err = coord
+            .set_dpi_strategy(DpiStrategy::ExternalPacketEngine {
+                preset: "default".to_string(),
+            })
+            .await
+            .expect_err("ExternalPacketEngine must fail in test/unprivileged mode");
+        assert!(
+            err.to_string().contains("ExternalPacketEngine"),
+            "unexpected error: {err}"
+        );
+
+        // In-memory state must still reflect previous DPI strategy.
+        let state = coord.get_app_state().await;
+        assert_eq!(state.route.dpi_strategy, DpiStrategy::TlsRecordSplit);
+
+        // On-disk config must also remain unchanged.
+        let store = ConfigStore::new(tmp.path().join("config"));
+        let persisted = store.load_or_default().unwrap();
+        assert_eq!(persisted.dpi_strategy, DpiStrategy::TlsRecordSplit);
 
         coord.shutdown().await;
     })

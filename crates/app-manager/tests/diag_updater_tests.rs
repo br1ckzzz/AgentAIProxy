@@ -376,11 +376,13 @@ async fn github_release_check_supports_pat_prereleases_and_verified_download() {
         "assets": [
             {
                 "name": "AgentAIProxy-v0.1.5-windows-x64.zip",
-                "browser_download_url": format!("{base_url}/dl/stable.zip")
+                "browser_download_url": format!("{base_url}/dl/stable.zip"),
+                "url": format!("{base_url}/repos/br1ckzzz/AgentAIProxy/releases/assets/1001")
             },
             {
                 "name": "SHA256SUMS.txt",
-                "browser_download_url": format!("{base_url}/dl/SHA256SUMS.txt")
+                "browser_download_url": format!("{base_url}/dl/SHA256SUMS.txt"),
+                "url": format!("{base_url}/repos/br1ckzzz/AgentAIProxy/releases/assets/1002")
             }
         ]
     })
@@ -493,7 +495,32 @@ async fn github_release_check_supports_pat_prereleases_and_verified_download() {
     });
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        // 1. Stable check with PAT
+        // 1a. Stable check without PAT (public browser_download_url)
+        let stable_public = updater::check_github_release_with_base(
+            &base_url,
+            "br1ckzzz/AgentAIProxy",
+            "0.1.0",
+            false,
+            None,
+        )
+        .await;
+        assert!(
+            stable_public.error.is_none(),
+            "unexpected error: {:?}",
+            stable_public.error
+        );
+        assert!(stable_public.update_available);
+        assert_eq!(stable_public.latest_version.as_deref(), Some("v0.1.5"));
+        assert_eq!(
+            stable_public.asset_url.as_deref(),
+            Some(format!("{base_url}/dl/stable.zip").as_str())
+        );
+        assert_eq!(
+            stable_public.asset_name.as_deref(),
+            Some("AgentAIProxy-v0.1.5-windows-x64.zip")
+        );
+
+        // 1b. Stable check with PAT (opaque GitHub API asset URL still preserves asset_name)
         let stable = updater::check_github_release_with_base(
             &base_url,
             "br1ckzzz/AgentAIProxy",
@@ -509,6 +536,14 @@ async fn github_release_check_supports_pat_prereleases_and_verified_download() {
         );
         assert!(stable.update_available);
         assert_eq!(stable.latest_version.as_deref(), Some("v0.1.5"));
+        assert_eq!(
+            stable.asset_url.as_deref(),
+            Some(format!("{base_url}/repos/br1ckzzz/AgentAIProxy/releases/assets/1001").as_str())
+        );
+        assert_eq!(
+            stable.asset_name.as_deref(),
+            Some("AgentAIProxy-v0.1.5-windows-x64.zip")
+        );
 
         // 2. Prerelease check
         let pre = updater::check_github_release_with_base(
@@ -522,6 +557,10 @@ async fn github_release_check_supports_pat_prereleases_and_verified_download() {
         assert!(pre.error.is_none(), "unexpected error: {:?}", pre.error);
         assert!(pre.update_available);
         assert_eq!(pre.latest_version.as_deref(), Some("v0.2.0-rc.1"));
+        assert_eq!(
+            pre.asset_name.as_deref(),
+            Some("AgentAIProxy-v0.2.0-rc.1-windows-x64.zip")
+        );
 
         // Verify Authorization header was sent
         let reqs = recorded.lock().unwrap().clone();

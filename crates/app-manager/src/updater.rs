@@ -31,6 +31,8 @@ pub struct UpdateStatus {
     pub update_available: bool,
     pub release_url: Option<String>,
     pub asset_url: Option<String>,
+    #[serde(default)]
+    pub asset_name: Option<String>,
     pub checksums_url: Option<String>,
     pub release_notes: Option<String>,
     pub checked_at_unix: i64,
@@ -257,6 +259,7 @@ pub async fn check_github_release_with_base(
         update_available: false,
         release_url: None,
         asset_url: None,
+        asset_name: None,
         checksums_url: None,
         release_notes: None,
         checked_at_unix,
@@ -353,12 +356,14 @@ pub async fn check_github_release_with_base(
     };
 
     let use_api_asset_url = sanitize_pat(pat).is_some();
-    let (asset_url, checksums_url) = pick_release_assets(&release.assets, use_api_asset_url);
+    let (asset_url, asset_name, checksums_url) =
+        pick_release_assets(&release.assets, use_api_asset_url);
 
     status.update_available = is_newer_version(current_version, &release.tag_name);
     status.latest_version = Some(release.tag_name);
     status.release_url = non_empty_string(release.html_url);
     status.asset_url = asset_url;
+    status.asset_name = asset_name;
     status.checksums_url = checksums_url;
     status.release_notes = release.body.and_then(non_empty_string);
     status
@@ -490,7 +495,7 @@ fn select_best_release(
 fn pick_release_assets(
     assets: &[GitHubAsset],
     prefer_api_url: bool,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<String>, Option<String>) {
     let pick_url = |asset: &GitHubAsset| -> Option<String> {
         if prefer_api_url && !asset.url.trim().is_empty() {
             return Some(asset.url.clone());
@@ -504,13 +509,17 @@ fn pick_release_assets(
         .find(|a| is_checksums_asset_name(&a.name))
         .and_then(pick_url);
 
-    let asset_url = assets
+    let selected_asset = assets
         .iter()
         .filter(|a| !is_checksums_asset_name(&a.name))
-        .max_by_key(|a| score_release_asset(&a.name))
-        .and_then(pick_url);
+        .max_by_key(|a| score_release_asset(&a.name));
 
-    (asset_url, checksums_url)
+    let asset_url = selected_asset.and_then(pick_url);
+    let asset_name = selected_asset
+        .filter(|_| asset_url.is_some())
+        .and_then(|a| non_empty_string(a.name.clone()));
+
+    (asset_url, asset_name, checksums_url)
 }
 
 fn is_checksums_asset_name(name: &str) -> bool {

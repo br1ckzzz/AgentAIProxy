@@ -80,8 +80,8 @@ fn main() -> ExitCode {
             coord_for_setup.attach_app_handle(handle.clone());
             tray::setup_tray(&handle, Arc::clone(&coord_for_setup))?;
 
-            if minimized && let Some(window) = app.get_webview_window("main") {
-                let _ = window.hide();
+            if !minimized && let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
             }
             Ok(())
         })

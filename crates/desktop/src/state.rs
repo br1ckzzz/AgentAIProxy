@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::io::{Read, Write};
@@ -24,9 +25,10 @@ use agent_ai_proxy_app_manager::{
     windows_pac,
 };
 use agent_ai_proxy_core::{
-    AiService, AppConfig, AppPaths, ConfigStore, DnsServerConfig, DpiStrategy, LogEntry, LogLevel,
-    LogRingBuffer, ProfileKind, ProxyProfile, RoutingConfig, SecretStore, SidecarKind,
-    SocksVersion, ThemeMode, XrayProtocol, pinned_artifacts, redact_secrets, verify_file_sha256,
+    AiService, AppConfig, AppPaths, ConfigStore, DnsRoutingScope, DnsServerConfig, DpiStrategy,
+    LogEntry, LogLevel, LogRingBuffer, ProfileKind, ProxyProfile, RoutingConfig, SecretStore,
+    SidecarKind, SocksVersion, ThemeMode, XrayProtocol, pinned_artifacts, redact_secrets,
+    verify_file_sha256,
 };
 use agent_ai_proxy_dns_engine::{
     DnsBenchRow, DomainDnsRouter, parse_mobileconfig, run_dns_benchmark, windows_dns,
@@ -50,6 +52,7 @@ use agent_ai_proxy_net_engine::xray_supervisor::XraySupervisor;
 use agent_ai_proxy_net_engine::xray_uri::parse_share_uri;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use crate::{DesktopError, Result};
@@ -290,6 +293,7 @@ impl AsyncDomainLookup for RouterDomainLookup {
 
 #[derive(Debug, Default)]
 struct RuntimeFlags {
+    effective_active_profile_id: Option<String>,
     target_label: String,
     exit_ip: Option<String>,
     exit_country: Option<String>,
@@ -300,6 +304,13 @@ struct RuntimeFlags {
     system_nrpt_enabled: bool,
     winws_active: bool,
     latest_update: Option<UpdateStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SidecarHashCacheEntry {
+    file_len: u64,
+    modified: Option<SystemTime>,
+    verified: bool,
 }
 
 /// Central desktop backend coordinator owning config, secrets, local bridge, DNS router,
@@ -314,6 +325,7 @@ pub struct AppCoordinator {
     dns_lookup: Arc<dyn AsyncDomainLookup>,
     bridge: Arc<LocalProxyBridge>,
     xray_slot: Arc<Mutex<Option<XraySupervisor>>>,
+    sidecar_hash_cache: Mutex<HashMap<SidecarKind, SidecarHashCacheEntry>>,
     elevated_client: AsyncMutex<Option<ElevatedClient>>,
     logger: Arc<LogRingBuffer>,
     app_handle: RwLock<Option<AppHandle>>,
@@ -379,8 +391,13 @@ impl AppCoordinator {
             router: Arc::clone(&dns_router),
         });
 
-        let initial_upstream = Self::initial_upstream_for_config(&cfg, &secrets);
-        let initial_label = Self::label_for_active_profile(&cfg);
+        let (
+            initial_upstream,
+            initial_dpi,
+            initial_label,
+            effective_active_profile_id,
+            initial_xray,
+        ) = Self::resolve_initial_upstream(&cfg, &secrets, &paths, &logger, is_test).await;
 
         let bridge = if is_test {
             LocalProxyBridge::start(
@@ -388,7 +405,7 @@ impl AppCoordinator {
                 Some(0),
                 initial_upstream,
                 Arc::clone(&routing),
-                cfg.dpi_strategy.clone(),
+                initial_dpi,
                 Some(Arc::clone(&dns_lookup)),
                 Some(Arc::clone(&logger)),
             )
@@ -399,7 +416,7 @@ impl AppCoordinator {
                 Some(DEFAULT_SOCKS_PORT),
                 initial_upstream.clone(),
                 Arc::clone(&routing),
-                cfg.dpi_strategy.clone(),
+                initial_dpi.clone(),
                 Some(Arc::clone(&dns_lookup)),
                 Some(Arc::clone(&logger)),
             )
@@ -412,7 +429,7 @@ impl AppCoordinator {
                         Some(0),
                         initial_upstream,
                         Arc::clone(&routing),
-                        cfg.dpi_strategy.clone(),
+                        initial_dpi,
                         Some(Arc::clone(&dns_lookup)),
                         Some(Arc::clone(&logger)),
                     )
@@ -442,11 +459,13 @@ impl AppCoordinator {
             dns_router,
             dns_lookup,
             bridge: Arc::new(bridge),
-            xray_slot: Arc::new(Mutex::new(None)),
+            xray_slot: Arc::new(Mutex::new(initial_xray)),
+            sidecar_hash_cache: Mutex::new(HashMap::new()),
             elevated_client: AsyncMutex::new(None),
             logger,
             app_handle: app_handle_lock,
             flags: RwLock::new(RuntimeFlags {
+                effective_active_profile_id,
                 target_label: initial_label,
                 windows_pac_enabled,
                 windows_proxy_env_enabled,
@@ -570,20 +589,20 @@ impl AppCoordinator {
     pub fn route_state_snapshot(&self) -> RouteStateSnapshot {
         let cfg = self.snapshot_config();
         let flags = self.flags.read().unwrap_or_else(|p| p.into_inner());
-        let active_name = cfg
-            .active_profile_id
+        let active_id = flags.effective_active_profile_id.clone();
+        let active_name = active_id
             .as_deref()
             .and_then(|id| cfg.profiles.iter().find(|p| p.id == id))
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "Direct + DPI Desync".to_string());
         let target_label = if flags.target_label.is_empty() {
-            Self::label_for_active_profile(&cfg)
+            Self::label_for_profile_id(&cfg, active_id.as_deref())
         } else {
             flags.target_label.clone()
         };
 
         RouteStateSnapshot {
-            active_profile_id: cfg.active_profile_id.clone(),
+            active_profile_id: active_id,
             active_profile_name: active_name,
             target_label,
             bridge_port: self.bridge.bound_port(),
@@ -600,7 +619,7 @@ impl AppCoordinator {
         }
     }
 
-    pub fn get_app_state(&self) -> AppStateSnapshot {
+    pub async fn get_app_state(&self) -> AppStateSnapshot {
         let cfg = self.snapshot_config();
         let route = self.route_state_snapshot();
         let latest_update = self
@@ -609,7 +628,7 @@ impl AppCoordinator {
             .unwrap_or_else(|p| p.into_inner())
             .latest_update
             .clone();
-        let sidecars = self.sidecar_statuses();
+        let sidecars = self.sidecar_statuses().await;
 
         AppStateSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -624,6 +643,17 @@ impl AppCoordinator {
             wintun_allowed_exes: cfg.wintun_allowed_exes,
             sidecars,
             latest_update,
+        }
+    }
+
+    /// Test-only helper to seed cached authoritative release metadata without network calls.
+    #[doc(hidden)]
+    pub fn seed_update_status_for_test(&self, status: UpdateStatus) {
+        if self.is_test {
+            self.flags
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .latest_update = Some(status);
         }
     }
 
@@ -712,7 +742,7 @@ impl AppCoordinator {
         &self,
         asset_url: Option<String>,
         checksums_url: Option<String>,
-        latest_version: Option<String>,
+        _latest_version: Option<String>,
     ) -> Result<String> {
         let cached = self
             .flags
@@ -721,32 +751,78 @@ impl AppCoordinator {
             .latest_update
             .clone();
 
-        let status = if asset_url.is_some() && checksums_url.is_some() {
-            UpdateStatus {
-                current_version: env!("CARGO_PKG_VERSION").to_string(),
-                latest_version,
-                update_available: true,
-                release_url: None,
-                asset_url,
-                checksums_url,
-                release_notes: None,
-                checked_at_unix: unix_now_secs(),
-                error: None,
+        // Reject untrusted caller-supplied URLs immediately before any network check
+        // when no authoritative update metadata is cached.
+        if cached.is_none() {
+            if let Some(ref supplied) = asset_url
+                && !is_trusted_release_url(supplied)
+            {
+                return Err(DesktopError::InvalidInput(
+                    "untrusted update asset URL; only authoritative GitHub release URLs are permitted"
+                        .to_string(),
+                ));
             }
-        } else if let Some(prev) = cached {
+            if let Some(ref supplied) = checksums_url
+                && !is_trusted_release_url(supplied)
+            {
+                return Err(DesktopError::InvalidInput(
+                    "untrusted update checksums URL; only authoritative GitHub release URLs are permitted"
+                        .to_string(),
+                ));
+            }
+        }
+
+        let from_cached = cached.is_some();
+        let status = if let Some(prev) = cached {
             prev
         } else {
             self.check_updates(None).await?
         };
 
-        let asset_url = status.asset_url.clone().ok_or_else(|| {
+        let auth_asset_url = status.asset_url.clone().ok_or_else(|| {
             DesktopError::InvalidInput("release status has no downloadable asset URL".to_string())
         })?;
-        let checksums_url = status.checksums_url.clone().ok_or_else(|| {
+        let auth_checksums_url = status.checksums_url.clone().ok_or_else(|| {
             DesktopError::InvalidInput("release status has no SHA256SUMS URL".to_string())
         })?;
 
-        let asset_name = derive_release_asset_name(status.latest_version.as_deref(), &asset_url);
+        let allow_test_cached = self.is_test && from_cached;
+        if !is_trusted_release_url(&auth_asset_url)
+            && !(allow_test_cached && is_test_loopback_url(&auth_asset_url))
+        {
+            return Err(DesktopError::InvalidInput(
+                "authoritative release asset URL is not from trusted GitHub repository".to_string(),
+            ));
+        }
+        if !is_trusted_release_url(&auth_checksums_url)
+            && !(allow_test_cached && is_test_loopback_url(&auth_checksums_url))
+        {
+            return Err(DesktopError::InvalidInput(
+                "authoritative release checksums URL is not from trusted GitHub repository"
+                    .to_string(),
+            ));
+        }
+
+        if let Some(ref supplied) = asset_url
+            && supplied != &auth_asset_url
+        {
+            return Err(DesktopError::InvalidInput(
+                "supplied asset_url does not match authoritative release metadata".to_string(),
+            ));
+        }
+        if let Some(ref supplied) = checksums_url
+            && supplied != &auth_checksums_url
+        {
+            return Err(DesktopError::InvalidInput(
+                "supplied checksums_url does not match authoritative release metadata".to_string(),
+            ));
+        }
+
+        let asset_name = derive_release_asset_name(
+            status.asset_name.as_deref(),
+            status.latest_version.as_deref(),
+            &auth_asset_url,
+        );
 
         let pat_ref = self.snapshot_config().github_pat_secret_ref;
         let pat = match pat_ref {
@@ -762,8 +838,8 @@ impl AppCoordinator {
         );
 
         let downloaded_zip = download_and_verify_release(
-            &asset_url,
-            &checksums_url,
+            &auth_asset_url,
+            &auth_checksums_url,
             &asset_name,
             &updates_dir,
             pat.as_deref(),
@@ -881,19 +957,37 @@ impl AppCoordinator {
             })?;
 
         let bin_dir = self.paths.local_bin_dir();
-        std::fs::create_dir_all(&bin_dir)?;
+        tokio::fs::create_dir_all(&bin_dir).await?;
 
         let final_path = bin_dir.join(artifact.file_name);
-        if final_path.is_file() && verify_file_sha256(&final_path, artifact.sha256)? {
-            return Ok(SidecarStatus {
-                id: artifact.id.to_string(),
-                kind: artifact.kind,
-                version: artifact.version.to_string(),
-                file_name: artifact.file_name.to_string(),
-                installed: true,
-                verified: true,
-                path: final_path,
-            });
+        if let Ok(meta) = tokio::fs::metadata(&final_path).await
+            && meta.is_file()
+        {
+            let check_path = final_path.clone();
+            let expected_sha = artifact.sha256;
+            let already_valid =
+                tokio::task::spawn_blocking(move || verify_file_sha256(&check_path, expected_sha))
+                    .await
+                    .map_err(|e| {
+                        DesktopError::Archive(format!("sidecar hash verification task failed: {e}"))
+                    })??;
+            if already_valid {
+                self.record_sidecar_hash_cache(
+                    artifact.kind,
+                    meta.len(),
+                    meta.modified().ok(),
+                    true,
+                );
+                return Ok(SidecarStatus {
+                    id: artifact.id.to_string(),
+                    kind: artifact.kind,
+                    version: artifact.version.to_string(),
+                    file_name: artifact.file_name.to_string(),
+                    installed: true,
+                    verified: true,
+                    path: final_path,
+                });
+            }
         }
 
         self.logger.push(
@@ -907,6 +1001,7 @@ impl AppCoordinator {
 
         let client = reqwest::Client::builder()
             .user_agent("AgentAIProxy")
+            .https_only(true)
             .connect_timeout(Duration::from_secs(15))
             .timeout(SIDECAR_DOWNLOAD_TIMEOUT)
             .build()
@@ -937,10 +1032,11 @@ impl AppCoordinator {
         ));
 
         let write_res: Result<()> = async {
-            let mut file = OpenOptions::new()
+            let mut file = tokio::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&zip_tmp)?;
+                .open(&zip_tmp)
+                .await?;
             let mut total = 0usize;
             while let Some(chunk) = resp
                 .chunk()
@@ -954,21 +1050,29 @@ impl AppCoordinator {
                         MAX_SIDECAR_ARCHIVE_BYTES
                     )));
                 }
-                file.write_all(&chunk)?;
+                file.write_all(&chunk).await?;
             }
-            file.sync_all()?;
+            file.sync_all().await?;
             Ok(())
         }
         .await;
 
         if let Err(err) = write_res {
-            let _ = std::fs::remove_file(&zip_tmp);
+            let _ = tokio::fs::remove_file(&zip_tmp).await;
             return Err(err);
         }
 
-        let archive_ok = verify_file_sha256(&zip_tmp, artifact.archive_sha256)?;
+        let zip_for_hash = zip_tmp.clone();
+        let archive_expected = artifact.archive_sha256;
+        let archive_ok = tokio::task::spawn_blocking(move || {
+            verify_file_sha256(&zip_for_hash, archive_expected)
+        })
+        .await
+        .map_err(|e| {
+            DesktopError::Archive(format!("archive hash verification task failed: {e}"))
+        })??;
         if !archive_ok {
-            let _ = std::fs::remove_file(&zip_tmp);
+            let _ = tokio::fs::remove_file(&zip_tmp).await;
             return Err(DesktopError::Archive(format!(
                 "SHA-256 verification failed for downloaded {} archive",
                 artifact.id
@@ -984,24 +1088,35 @@ impl AppCoordinator {
         .await
         .map_err(|e| DesktopError::Archive(format!("sidecar extraction task failed: {e}")))?;
 
-        let _ = std::fs::remove_file(&zip_tmp);
+        let _ = tokio::fs::remove_file(&zip_tmp).await;
         if let Err(err) = extract_res {
-            let _ = std::fs::remove_file(&bin_tmp);
+            let _ = tokio::fs::remove_file(&bin_tmp).await;
             return Err(err);
         }
 
-        let bin_ok = verify_file_sha256(&bin_tmp, artifact.sha256)?;
+        let bin_for_hash = bin_tmp.clone();
+        let bin_expected = artifact.sha256;
+        let bin_ok =
+            tokio::task::spawn_blocking(move || verify_file_sha256(&bin_for_hash, bin_expected))
+                .await
+                .map_err(|e| {
+                    DesktopError::Archive(format!("sidecar hash verification task failed: {e}"))
+                })??;
         if !bin_ok {
-            let _ = std::fs::remove_file(&bin_tmp);
+            let _ = tokio::fs::remove_file(&bin_tmp).await;
             return Err(DesktopError::Archive(format!(
                 "SHA-256 verification failed for extracted `{}`",
                 artifact.file_name
             )));
         }
 
-        if let Err(err) = std::fs::rename(&bin_tmp, &final_path) {
-            let _ = std::fs::remove_file(&bin_tmp);
+        if let Err(err) = tokio::fs::rename(&bin_tmp, &final_path).await {
+            let _ = tokio::fs::remove_file(&bin_tmp).await;
             return Err(DesktopError::Io(err));
+        }
+
+        if let Ok(meta) = tokio::fs::metadata(&final_path).await {
+            self.record_sidecar_hash_cache(artifact.kind, meta.len(), meta.modified().ok(), true);
         }
 
         self.logger.push(
@@ -1026,25 +1141,85 @@ impl AppCoordinator {
         })
     }
 
-    fn sidecar_statuses(&self) -> Vec<SidecarStatus> {
+    fn record_sidecar_hash_cache(
+        &self,
+        kind: SidecarKind,
+        file_len: u64,
+        modified: Option<SystemTime>,
+        verified: bool,
+    ) {
+        let mut cache = self
+            .sidecar_hash_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        cache.insert(
+            kind,
+            SidecarHashCacheEntry {
+                file_len,
+                modified,
+                verified,
+            },
+        );
+    }
+
+    async fn sidecar_statuses(&self) -> Vec<SidecarStatus> {
         let bin_dir = self.paths.local_bin_dir();
-        pinned_artifacts()
-            .iter()
-            .map(|a| {
-                let path = bin_dir.join(a.file_name);
-                let installed = path.is_file();
-                let verified = installed && verify_file_sha256(&path, a.sha256).unwrap_or(false);
-                SidecarStatus {
-                    id: a.id.to_string(),
-                    kind: a.kind,
-                    version: a.version.to_string(),
-                    file_name: a.file_name.to_string(),
-                    installed,
-                    verified,
-                    path,
+        let artifacts = pinned_artifacts();
+        let mut statuses = Vec::with_capacity(artifacts.len());
+
+        for a in artifacts {
+            let path = bin_dir.join(a.file_name);
+            let (installed, verified) = match tokio::fs::metadata(&path).await {
+                Ok(meta) if meta.is_file() => {
+                    let file_len = meta.len();
+                    let modified = meta.modified().ok();
+                    let cached = {
+                        let cache = self
+                            .sidecar_hash_cache
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        cache
+                            .get(&a.kind)
+                            .filter(|e| e.file_len == file_len && e.modified == modified)
+                            .map(|e| e.verified)
+                    };
+                    let verified = match cached {
+                        Some(v) => v,
+                        None => {
+                            let hash_path = path.clone();
+                            let expected = a.sha256;
+                            let v = tokio::task::spawn_blocking(move || {
+                                verify_file_sha256(&hash_path, expected).unwrap_or(false)
+                            })
+                            .await
+                            .unwrap_or(false);
+                            self.record_sidecar_hash_cache(a.kind, file_len, modified, v);
+                            v
+                        }
+                    };
+                    (true, verified)
                 }
-            })
-            .collect()
+                _ => {
+                    self.sidecar_hash_cache
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&a.kind);
+                    (false, false)
+                }
+            };
+
+            statuses.push(SidecarStatus {
+                id: a.id.to_string(),
+                kind: a.kind,
+                version: a.version.to_string(),
+                file_name: a.file_name.to_string(),
+                installed,
+                verified,
+                path,
+            });
+        }
+
+        statuses
     }
 
     // -------------------------------------------------------------------------
@@ -1262,10 +1437,15 @@ impl AppCoordinator {
 
     pub fn list_profiles(&self) -> Vec<ProxyProfileView> {
         let cfg = self.snapshot_config();
-        let active_id = cfg.active_profile_id.as_deref();
+        let active_id = self
+            .flags
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .effective_active_profile_id
+            .clone();
         cfg.profiles
             .iter()
-            .map(|p| profile_to_view(p, active_id == Some(p.id.as_str())))
+            .map(|p| profile_to_view(p, active_id.as_deref() == Some(p.id.as_str())))
             .collect()
     }
 
@@ -1555,17 +1735,23 @@ impl AppCoordinator {
                 .and_then(|p| p.last_country.clone()),
         };
 
-        let (updated_cfg, is_active) = {
+        let updated_cfg = {
             let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
             if let Some(slot) = cfg.profiles.iter_mut().find(|p| p.id == id) {
                 *slot = profile.clone();
             } else {
                 cfg.profiles.push(profile.clone());
             }
-            let active = cfg.active_profile_id.as_deref() == Some(id.as_str());
-            (cfg.clone(), active)
+            cfg.clone()
         };
         self.persist_config(&updated_cfg)?;
+        let is_active = self
+            .flags
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .effective_active_profile_id
+            .as_deref()
+            == Some(id.as_str());
 
         Ok(profile_to_view(&profile, is_active))
     }
@@ -1578,6 +1764,14 @@ impl AppCoordinator {
             )));
         }
 
+        let was_effective_active = self
+            .flags
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .effective_active_profile_id
+            .as_deref()
+            == Some(target);
+
         let (removed_profile, updated_cfg, was_active) = {
             let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
             let idx = cfg.profiles.iter().position(|p| p.id == target);
@@ -1585,11 +1779,15 @@ impl AppCoordinator {
                 return Ok(false);
             };
             let removed = cfg.profiles.remove(i);
-            let was_active = cfg.active_profile_id.as_deref() == Some(target);
-            if was_active {
+            let was_config_active = cfg.active_profile_id.as_deref() == Some(target);
+            if was_config_active {
                 cfg.active_profile_id = Some("direct".to_string());
             }
-            (removed, cfg.clone(), was_active)
+            (
+                removed,
+                cfg.clone(),
+                was_config_active || was_effective_active,
+            )
         };
 
         if let Some(secret_ref) = profile_secret_ref(&removed_profile.kind) {
@@ -1598,10 +1796,12 @@ impl AppCoordinator {
         self.persist_config(&updated_cfg)?;
 
         if was_active {
-            self.stop_xray_sidecar();
+            self.stop_xray_sidecar().await;
             self.bridge.swap_upstream(UpstreamTarget::Direct);
+            self.bridge.swap_dpi(updated_cfg.dpi_strategy.clone());
             {
                 let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+                flags.effective_active_profile_id = fallback_direct_id(&updated_cfg);
                 flags.target_label = "direct".to_string();
                 flags.exit_ip = None;
                 flags.exit_country = None;
@@ -1725,9 +1925,7 @@ impl AppCoordinator {
 
         self.bridge.swap_upstream(upstream);
         self.bridge.swap_dpi(dpi_for_bridge);
-        if let Ok(mut guard) = self.xray_slot.lock() {
-            *guard = new_xray;
-        }
+        self.replace_xray_sidecar(new_xray).await;
 
         let updated_cfg = {
             let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
@@ -1738,6 +1936,7 @@ impl AppCoordinator {
 
         {
             let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            flags.effective_active_profile_id = Some(profile.id.clone());
             flags.target_label = target_label;
             flags.last_latency_ms = profile.last_latency_ms;
             flags.exit_country = profile.last_country.clone();
@@ -1771,6 +1970,9 @@ impl AppCoordinator {
         }
 
         let xray_bin = self.paths.local_bin_dir().join("xray.exe");
+        // Use a dedicated temporary slot so `AutoRouter` never drops an old `XraySupervisor`
+        // while holding `self.xray_slot` on a Tokio worker thread.
+        let temp_xray_slot: Arc<Mutex<Option<XraySupervisor>>> = Arc::new(Mutex::new(None));
         let req = AutoRouteRequest {
             service,
             current_profile_id: cfg.active_profile_id.clone(),
@@ -1788,16 +1990,26 @@ impl AppCoordinator {
             routing: Arc::clone(&self.routing),
             dns_lookup: Some(Arc::clone(&self.dns_lookup)),
             bridge: Some(Arc::clone(&self.bridge)),
-            xray_slot: Some(Arc::clone(&self.xray_slot)),
+            xray_slot: Some(Arc::clone(&temp_xray_slot)),
         };
 
         let app_handle = self.current_app_handle();
-        let res = AutoRouter::select_and_verify(req, move |progress: AutoRouteProgress| {
+        let mut res = AutoRouter::select_and_verify(req, move |progress: AutoRouteProgress| {
             if let Some(h) = &app_handle {
                 let _ = h.emit(EVENT_AUTOROUTE_PROGRESS, &progress);
             }
         })
         .await?;
+
+        let new_xray = temp_xray_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        self.replace_xray_sidecar(new_xray).await;
+
+        if let Some(tunnel) = res.selected_tunnel.as_mut() {
+            tunnel.uri = redact_secrets(&tunnel.uri);
+        }
 
         let updated_cfg = {
             let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
@@ -1814,6 +2026,9 @@ impl AppCoordinator {
 
         {
             let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(sel_id) = &res.selected_profile_id {
+                flags.effective_active_profile_id = Some(sel_id.clone());
+            }
             flags.target_label = res.target_label.clone();
             flags.exit_ip = res.probe.exit_ip.clone();
             flags.exit_country = res.probe.exit_country.clone();
@@ -1871,31 +2086,28 @@ impl AppCoordinator {
     }
 
     pub async fn set_dpi_strategy(&self, strategy: DpiStrategy) -> Result<DpiStrategy> {
-        let updated = {
-            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
-            cfg.dpi_strategy = strategy.clone();
-            cfg.clone()
-        };
-        self.persist_config(&updated)?;
-        self.bridge.swap_dpi(strategy.clone());
-        self.dns_router.update_dpi(strategy.clone());
+        let current_cfg = self.snapshot_config();
 
         match &strategy {
             DpiStrategy::ExternalPacketEngine { preset } => {
-                if !self.is_test {
-                    let hosts = collect_routing_domains(&updated.routing);
-                    let resp = self
-                        .send_elevated(HelperRequest::StartWinws {
-                            preset: preset.clone(),
-                            hosts,
-                        })
-                        .await?;
-                    ensure_helper_ok(resp)?;
-                    self.flags
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .winws_active = true;
+                if self.is_test {
+                    return Err(DesktopError::InvalidInput(
+                        "ExternalPacketEngine requires elevated helper (unavailable in test mode)"
+                            .to_string(),
+                    ));
                 }
+                let hosts = collect_routing_domains(&current_cfg.routing);
+                let resp = self
+                    .send_elevated(HelperRequest::StartWinws {
+                        preset: preset.clone(),
+                        hosts,
+                    })
+                    .await?;
+                ensure_helper_ok(resp)?;
+                self.flags
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .winws_active = true;
             }
             _ => {
                 let was_winws = self
@@ -1914,6 +2126,15 @@ impl AppCoordinator {
                 }
             }
         }
+
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.dpi_strategy = strategy.clone();
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        self.bridge.swap_dpi(strategy.clone());
+        self.dns_router.update_dpi(strategy.clone());
 
         self.emit_route_state();
         Ok(strategy)
@@ -2043,11 +2264,12 @@ impl AppCoordinator {
 
             let cfg = self.snapshot_config();
             let domains = collect_routing_domains(&cfg.routing);
+            let dns_servers = ordered_dns_servers_for_helper(&cfg);
             let resp = self
                 .send_elevated(HelperRequest::StartSplitTun {
                     bridge_port: self.bridge.bound_port(),
                     domains,
-                    dns_servers: cfg.dns_servers,
+                    dns_servers,
                     routing: cfg.routing,
                     dpi: cfg.dpi_strategy,
                     allowed_exes: cfg.wintun_allowed_exes,
@@ -2314,10 +2536,11 @@ impl AppCoordinator {
         if enabled {
             let cfg = self.snapshot_config();
             let domains = collect_routing_domains(&cfg.routing);
+            let dns_servers = ordered_dns_servers_for_helper(&cfg);
             let resp = self
                 .send_elevated(HelperRequest::EnableSessionNrpt {
                     domains,
-                    dns_servers: cfg.dns_servers,
+                    dns_servers,
                     routing: cfg.routing,
                     dpi: cfg.dpi_strategy,
                 })
@@ -2513,7 +2736,7 @@ impl AppCoordinator {
     /// stops the local bridge listener, and halts the log event forwarder.
     pub async fn shutdown(&self) {
         let _ = self.log_forward_stop.send(true);
-        self.stop_xray_sidecar();
+        self.stop_xray_sidecar().await;
 
         let maybe_client = {
             let mut guard = self.elevated_client.lock().await;
@@ -2528,12 +2751,18 @@ impl AppCoordinator {
         self.bridge.shutdown();
     }
 
-    fn stop_xray_sidecar(&self) {
-        if let Ok(mut guard) = self.xray_slot.lock()
-            && let Some(mut sup) = guard.take()
-        {
-            sup.stop();
+    async fn replace_xray_sidecar(&self, new_xray: Option<XraySupervisor>) {
+        let old = {
+            let mut guard = self.xray_slot.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::replace(&mut *guard, new_xray)
+        };
+        if let Some(mut sup) = old {
+            let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
         }
+    }
+
+    async fn stop_xray_sidecar(&self) {
+        self.replace_xray_sidecar(None).await;
     }
 
     async fn send_elevated(&self, req: HelperRequest) -> Result<HelperResponse> {
@@ -2626,18 +2855,60 @@ impl AppCoordinator {
         Ok(Some(key))
     }
 
-    fn initial_upstream_for_config(cfg: &AppConfig, secrets: &SecretStore) -> UpstreamTarget {
+    async fn resolve_initial_upstream(
+        cfg: &AppConfig,
+        secrets: &Arc<SecretStore>,
+        paths: &AppPaths,
+        logger: &Arc<LogRingBuffer>,
+        is_test: bool,
+    ) -> (
+        UpstreamTarget,
+        DpiStrategy,
+        String,
+        Option<String>,
+        Option<XraySupervisor>,
+    ) {
+        let direct_fallback = || {
+            (
+                UpstreamTarget::Direct,
+                cfg.dpi_strategy.clone(),
+                "direct".to_string(),
+                fallback_direct_id(cfg),
+                None,
+            )
+        };
+
         let Some(active_id) = cfg.active_profile_id.as_deref() else {
-            return UpstreamTarget::Direct;
+            return direct_fallback();
         };
         let Some(profile) = cfg.profiles.iter().find(|p| p.id == active_id) else {
-            return UpstreamTarget::Direct;
+            logger.push(
+                LogLevel::Warn,
+                "Startup",
+                format!(
+                    "Persisted active profile `{active_id}` was not found; falling back to Direct + DPI Desync"
+                ),
+            );
+            return direct_fallback();
         };
+
         match &profile.kind {
-            ProfileKind::Direct | ProfileKind::PublicPool => UpstreamTarget::Direct,
-            ProfileKind::SmartDnsOnly => UpstreamTarget::SmartDnsDirect {
-                resolved_ips: Vec::new(),
-            },
+            ProfileKind::Direct => (
+                UpstreamTarget::Direct,
+                cfg.dpi_strategy.clone(),
+                "direct".to_string(),
+                Some(profile.id.clone()),
+                None,
+            ),
+            ProfileKind::SmartDnsOnly => (
+                UpstreamTarget::SmartDnsDirect {
+                    resolved_ips: Vec::new(),
+                },
+                cfg.dpi_strategy.clone(),
+                "smart-dns".to_string(),
+                Some(profile.id.clone()),
+                None,
+            ),
             ProfileKind::Http {
                 host,
                 port,
@@ -2647,7 +2918,8 @@ impl AppCoordinator {
                 let auth = load_secret_credentials(secrets, secret_ref.as_deref())
                     .ok()
                     .flatten();
-                if *tls {
+                let scheme = if *tls { "https" } else { "http" };
+                let up = if *tls {
                     UpstreamTarget::Https {
                         host: host.clone(),
                         port: *port,
@@ -2661,7 +2933,14 @@ impl AppCoordinator {
                         port: *port,
                         auth,
                     }
-                }
+                };
+                (
+                    up,
+                    DpiStrategy::Off,
+                    format!("{scheme}://{host}:{port}"),
+                    Some(profile.id.clone()),
+                    None,
+                )
             }
             ProfileKind::Socks {
                 version,
@@ -2672,17 +2951,145 @@ impl AppCoordinator {
                 let auth = load_secret_credentials(secrets, secret_ref.as_deref())
                     .ok()
                     .flatten();
-                build_socks_upstream(*version, host, *port, auth).1
+                let (scheme, up) = build_socks_upstream(*version, host, *port, auth);
+                (
+                    up,
+                    DpiStrategy::Off,
+                    format!("{scheme}://{host}:{port}"),
+                    Some(profile.id.clone()),
+                    None,
+                )
             }
-            ProfileKind::Xray { .. } => {
-                // Xray sidecar is started lazily on explicit activation or auto-route.
-                UpstreamTarget::Direct
+            ProfileKind::Xray {
+                raw_uri_secret_ref,
+                summary,
+                ..
+            } => {
+                if is_test {
+                    logger.push(
+                        LogLevel::Warn,
+                        "Startup",
+                        format!(
+                            "Skipping Xray startup for persisted profile `{}` in test mode; falling back to Direct + DPI Desync",
+                            profile.id
+                        ),
+                    );
+                    return direct_fallback();
+                }
+
+                let raw_uri = match secrets.get(raw_uri_secret_ref) {
+                    Ok(Some(uri)) => uri,
+                    Ok(None) => {
+                        logger.push(
+                            LogLevel::Warn,
+                            "Startup",
+                            format!(
+                                "Persisted Xray profile `{}` secret is missing; falling back to Direct + DPI Desync",
+                                profile.id
+                            ),
+                        );
+                        return direct_fallback();
+                    }
+                    Err(err) => {
+                        logger.push(
+                            LogLevel::Warn,
+                            "Startup",
+                            format!(
+                                "Failed to read secret for persisted Xray profile `{}` ({}); falling back to Direct + DPI Desync",
+                                profile.id,
+                                redact_secrets(&err.to_string())
+                            ),
+                        );
+                        return direct_fallback();
+                    }
+                };
+
+                let outbound = match parse_share_uri(&raw_uri) {
+                    Ok(o) => o,
+                    Err(err) => {
+                        logger.push(
+                            LogLevel::Warn,
+                            "Startup",
+                            format!(
+                                "Failed to parse persisted Xray profile `{}` ({}); falling back to Direct + DPI Desync",
+                                profile.id,
+                                redact_secrets(&err.to_string())
+                            ),
+                        );
+                        return direct_fallback();
+                    }
+                };
+
+                let xray_bin = paths.local_bin_dir().join("xray.exe");
+                let logger_clone = Arc::clone(logger);
+                let started = tokio::task::spawn_blocking(move || {
+                    XraySupervisor::start(&xray_bin, &outbound, false, Some(logger_clone))
+                })
+                .await;
+
+                match started {
+                    Ok(Ok(sup)) => {
+                        let socks_port = sup.socks_port();
+                        (
+                            UpstreamTarget::Xray { socks_port },
+                            DpiStrategy::Off,
+                            format!("xray://{}:{}", summary.host, summary.port),
+                            Some(profile.id.clone()),
+                            Some(sup),
+                        )
+                    }
+                    Ok(Err(err)) => {
+                        logger.push(
+                            LogLevel::Warn,
+                            "Startup",
+                            format!(
+                                "Could not start Xray for persisted profile `{}` ({}); falling back to Direct + DPI Desync",
+                                profile.id,
+                                redact_secrets(&err.to_string())
+                            ),
+                        );
+                        direct_fallback()
+                    }
+                    Err(err) => {
+                        logger.push(
+                            LogLevel::Warn,
+                            "Startup",
+                            format!(
+                                "Xray startup task failed for persisted profile `{}` ({err}); falling back to Direct + DPI Desync",
+                                profile.id
+                            ),
+                        );
+                        direct_fallback()
+                    }
+                }
+            }
+            ProfileKind::PublicPool => {
+                if !is_test {
+                    let cache = TunnelCache::load(&paths.tunnel_cache_file()).unwrap_or_default();
+                    if let Some(best) = cache.ranked_fresh(1800).into_iter().next()
+                        && let Ok((up, _, _, _)) = parse_proxy_uri_to_upstream(&best.uri)
+                    {
+                        return (
+                            up,
+                            DpiStrategy::Off,
+                            redact_secrets(&best.uri),
+                            Some(profile.id.clone()),
+                            None,
+                        );
+                    }
+                }
+                logger.push(
+                    LogLevel::Warn,
+                    "Startup",
+                    "Persisted PublicPool profile has no fresh cached tunnel on startup; falling back to Direct + DPI Desync",
+                );
+                direct_fallback()
             }
         }
     }
 
-    fn label_for_active_profile(cfg: &AppConfig) -> String {
-        let Some(active_id) = cfg.active_profile_id.as_deref() else {
+    fn label_for_profile_id(cfg: &AppConfig, profile_id: Option<&str>) -> String {
+        let Some(active_id) = profile_id else {
             return "direct".to_string();
         };
         let Some(profile) = cfg.profiles.iter().find(|p| p.id == active_id) else {
@@ -2974,21 +3381,96 @@ fn collect_routing_domains(routing: &RoutingConfig) -> Vec<String> {
     domains
 }
 
-fn derive_release_asset_name(latest_version: Option<&str>, asset_url: &str) -> String {
+/// Clones `cfg.dns_servers` with the entry matching `cfg.active_dns_id` moved to index `0`.
+///
+/// If the selected entry has `DnsRoutingScope::FallbackOnly`, the clone's scope is promoted to
+/// `DnsRoutingScope::GlobalAiDomains` so `elevated-helper`'s `DomainDnsRouter` routes AI domains
+/// via the user's selected server.
+pub fn ordered_dns_servers_for_helper(cfg: &AppConfig) -> Vec<DnsServerConfig> {
+    let mut servers = cfg.dns_servers.clone();
+    if let Some(active_id) = cfg.active_dns_id.as_deref()
+        && let Some(pos) = servers.iter().position(|s| s.id == active_id)
+    {
+        let mut selected = servers.remove(pos);
+        if selected.routing_scope == DnsRoutingScope::FallbackOnly {
+            selected.routing_scope = DnsRoutingScope::GlobalAiDomains;
+        }
+        servers.insert(0, selected);
+    }
+    servers
+}
+
+fn fallback_direct_id(cfg: &AppConfig) -> Option<String> {
+    cfg.profiles
+        .iter()
+        .find(|p| p.id == "direct" || matches!(p.kind, ProfileKind::Direct))
+        .map(|p| p.id.clone())
+}
+
+fn is_trusted_release_url(raw_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let path = parsed.path();
+    if host.eq_ignore_ascii_case("github.com") {
+        let prefix = format!("/{DEFAULT_GITHUB_REPO}/");
+        path.starts_with(&prefix)
+    } else if host.eq_ignore_ascii_case("api.github.com") {
+        let prefix = format!("/repos/{DEFAULT_GITHUB_REPO}/");
+        path.starts_with(&prefix)
+    } else {
+        false
+    }
+}
+
+fn is_test_loopback_url(raw_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    matches!(
+        parsed.host_str(),
+        Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+    )
+}
+
+fn derive_release_asset_name(
+    asset_name: Option<&str>,
+    latest_version: Option<&str>,
+    asset_url: &str,
+) -> String {
+    if let Some(name) = asset_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("..") && !s.contains('/') && !s.contains('\\'))
+    {
+        return name.to_string();
+    }
+    if let Some(seg) = asset_url
+        .split('?')
+        .next()
+        .and_then(|u| u.rsplit('/').next())
+        .filter(|s| {
+            let lower = s.to_ascii_lowercase();
+            (lower.ends_with(".zip") || lower.ends_with(".msi") || lower.ends_with(".exe"))
+                && !s.contains("..")
+        })
+    {
+        return seg.to_string();
+    }
     if let Some(ver) = latest_version.map(str::trim).filter(|s| !s.is_empty()) {
         let stripped = ver
             .strip_prefix('v')
             .or_else(|| ver.strip_prefix('V'))
             .unwrap_or(ver);
         return format!("AgentAIProxy-v{stripped}-windows-x64.zip");
-    }
-    if let Some(seg) = asset_url
-        .split('?')
-        .next()
-        .and_then(|u| u.rsplit('/').next())
-        .filter(|s| s.ends_with(".zip") && !s.contains(".."))
-    {
-        return seg.to_string();
     }
     "AgentAIProxy-windows-x64.zip".to_string()
 }
@@ -3236,12 +3718,5 @@ fn unix_millis_u64() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
-fn unix_now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }

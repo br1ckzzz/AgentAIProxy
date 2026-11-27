@@ -16,7 +16,7 @@
         "minWidth": 860,
         "minHeight": 620,
         "resizable": true,
-        "visible": true
+        "visible": false
       }
     ],
     "security": {

@@ -32,7 +32,7 @@ fn map_err(err: crate::DesktopError) -> String {
 
 #[tauri::command]
 pub async fn get_app_state(state: State<'_, Arc<AppCoordinator>>) -> CmdResult<AppStateSnapshot> {
-    Ok(state.get_app_state())
+    Ok(state.get_app_state().await)
 }
 
 #[tauri::command]
