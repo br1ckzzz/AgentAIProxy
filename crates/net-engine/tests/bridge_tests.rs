@@ -791,3 +791,85 @@ async fn plain_http_forwarding_socks4_socks5_credentials_redaction_and_tls_diale
     .await;
     assert_eq!(default_port_report.results.len(), 5);
 }
+
+#[tokio::test]
+async fn connect_sidecar_header_routes_pinned_github_hosts_via_proxy_only() {
+    let echo_port = spawn_echo_server().await;
+    let socks_hits = Arc::new(AtomicUsize::new(0));
+    let socks_port = spawn_mock_socks5_server(echo_port, socks_hits.clone()).await;
+
+    let routing = Arc::new(RwLock::new(RoutingConfig::default()));
+    let bridge = LocalProxyBridge::start(
+        0,
+        None,
+        UpstreamTarget::Socks5h {
+            host: "127.0.0.1".to_string(),
+            port: socks_port,
+            auth: None,
+        },
+        routing,
+        DpiStrategy::Off,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let bridge_port = bridge.bound_port();
+
+    // Pinned sidecar host WITH `x-agentaiproxy-sidecar: 1` promotes Direct -> Proxy.
+    let mut conn = TcpStream::connect(("127.0.0.1", bridge_port))
+        .await
+        .unwrap();
+    conn.write_all(
+        format!(
+            "CONNECT objects.githubusercontent.com:{echo_port} HTTP/1.1\r\n\
+             Host: objects.githubusercontent.com:{echo_port}\r\n\
+             X-AgentAIProxy-Sidecar: 1\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        conn.read_exact(&mut b).await.unwrap();
+        head.push(b[0]);
+    }
+    assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"));
+    conn.write_all(b"sidecar-ok").await.unwrap();
+    let mut echo = [0u8; 10];
+    conn.read_exact(&mut echo).await.unwrap();
+    assert_eq!(&echo, b"sidecar-ok");
+    assert_eq!(socks_hits.load(Ordering::SeqCst), 1);
+    drop(conn);
+
+    // Arbitrary non-sidecar host WITH the same header MUST stay Direct (never routed through proxy).
+    let mut bypass = TcpStream::connect(("127.0.0.1", bridge_port))
+        .await
+        .unwrap();
+    bypass
+        .write_all(
+            format!(
+                "CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{echo_port}\r\n\
+                 X-AgentAIProxy-Sidecar: 1\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    head.clear();
+    while !head.ends_with(b"\r\n\r\n") {
+        bypass.read_exact(&mut b).await.unwrap();
+        head.push(b[0]);
+    }
+    assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"));
+    assert_eq!(
+        socks_hits.load(Ordering::SeqCst),
+        1,
+        "arbitrary host with sidecar header must stay direct"
+    );
+
+    bridge.shutdown();
+}

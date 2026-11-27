@@ -240,6 +240,9 @@ fn app_paths_and_redacting_tracing_layer_work() {
     let layer = RedactingLogLayer::new(ring.clone(), Some(paths.logs_dir()));
     let subscriber = tracing_subscriber::registry().with(layer);
     tracing::subscriber::with_default(subscriber, || {
+        tracing::trace!(target: "h2::codec", "noisy trace frame");
+        tracing::debug!(target: "hyper_util::client", "noisy debug pool message");
+        tracing::warn!(target: "rustls::conn", "tls warning still kept");
         tracing::info!(
             subsystem = "Proxy",
             "connecting http://user:topsecret@1.2.3.4:8080"
@@ -247,9 +250,10 @@ fn app_paths_and_redacting_tracing_layer_work() {
     });
 
     let snap = ring.snapshot();
-    assert_eq!(snap.len(), 1);
-    assert_eq!(snap[0].subsystem, "Proxy");
-    assert!(!snap[0].message.contains("topsecret"));
+    assert_eq!(snap.len(), 2);
+    assert_eq!(snap[0].level, LogLevel::Warn);
+    assert_eq!(snap[1].subsystem, "Proxy");
+    assert!(!snap[1].message.contains("topsecret"));
     assert!(
         std::fs::read_dir(paths.logs_dir()).unwrap().any(|e| e
             .unwrap()

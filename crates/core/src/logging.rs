@@ -213,6 +213,17 @@ impl RedactingLogLayer {
 }
 
 impl<S: Subscriber> Layer<S> for RedactingLogLayer {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>, _ctx: Context<'_, S>) -> bool {
+        if metadata.target().starts_with("agent_ai_proxy") {
+            matches!(
+                *metadata.level(),
+                Level::ERROR | Level::WARN | Level::INFO | Level::DEBUG
+            )
+        } else {
+            matches!(*metadata.level(), Level::ERROR | Level::WARN | Level::INFO)
+        }
+    }
+
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let mut visitor = FieldVisitor::default();
         event.record(&mut visitor);

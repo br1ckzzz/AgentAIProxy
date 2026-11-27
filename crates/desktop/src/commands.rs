@@ -120,6 +120,32 @@ pub async fn remove_custom_app(
 }
 
 #[tauri::command]
+pub async fn update_app_paths(
+    state: State<'_, Arc<AppCoordinator>>,
+    app_id: String,
+    exe_path: Option<String>,
+    config_path: Option<String>,
+    reset: Option<bool>,
+) -> CmdResult<AppEntry> {
+    state
+        .update_app_paths(&app_id, exe_path, config_path, reset.unwrap_or(false))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn pick_file(
+    window: tauri::WebviewWindow,
+    filter_kind: Option<String>,
+    initial_path: Option<String>,
+) -> CmdResult<Option<String>> {
+    let owner_hwnd = window.hwnd().ok().map(|h| h.0 as isize);
+    AppCoordinator::pick_file_cmd(filter_kind, initial_path, owner_hwnd)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn launch_app(state: State<'_, Arc<AppCoordinator>>, app_id: String) -> CmdResult<u32> {
     state.launch_app(&app_id).await.map_err(map_err)
 }

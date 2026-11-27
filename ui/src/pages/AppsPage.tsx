@@ -1,13 +1,15 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   addCustomApp,
   launchApp,
+  pickFile,
   recoverInternet,
   removeCustomApp,
   rollbackApp,
   runServiceDiagnostics,
   setBlockUpdaters,
   setupApp,
+  updateAppPaths,
   verifyRepairApp,
 } from "../api/tauri";
 import { RouteBanner } from "../components/RouteBanner";
@@ -105,6 +107,10 @@ export function AppsPage({
   const [customConfigPath, setCustomConfigPath] = useState("");
   const [customIsCli, setCustomIsCli] = useState(false);
 
+  // Editable path state for the currently selected app
+  const [editExePath, setEditExePath] = useState("");
+  const [editConfigPath, setEditConfigPath] = useState("");
+
   // Internet recovery preview/confirm modal state
   const [recoveryPreview, setRecoveryPreview] = useState<RecoveryReport | null>(null);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
@@ -129,6 +135,125 @@ export function AppsPage({
     }
     return filteredApps[0] ?? apps[0] ?? null;
   }, [apps, filteredApps, selectedId]);
+
+  useEffect(() => {
+    setEditExePath(selectedApp?.exe_path ?? "");
+    setEditConfigPath(selectedApp?.config_path ?? "");
+  }, [selectedApp?.id, selectedApp?.exe_path, selectedApp?.config_path]);
+
+  useEffect(() => {
+    setLastReportText(null);
+    setLastProbe(null);
+  }, [selectedApp?.id]);
+
+  const showConfigPathField = Boolean(
+    selectedApp &&
+      !selectedApp.is_cli &&
+      selectedApp.id !== "antigravity-manager" &&
+      selectedApp.family !== "git",
+  );
+
+  const pathsDirty = Boolean(
+    selectedApp &&
+      (editExePath !== (selectedApp.exe_path ?? "") ||
+        (showConfigPathField && editConfigPath !== (selectedApp.config_path ?? ""))),
+  );
+
+  const savePathsForTarget = async (target: AppEntry, nextExeRaw: string, nextCfgRaw: string) => {
+    const nextExe = nextExeRaw.trim();
+    const nextCfg = showConfigPathField ? nextCfgRaw.trim() : "";
+    if (target.configured) {
+      onNotify("warn", "Чтобы изменить пути, сначала нажмите «Отменить настройку».");
+      return;
+    }
+    if (target.custom && !nextExe) {
+      onNotify("warn", "Для пользовательского приложения путь к исполняемому файлу не может быть пустым.");
+      return;
+    }
+    const updated = await updateAppPaths({
+      appId: target.id,
+      exePath: nextExe || null,
+      configPath: nextCfg || null,
+      reset: false,
+    });
+    await onScanApps();
+    setEditExePath(updated.exe_path ?? "");
+    setEditConfigPath(updated.config_path ?? "");
+    onNotify("success", `Пути для «${updated.display_name}» сохранены.`);
+  };
+
+  const handleSaveSelectedPaths = async () => {
+    if (!selectedApp) return;
+    await runSelectedAction("save_paths", async () => {
+      await savePathsForTarget(selectedApp, editExePath, editConfigPath);
+    });
+  };
+
+  const handleResetSelectedPaths = async () => {
+    if (!selectedApp || selectedApp.custom) return;
+    if (selectedApp.configured) {
+      onNotify("warn", "Чтобы сбросить пути на автопоиск, сначала нажмите «Отменить настройку».");
+      return;
+    }
+    const targetId = selectedApp.id;
+    await runSelectedAction("reset_paths", async () => {
+      const updated = await updateAppPaths({
+        appId: targetId,
+        reset: true,
+      });
+      await onScanApps();
+      setEditExePath(updated.exe_path ?? "");
+      setEditConfigPath(updated.config_path ?? "");
+      onNotify("info", `Пути для «${updated.display_name}» сброшены на автопоиск.`);
+    });
+  };
+
+  const handleBrowseSelected = async (kind: "exe" | "config") => {
+    if (!selectedApp) return;
+    if (selectedApp.configured) {
+      onNotify("warn", "Чтобы изменить пути, сначала нажмите «Отменить настройку».");
+      return;
+    }
+    const target = selectedApp;
+    const prevExe = editExePath;
+    const prevCfg = editConfigPath;
+    await runSelectedAction("browse", async () => {
+      const current = kind === "exe" ? prevExe.trim() : prevCfg.trim();
+      const picked = await pickFile(kind, current || undefined);
+      if (!picked) return;
+      if (kind === "exe") {
+        setEditExePath(picked);
+        await savePathsForTarget(target, picked, prevCfg);
+      } else {
+        setEditConfigPath(picked);
+        await savePathsForTarget(target, prevExe, picked);
+      }
+    });
+  };
+
+  const handleBrowseCustom = async (kind: "exe" | "config") => {
+    setBusyAction("browse_custom");
+    try {
+      const current = kind === "exe" ? customExePath.trim() : customConfigPath.trim();
+      const picked = await pickFile(kind, current || undefined);
+      if (!picked) return;
+      if (kind === "exe") {
+        setCustomExePath(picked);
+        if (!customName.trim()) {
+          const baseName = picked.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") ?? "";
+          if (baseName) {
+            setCustomName(baseName);
+          }
+        }
+      } else {
+        setCustomConfigPath(picked);
+      }
+    } catch (err) {
+      onNotify("error", `Не удалось открыть проводник: ${String(err)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   const handleOpenRecoveryPreview = async () => {
     setRecoveryBusy(true);
@@ -302,10 +427,10 @@ export function AppsPage({
                     role="option"
                     aria-selected={isSelected}
                     className={`app-row${isSelected ? " selected" : ""}`}
+                    disabled={busyAction !== null}
                     onClick={() => {
+                      if (busyAction !== null) return;
                       setSelectedId(app.id);
-                      setLastReportText(null);
-                      setLastProbe(null);
                     }}
                   >
                     <div className="app-avatar" aria-hidden="true">
@@ -505,16 +630,76 @@ export function AppsPage({
                 </label>
 
                 <div className="field">
-                  <label>Исполняемый файл</label>
-                  <div className="inline-alert mono">
-                    {selectedApp.exe_path || "Не обнаружен на диске"}
+                  <label htmlFor="selected-app-exe">Исполняемый файл</label>
+                  <div className="input-with-btn">
+                    <input
+                      id="selected-app-exe"
+                      className="input mono"
+                      disabled={busyAction !== null || selectedApp.configured}
+                      placeholder="Не обнаружен на диске — вставьте путь или нажмите «Обзор…»"
+                      value={editExePath}
+                      onChange={(e) => setEditExePath(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busyAction !== null || selectedApp.configured}
+                      onClick={() => void handleBrowseSelected("exe")}
+                    >
+                      Обзор…
+                    </button>
                   </div>
                 </div>
 
-                {selectedApp.config_path && (
+                {showConfigPathField && (
                   <div className="field">
-                    <label>Файл настроек</label>
-                    <div className="inline-alert mono">{selectedApp.config_path}</div>
+                    <label htmlFor="selected-app-cfg">Файл настроек (опционально)</label>
+                    <div className="input-with-btn">
+                      <input
+                        id="selected-app-cfg"
+                        className="input mono"
+                        disabled={busyAction !== null || selectedApp.configured}
+                        placeholder="Например, C:\Users\...\settings.json"
+                        value={editConfigPath}
+                        onChange={(e) => setEditConfigPath(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={busyAction !== null || selectedApp.configured}
+                        onClick={() => void handleBrowseSelected("config")}
+                      >
+                        Обзор…
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="toolbar-group">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={busyAction !== null || selectedApp.configured || !pathsDirty}
+                    onClick={() => void handleSaveSelectedPaths()}
+                  >
+                    {busyAction === "save_paths" ? "Сохранение…" : "Сохранить пути"}
+                  </button>
+                  {!selectedApp.custom && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busyAction !== null || selectedApp.configured}
+                      onClick={() => void handleResetSelectedPaths()}
+                    >
+                      {busyAction === "reset_paths" ? "Сброс…" : "Автопоиск"}
+                    </button>
+                  )}
+                </div>
+
+                {selectedApp.configured && (
+                  <div className="inline-alert">
+                    Чтобы изменить пути или сбросить их на автопоиск, сначала нажмите «Отменить
+                    настройку».
                   </div>
                 )}
 
@@ -571,7 +756,7 @@ export function AppsPage({
           aria-modal="true"
           aria-label="Добавить приложение"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setAddModalOpen(false);
+            if (e.target === e.currentTarget && busyAction === null) setAddModalOpen(false);
           }}
         >
           <div className="modal">
@@ -580,6 +765,7 @@ export function AppsPage({
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
+                disabled={busyAction !== null}
                 onClick={() => setAddModalOpen(false)}
               >
                 ✕
@@ -617,24 +803,44 @@ export function AppsPage({
 
             <div className="field">
               <label htmlFor="custom-app-exe">Путь к исполняемому файлу (.exe / .cmd)</label>
-              <input
-                id="custom-app-exe"
-                className="input mono"
-                placeholder="C:\Path\To\App.exe"
-                value={customExePath}
-                onChange={(e) => setCustomExePath(e.target.value)}
-              />
+              <div className="input-with-btn">
+                <input
+                  id="custom-app-exe"
+                  className="input mono"
+                  placeholder="C:\Path\To\App.exe"
+                  value={customExePath}
+                  onChange={(e) => setCustomExePath(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleBrowseCustom("exe")}
+                >
+                  Обзор…
+                </button>
+              </div>
             </div>
 
             <div className="field">
               <label htmlFor="custom-app-cfg">Путь к файлу конфигурации (опционально)</label>
-              <input
-                id="custom-app-cfg"
-                className="input mono"
-                placeholder="C:\Users\...\settings.json"
-                value={customConfigPath}
-                onChange={(e) => setCustomConfigPath(e.target.value)}
-              />
+              <div className="input-with-btn">
+                <input
+                  id="custom-app-cfg"
+                  className="input mono"
+                  placeholder="C:\Users\...\settings.json"
+                  value={customConfigPath}
+                  onChange={(e) => setCustomConfigPath(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleBrowseCustom("config")}
+                >
+                  Обзор…
+                </button>
+              </div>
             </div>
 
             <label className="checkbox-row">
@@ -658,6 +864,7 @@ export function AppsPage({
               <button
                 type="button"
                 className="btn btn-ghost"
+                disabled={busyAction !== null}
                 onClick={() => setAddModalOpen(false)}
               >
                 Отмена

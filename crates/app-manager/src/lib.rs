@@ -32,7 +32,10 @@ pub use launcher::{
     uses_chromium_proxy_flag,
 };
 pub use recovery::{RecoveryOptions, RecoveryReport, recover_internet};
-pub use scanner::scan_installed_apps;
+pub use scanner::{
+    AppPathOverride, apply_app_overrides, load_app_overrides_file, load_custom_apps_file,
+    scan_installed_apps,
+};
 pub use updater::{
     DEFAULT_GITHUB_REPO, UpdateStatus, check_github_release, check_github_release_with_base,
     download_and_verify_release, is_newer_version, lookup_checksum,
@@ -165,7 +168,7 @@ pub(crate) fn write_atomic_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Validates an `app.id` so it cannot escape a backup directory.
-pub(crate) fn validate_app_id(id: &str) -> Result<&str> {
+pub fn validate_app_id(id: &str) -> Result<&str> {
     let trimmed = id.trim();
     if trimmed.is_empty()
         || trimmed.len() > 128

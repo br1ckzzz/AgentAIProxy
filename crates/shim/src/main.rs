@@ -11,7 +11,10 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use agent_ai_proxy_app_manager::{AppEntry, launch_with_options, scan_installed_apps};
+use agent_ai_proxy_app_manager::{
+    AppEntry, apply_app_overrides, launch_with_options, load_app_overrides_file,
+    load_custom_apps_file, scan_installed_apps,
+};
 use agent_ai_proxy_core::{AppPaths, ConfigStore};
 
 const DEFAULT_BRIDGE_PORT: u16 = 18080;
@@ -130,17 +133,21 @@ fn run_launch(app_id: &str, forwarded_args: &[String]) -> Result<i32, String> {
     let install_dir = resolve_install_dir(&paths.install_path_file());
     ensure_bridge_running(bridge_port, install_dir.as_deref());
 
-    let custom_apps = load_custom_apps(&paths.config_dir.join("custom-apps.json"));
-    let apps = scan_installed_apps(&custom_apps);
-    let app = apps
-        .into_iter()
-        .find(|entry| entry.id.eq_ignore_ascii_case(app_id))
-        .ok_or_else(|| format!("application `{app_id}` is not registered or installed"))?;
+    let app = resolve_launch_app_entry(&paths.config_dir, app_id)?;
 
     let outcome = launch_with_options(&app, bridge_port, forwarded_args, app.is_cli)
         .map_err(|e| format!("failed to launch `{app_id}`: {e}"))?;
 
     Ok(outcome.exit_code.unwrap_or(0))
+}
+
+fn resolve_launch_app_entry(config_dir: &Path, app_id: &str) -> Result<AppEntry, String> {
+    let custom_apps = load_custom_apps_file(&config_dir.join("custom-apps.json"));
+    let overrides = load_app_overrides_file(&config_dir.join("app-overrides.json"));
+    let apps = apply_app_overrides(scan_installed_apps(&custom_apps), &overrides);
+    apps.into_iter()
+        .find(|entry| entry.id.eq_ignore_ascii_case(app_id))
+        .ok_or_else(|| format!("application `{app_id}` is not registered or installed"))
 }
 
 fn resolve_bridge_port(config_dir: &Path) -> u16 {
@@ -172,13 +179,6 @@ fn resolve_install_dir(install_path_file: &Path) -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(PathBuf::from))
-}
-
-fn load_custom_apps(path: &Path) -> Vec<AppEntry> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<Vec<AppEntry>>(&raw).unwrap_or_default()
 }
 
 fn is_bridge_listening(port: u16) -> bool {
@@ -478,5 +478,30 @@ mod tests {
         assert_eq!(map_child_exit_code(-1073741510), 1);
         assert_eq!(map_child_exit_code(256), 1);
         assert_eq!(map_child_exit_code(i32::MIN), 1);
+    }
+
+    #[test]
+    fn resolve_launch_app_entry_applies_app_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let override_exe = tmp.path().join("CustomAg").join("Antigravity.exe");
+        std::fs::create_dir_all(override_exe.parent().unwrap()).unwrap();
+        std::fs::write(&override_exe, b"exe").unwrap();
+
+        let overrides = vec![agent_ai_proxy_app_manager::AppPathOverride {
+            id: "google-antigravity".to_string(),
+            exe_path: Some(override_exe.clone()),
+            config_path: None,
+            clear_exe: false,
+            clear_config: false,
+        }];
+        std::fs::write(
+            tmp.path().join("app-overrides.json"),
+            serde_json::to_vec_pretty(&overrides).unwrap(),
+        )
+        .unwrap();
+
+        let resolved = resolve_launch_app_entry(tmp.path(), "google-antigravity").unwrap();
+        assert!(resolved.installed);
+        assert_eq!(resolved.exe_path.as_deref(), Some(override_exe.as_path()));
     }
 }

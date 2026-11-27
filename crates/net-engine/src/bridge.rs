@@ -302,8 +302,9 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
         };
         let mut action = state.classify(&dest_host);
         if action == RouteAction::Direct
-            && has_geo_probe_header(&header_lines)
-            && is_geo_probe_host(&dest_host)
+            && ((has_geo_probe_header(&header_lines) && is_geo_probe_host(&dest_host))
+                || (has_sidecar_fetch_header(&header_lines)
+                    && is_pinned_sidecar_download_host(&dest_host)))
         {
             action = RouteAction::Proxy;
         }
@@ -704,4 +705,27 @@ fn has_geo_probe_header(headers: &[&str]) -> bool {
 fn is_geo_probe_host(host: &str) -> bool {
     let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
     lower == "www.cloudflare.com" || lower == "ipinfo.io"
+}
+
+fn has_sidecar_fetch_header(headers: &[&str]) -> bool {
+    headers.iter().any(|line| {
+        if let Some((name, val)) = line.split_once(':') {
+            name.trim().eq_ignore_ascii_case("x-agentaiproxy-sidecar") && val.trim() == "1"
+        } else {
+            false
+        }
+    })
+}
+
+fn is_pinned_sidecar_download_host(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+            | "www.wintun.net"
+            | "wintun.net"
+    )
 }

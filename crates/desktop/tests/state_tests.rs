@@ -616,3 +616,163 @@ fn trusted_release_url_rejects_custom_port_and_userinfo_and_asset_name_derivatio
         "AgentAIProxy-windows-x64.zip"
     );
 }
+
+#[tokio::test]
+async fn update_app_paths_persists_overrides_and_resets_cleanly() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        // Unknown app_id must fail without writing `app-overrides.json`.
+        let unknown_err = coord
+            .update_app_paths("nonexistent-app-id", None, None, true)
+            .await
+            .expect_err("unknown app_id must fail");
+        assert!(unknown_err.to_string().contains("not found"));
+        assert!(!tmp.path().join("config").join("app-overrides.json").exists());
+
+        let fake_exe = tmp.path().join("MyAntigravity").join("Antigravity.exe");
+        let fake_cfg = tmp.path().join("MyAntigravity").join("settings.json");
+        std::fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
+        std::fs::write(&fake_exe, b"exe").unwrap();
+        std::fs::write(&fake_cfg, b"{}").unwrap();
+
+        let updated = coord
+            .update_app_paths(
+                "google-antigravity",
+                Some(fake_exe.to_string_lossy().into_owned()),
+                Some(fake_cfg.to_string_lossy().into_owned()),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(updated.installed);
+        assert_eq!(updated.exe_path.as_deref(), Some(fake_exe.as_path()));
+        assert_eq!(updated.config_path.as_deref(), Some(fake_cfg.as_path()));
+
+        // Validation rejects relative paths, quotes, missing exe, and directories.
+        assert!(
+            coord
+                .update_app_paths(
+                    "google-antigravity",
+                    Some("relative\\Antigravity.exe".to_string()),
+                    None,
+                    false
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            coord
+                .update_app_paths(
+                    "google-antigravity",
+                    Some(format!("\"{}\"", fake_exe.display())),
+                    None,
+                    false
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            coord
+                .update_app_paths(
+                    "google-antigravity",
+                    Some(tmp.path().join("MyAntigravity").to_string_lossy().into_owned()),
+                    None,
+                    false
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            coord
+                .update_app_paths(
+                    "google-antigravity",
+                    Some(tmp.path().join("missing.exe").to_string_lossy().into_owned()),
+                    None,
+                    false
+                )
+                .await
+                .is_err()
+        );
+
+        // Reload via scan_apps() confirms override is persisted
+        let scanned = coord.scan_apps().await.unwrap();
+        let ag = scanned
+            .iter()
+            .find(|a| a.id == "google-antigravity")
+            .unwrap();
+        assert!(ag.installed);
+        assert_eq!(ag.exe_path.as_deref(), Some(fake_exe.as_path()));
+
+        // Clearing only config_path removes config_path while keeping exe_path
+        let cleared_cfg = coord
+            .update_app_paths(
+                "google-antigravity",
+                Some(fake_exe.to_string_lossy().into_owned()),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared_cfg.exe_path.as_deref(), Some(fake_exe.as_path()));
+        assert_eq!(cleared_cfg.config_path, None);
+
+        // Setup on a custom app with backup, then verify update_app_paths refuses edits until rolled back
+        let custom_exe = tmp.path().join("MyCustom").join("tool.exe");
+        let custom_cfg = tmp.path().join("MyCustom").join("settings.json");
+        std::fs::create_dir_all(custom_exe.parent().unwrap()).unwrap();
+        std::fs::write(&custom_exe, b"exe").unwrap();
+        std::fs::write(&custom_cfg, b"{}").unwrap();
+        let custom_app = coord
+            .add_custom_app(CustomAppInput {
+                id: Some("custom-lock-test".to_string()),
+                display_name: "Custom Lock Test".to_string(),
+                family: None,
+                exe_path: custom_exe.to_string_lossy().into_owned(),
+                config_path: Some(custom_cfg.to_string_lossy().into_owned()),
+                is_cli: false,
+            })
+            .unwrap();
+        coord.setup_app_cmd(&custom_app.id).await.unwrap();
+        let locked_err = coord
+            .update_app_paths(
+                &custom_app.id,
+                Some(custom_exe.to_string_lossy().into_owned()),
+                None,
+                false,
+            )
+            .await
+            .expect_err("configured app must reject path modification until rolled back");
+        assert!(locked_err.to_string().contains("configured"));
+        coord.rollback_app_cmd(&custom_app.id).await.unwrap();
+
+        // Reset restores automatic scan without error
+        let _reset = coord
+            .update_app_paths("google-antigravity", None, None, true)
+            .await
+            .unwrap();
+
+        // Missing xray binary in test mode still fails cleanly without hitting external network
+        let xray_id = coord
+            .import_uri(
+                "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=reality&sni=www.microsoft.com&pbk=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE&type=xhttp#XhttpTest",
+            )
+            .await
+            .unwrap();
+        let act_err = coord
+            .activate_profile(&xray_id)
+            .await
+            .expect_err("missing xray binary should error in offline test mode");
+        assert!(
+            act_err.to_string().contains("xray.exe"),
+            "unexpected error: {act_err}"
+        );
+
+        coord.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}

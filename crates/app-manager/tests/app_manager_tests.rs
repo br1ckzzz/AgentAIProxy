@@ -557,5 +557,114 @@ fn scanner_skips_own_shims_directory_in_path() {
     assert!(codex_only.exe_path.is_none());
 }
 
+#[test]
+fn scanner_distinguishes_google_antigravity_antigravity_ide_and_manager_and_applies_overrides() {
+    use agent_ai_proxy_app_manager::{AppPathOverride, apply_app_overrides};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path().join("LocalAppData");
+    let appdata = tmp.path().join("AppData");
+
+    let ag_exe = local
+        .join("Programs")
+        .join("antigravity")
+        .join("Antigravity.exe");
+    let ag_cfg = appdata
+        .join("Antigravity")
+        .join("User")
+        .join("settings.json");
+    let ide_exe = local
+        .join("Programs")
+        .join("Antigravity IDE")
+        .join("Antigravity IDE.exe");
+    let ide_cfg = appdata
+        .join("Antigravity IDE")
+        .join("User")
+        .join("settings.json");
+    let mgr_exe = local
+        .join("antigravity_manager")
+        .join("antigravity-manager.exe");
+
+    for f in [&ag_exe, &ag_cfg, &ide_exe, &ide_cfg, &mgr_exe] {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, b"stub").unwrap();
+    }
+
+    let roots = ScanRoots {
+        appdata: Some(appdata),
+        local_appdata: Some(local),
+        ..ScanRoots::default()
+    };
+    let scanned = scan_installed_apps_in(&roots, &[], false);
+
+    let ag = scanned
+        .iter()
+        .find(|a| a.id == "google-antigravity")
+        .unwrap();
+    assert!(ag.installed);
+    assert_eq!(ag.exe_path.as_deref(), Some(ag_exe.as_path()));
+    assert_eq!(ag.config_path.as_deref(), Some(ag_cfg.as_path()));
+
+    let ide = scanned.iter().find(|a| a.id == "antigravity-ide").unwrap();
+    assert!(ide.installed);
+    assert_eq!(ide.exe_path.as_deref(), Some(ide_exe.as_path()));
+    assert_eq!(ide.config_path.as_deref(), Some(ide_cfg.as_path()));
+
+    let mgr = scanned
+        .iter()
+        .find(|a| a.id == "antigravity-manager")
+        .unwrap();
+    assert!(mgr.installed);
+    assert_eq!(mgr.exe_path.as_deref(), Some(mgr_exe.as_path()));
+
+    // Overriding an unfound app marks it installed once the chosen exe exists on disk.
+    let custom_cursor_exe = tmp.path().join("PortableCursor").join("Cursor.exe");
+    let custom_cursor_cfg = tmp.path().join("PortableCursor").join("settings.json");
+    std::fs::create_dir_all(custom_cursor_exe.parent().unwrap()).unwrap();
+    std::fs::write(&custom_cursor_exe, b"exe").unwrap();
+    std::fs::write(&custom_cursor_cfg, b"{}").unwrap();
+
+    let overridden = apply_app_overrides(
+        scanned,
+        &[
+            AppPathOverride {
+                id: "cursor".to_string(),
+                exe_path: Some(custom_cursor_exe.clone()),
+                config_path: Some(custom_cursor_cfg.clone()),
+                clear_exe: false,
+                clear_config: false,
+            },
+            AppPathOverride {
+                id: "antigravity-ide".to_string(),
+                exe_path: Some(ide_exe.clone()),
+                config_path: None,
+                clear_exe: false,
+                clear_config: true,
+            },
+        ],
+    );
+    let cursor = overridden.iter().find(|a| a.id == "cursor").unwrap();
+    assert!(cursor.installed);
+    assert_eq!(
+        cursor.exe_path.as_deref(),
+        Some(custom_cursor_exe.as_path())
+    );
+    assert_eq!(
+        cursor.config_path.as_deref(),
+        Some(custom_cursor_cfg.as_path())
+    );
+
+    let ide_cleared = overridden
+        .iter()
+        .find(|a| a.id == "antigravity-ide")
+        .unwrap();
+    assert!(ide_cleared.installed);
+    assert_eq!(ide_cleared.exe_path.as_deref(), Some(ide_exe.as_path()));
+    assert_eq!(
+        ide_cleared.config_path, None,
+        "clear_config must clear auto-detected config_path"
+    );
+}
+
 #[allow(dead_code)]
 fn _unused(_p: PathBuf) {}

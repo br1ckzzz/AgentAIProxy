@@ -485,6 +485,11 @@ export function ConnectionPage({
     }
   };
 
+  const XRAY_KIND_LABELS = new Set(["vless", "vmess", "trojan", "ss", "shadowsocks"]);
+  const xraySidecar = state.sidecars.find((s) => s.kind === "xray");
+  const xrayReady = Boolean(xraySidecar?.installed && xraySidecar?.verified);
+  const hasXrayProfile = profiles.some((p) => XRAY_KIND_LABELS.has(p.kind_label.toLowerCase()));
+
   return (
     <div className="page-scroll">
       {/* Section 1: Private & Xray Profiles */}
@@ -535,10 +540,29 @@ export function ConnectionPage({
           </div>
         </div>
 
+        {hasXrayProfile && !xrayReady && (
+          <div className="inline-alert warn toolbar">
+            <span>
+              Для запуска VLESS / VMess / Trojan / Shadowsocks нужен{" "}
+              <span className="mono">xray.exe</span>: при нажатии «Активировать» он загрузится и
+              проверится по SHA-256 автоматически, либо скачайте его заранее.
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={busyKey !== null}
+              onClick={() => void handleDownloadSidecar("xray")}
+            >
+              {busyKey === "sidecar_xray" ? "Загрузка xray.exe…" : "Скачать xray.exe"}
+            </button>
+          </div>
+        )}
+
         <div className="profile-grid">
           {profiles.map((p) => {
             const isBuiltin =
               p.id === "public-pool" || p.id === "smart-dns-only" || p.id === "direct";
+            const isXrayKind = XRAY_KIND_LABELS.has(p.kind_label.toLowerCase());
             return (
               <div key={p.id} className={`profile-card${p.active ? " active" : ""}`}>
                 <div className="toolbar">
@@ -581,7 +605,13 @@ export function ConnectionPage({
                       }
                     }}
                   >
-                    {p.active ? "Выбран" : "Активировать"}
+                    {p.active
+                      ? "Выбран"
+                      : busyKey === `act_${p.id}`
+                        ? isXrayKind && !xrayReady
+                          ? "Загрузка Xray…"
+                          : "Активация…"
+                        : "Активировать"}
                   </button>
                   {!isBuiltin && (
                     <>

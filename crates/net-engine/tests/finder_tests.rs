@@ -674,6 +674,9 @@ async fn spawn_mock_socks5_relay(expected_host: &'static str, expected_port: u16
                 } else if head[3] == 0x01 {
                     let mut b = [0u8; 4];
                     let _ = client.read_exact(&mut b).await;
+                } else if head[3] == 0x04 {
+                    let mut b = [0u8; 16];
+                    let _ = client.read_exact(&mut b).await;
                 }
                 let mut port_buf = [0u8; 2];
                 if client.read_exact(&mut port_buf).await.is_err() {
@@ -701,9 +704,10 @@ async fn tunnel_finder_3_stage_pipeline_filters_handshakes_geo_and_reuses_cache(
     let dead_port = dead_listener.local_addr().unwrap().port();
     drop(dead_listener);
 
-    let alive_uri = format!("socks5://127.0.0.1:{alive_socks_port}");
-    let blocked_uri = format!("socks5://127.0.0.1:{blocked_socks_port}");
-    let dead_uri = format!("socks5://127.0.0.1:{dead_port}");
+    // Use `socks5h://` so Stage 2 sends domain ATYP `0x03` offline instead of hitting host OS DNS/NRPT.
+    let alive_uri = format!("socks5h://127.0.0.1:{alive_socks_port}");
+    let blocked_uri = format!("socks5h://127.0.0.1:{blocked_socks_port}");
+    let dead_uri = format!("socks5h://127.0.0.1:{dead_port}");
 
     let mut cache = TunnelCache::new();
     let stages = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1122,8 +1126,8 @@ async fn tunnel_finder_evicts_dead_cached_tunnels_and_scan_fresh_fetches_sources
     // Put a fresh cached tunnel in cache and prove `scan_fresh_with_verifier` skips Stage 0 and hits feed.
     let alive_socks = spawn_mock_socks5_relay("api.openai.com", 443).await;
     cache.upsert(vec![VerifiedTunnel {
-        uri: format!("socks5://127.0.0.1:{alive_socks}"),
-        protocol: "socks5".to_string(),
+        uri: format!("socks5h://127.0.0.1:{alive_socks}"),
+        protocol: "socks5h".to_string(),
         latency_ms: 12,
         country: Some("DE".to_string()),
         verified_at_unix: now,

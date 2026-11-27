@@ -7,6 +7,7 @@
 //! application lifecycle/diagnostics/updater, system tray, and single-instance mutex.
 
 pub mod commands;
+pub mod file_dialog;
 pub mod single_instance;
 pub mod state;
 pub mod tray;

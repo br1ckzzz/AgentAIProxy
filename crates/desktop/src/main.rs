@@ -105,6 +105,8 @@ fn main() -> ExitCode {
             commands::scan_apps,
             commands::add_custom_app,
             commands::remove_custom_app,
+            commands::update_app_paths,
+            commands::pick_file,
             commands::launch_app,
             commands::setup_app,
             commands::rollback_app,

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::file_dialog::{FilePickerKind, pick_file_dialog};
 use agent_ai_proxy_app_manager::diagnostics::{
     ClientAuditItem, SystemConflictReport, run_client_audit, run_service_diagnostics,
     run_system_conflict_scan,
@@ -20,9 +21,10 @@ use agent_ai_proxy_app_manager::updater::{
     DEFAULT_GITHUB_REPO, UpdateStatus, check_github_release, download_and_verify_release,
 };
 use agent_ai_proxy_app_manager::{
-    AppEntry, AppFamily, RollbackReport, SetupReport, VerifyReport, export_browser_extension,
-    launch_via_proxy, rollback_app, scan_installed_apps, setup_app, verify_and_repair_app,
-    windows_pac,
+    AppEntry, AppFamily, AppPathOverride, RollbackReport, SetupReport, VerifyReport,
+    apply_app_overrides, export_browser_extension, launch_via_proxy, load_app_overrides_file,
+    load_custom_apps_file, rollback_app, scan_installed_apps, setup_app, validate_app_id,
+    verify_and_repair_app, windows_pac,
 };
 use agent_ai_proxy_core::{
     AiService, AppConfig, AppPaths, ConfigStore, DnsRoutingScope, DnsServerConfig, DpiStrategy,
@@ -50,6 +52,7 @@ use agent_ai_proxy_net_engine::probe::ServiceProbeResult;
 use agent_ai_proxy_net_engine::upstream::{ProxyCredentials, UpstreamTarget};
 use agent_ai_proxy_net_engine::xray_supervisor::XraySupervisor;
 use agent_ai_proxy_net_engine::xray_uri::parse_share_uri;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
@@ -127,7 +130,10 @@ pub fn run_cli_recover(dry_run: bool) -> RecoveryReport {
     let custom_apps = AppPaths::resolve()
         .map(|p| load_custom_apps_file(&p.config_dir.join("custom-apps.json")))
         .unwrap_or_default();
-    let app_entries = scan_installed_apps(&custom_apps);
+    let overrides = AppPaths::resolve()
+        .map(|p| load_app_overrides_file(&p.config_dir.join("app-overrides.json")))
+        .unwrap_or_default();
+    let app_entries = apply_app_overrides(scan_installed_apps(&custom_apps), &overrides);
 
     recover_internet(RecoveryOptions {
         dry_run,
@@ -326,6 +332,7 @@ pub struct AppCoordinator {
     bridge: Arc<LocalProxyBridge>,
     xray_slot: Arc<Mutex<Option<XraySupervisor>>>,
     sidecar_hash_cache: Mutex<HashMap<SidecarKind, SidecarHashCacheEntry>>,
+    sidecar_download_locks: [AsyncMutex<()>; 2],
     elevated_client: AsyncMutex<Option<ElevatedClient>>,
     logger: Arc<LogRingBuffer>,
     app_handle: RwLock<Option<AppHandle>>,
@@ -461,6 +468,7 @@ impl AppCoordinator {
             bridge: Arc::new(bridge),
             xray_slot: Arc::new(Mutex::new(initial_xray)),
             sidecar_hash_cache: Mutex::new(HashMap::new()),
+            sidecar_download_locks: [AsyncMutex::new(()), AsyncMutex::new(())],
             elevated_client: AsyncMutex::new(None),
             logger,
             app_handle: app_handle_lock,
@@ -901,6 +909,7 @@ impl AppCoordinator {
     pub async fn recover_internet_cmd(&self, dry_run: bool) -> Result<RecoveryReport> {
         let backup_dir = self.paths.app_backups_dir();
         let custom_apps = self.list_custom_apps();
+        let overrides = self.list_app_overrides();
         let gui_pid = if self.is_test {
             None
         } else {
@@ -908,7 +917,7 @@ impl AppCoordinator {
         };
 
         let report = tokio::task::spawn_blocking(move || {
-            let apps = scan_installed_apps(&custom_apps);
+            let apps = apply_app_overrides(scan_installed_apps(&custom_apps), &overrides);
             recover_internet(RecoveryOptions {
                 dry_run,
                 gui_pid,
@@ -954,7 +963,47 @@ impl AppCoordinator {
         Ok(report)
     }
 
+    fn sidecar_lock(&self, kind: SidecarKind) -> &AsyncMutex<()> {
+        match kind {
+            SidecarKind::Xray => &self.sidecar_download_locks[0],
+            SidecarKind::Wintun => &self.sidecar_download_locks[1],
+        }
+    }
+
+    fn build_sidecar_http_client(&self, via_bridge: bool) -> Result<reqwest::Client> {
+        let mut builder = reqwest::Client::builder()
+            .user_agent("AgentAIProxy")
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
+            .timeout(SIDECAR_DOWNLOAD_TIMEOUT);
+
+        if via_bridge {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                HeaderName::from_static("x-agentaiproxy-sidecar"),
+                HeaderValue::from_static("1"),
+            );
+            let proxy =
+                reqwest::Proxy::https(format!("http://127.0.0.1:{}", self.bridge.bound_port()))
+                    .map_err(|e| {
+                        DesktopError::Http(format!("failed to construct bridge proxy: {e}"))
+                    })?
+                    .headers(headers);
+            builder = builder.proxy(proxy);
+        }
+
+        builder
+            .build()
+            .map_err(|e| DesktopError::Http(format!("failed to create HTTP client: {e}")))
+    }
+
     pub async fn download_sidecar(&self, kind: SidecarKind) -> Result<SidecarStatus> {
+        let _guard = self.sidecar_lock(kind).lock().await;
+        self.download_sidecar_locked(kind).await
+    }
+
+    async fn download_sidecar_locked(&self, kind: SidecarKind) -> Result<SidecarStatus> {
         let artifact = pinned_artifacts()
             .iter()
             .find(|a| a.kind == kind)
@@ -1005,25 +1054,45 @@ impl AppCoordinator {
             ),
         );
 
-        let client = reqwest::Client::builder()
-            .user_agent("AgentAIProxy")
-            .https_only(true)
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(SIDECAR_DOWNLOAD_TIMEOUT)
-            .build()
-            .map_err(|e| DesktopError::Http(format!("failed to create HTTP client: {e}")))?;
+        let direct_client = self.build_sidecar_http_client(false)?;
+        let direct_err = match direct_client.get(artifact.archive_url).send().await {
+            Ok(r) if r.status().is_success() => Ok(r),
+            Ok(r) => Err(format!("HTTP {}", r.status().as_u16())),
+            Err(e) => Err(redact_secrets(&e.to_string())),
+        };
 
-        let mut resp =
-            client.get(artifact.archive_url).send().await.map_err(|e| {
-                DesktopError::Http(redact_secrets(&format!("download failed: {e}")))
-            })?;
-
-        if !resp.status().is_success() {
-            return Err(DesktopError::Http(format!(
-                "sidecar download returned HTTP {}",
-                resp.status().as_u16()
-            )));
-        }
+        let mut resp = match direct_err {
+            Ok(r) => r,
+            Err(direct_reason) => {
+                // Retry via active local bridge when direct ISP path fails or returns an ISP block status
+                // (only when an actual non-direct upstream proxy/Xray tunnel is active).
+                let has_proxy_upstream = !matches!(
+                    self.bridge.current_upstream(),
+                    UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. }
+                );
+                if has_proxy_upstream {
+                    let proxied_client = self.build_sidecar_http_client(true)?;
+                    match proxied_client.get(artifact.archive_url).send().await {
+                        Ok(r) if r.status().is_success() => r,
+                        Ok(r) => {
+                            return Err(DesktopError::Http(format!(
+                                "download failed directly ({direct_reason}) and via active tunnel (HTTP {})",
+                                r.status().as_u16()
+                            )));
+                        }
+                        Err(bridge_err) => {
+                            return Err(DesktopError::Http(redact_secrets(&format!(
+                                "download failed directly ({direct_reason}) and via active tunnel ({bridge_err})"
+                            ))));
+                        }
+                    }
+                } else {
+                    return Err(DesktopError::Http(format!(
+                        "download failed: {direct_reason}"
+                    )));
+                }
+            }
+        };
 
         let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
         let zip_tmp = bin_dir.join(format!(
@@ -1070,13 +1139,23 @@ impl AppCoordinator {
 
         let zip_for_hash = zip_tmp.clone();
         let archive_expected = artifact.archive_sha256;
-        let archive_ok = tokio::task::spawn_blocking(move || {
+        let archive_res = tokio::task::spawn_blocking(move || {
             verify_file_sha256(&zip_for_hash, archive_expected)
         })
-        .await
-        .map_err(|e| {
-            DesktopError::Archive(format!("archive hash verification task failed: {e}"))
-        })??;
+        .await;
+        let archive_ok = match archive_res {
+            Ok(Ok(ok)) => ok,
+            Ok(Err(e)) => {
+                let _ = tokio::fs::remove_file(&zip_tmp).await;
+                return Err(e.into());
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&zip_tmp).await;
+                return Err(DesktopError::Archive(format!(
+                    "archive hash verification task failed: {e}"
+                )));
+            }
+        };
         if !archive_ok {
             let _ = tokio::fs::remove_file(&zip_tmp).await;
             return Err(DesktopError::Archive(format!(
@@ -1092,22 +1171,35 @@ impl AppCoordinator {
             extract_sidecar_binary_from_zip(&zip_for_extract, kind, target_name, &bin_for_extract)
         })
         .await
-        .map_err(|e| DesktopError::Archive(format!("sidecar extraction task failed: {e}")))?;
+        .map_err(|e| DesktopError::Archive(format!("sidecar extraction task failed: {e}")));
 
         let _ = tokio::fs::remove_file(&zip_tmp).await;
-        if let Err(err) = extract_res {
-            let _ = tokio::fs::remove_file(&bin_tmp).await;
-            return Err(err);
+        match extract_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) | Err(err) => {
+                let _ = tokio::fs::remove_file(&bin_tmp).await;
+                return Err(err);
+            }
         }
 
         let bin_for_hash = bin_tmp.clone();
         let bin_expected = artifact.sha256;
-        let bin_ok =
+        let bin_res =
             tokio::task::spawn_blocking(move || verify_file_sha256(&bin_for_hash, bin_expected))
-                .await
-                .map_err(|e| {
-                    DesktopError::Archive(format!("sidecar hash verification task failed: {e}"))
-                })??;
+                .await;
+        let bin_ok = match bin_res {
+            Ok(Ok(ok)) => ok,
+            Ok(Err(e)) => {
+                let _ = tokio::fs::remove_file(&bin_tmp).await;
+                return Err(e.into());
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&bin_tmp).await;
+                return Err(DesktopError::Archive(format!(
+                    "sidecar hash verification task failed: {e}"
+                )));
+            }
+        };
         if !bin_ok {
             let _ = tokio::fs::remove_file(&bin_tmp).await;
             return Err(DesktopError::Archive(format!(
@@ -1145,6 +1237,81 @@ impl AppCoordinator {
             verified: true,
             path: final_path,
         })
+    }
+
+    /// Ensures `kind` (`xray.exe` / `wintun.dll`) is present and SHA-256 verified in
+    /// `%LOCALAPPDATA%\AgentAIProxy\bin`, copying an adjacent portable copy if present or
+    /// automatically downloading it when running interactively (`!self.is_test`).
+    async fn ensure_sidecar_ready(&self, kind: SidecarKind) -> Result<PathBuf> {
+        let _guard = self.sidecar_lock(kind).lock().await;
+        let artifact = pinned_artifacts()
+            .iter()
+            .find(|a| a.kind == kind)
+            .ok_or_else(|| {
+                DesktopError::NotFound(format!("no pinned sidecar artifact for {kind:?}"))
+            })?;
+
+        let bin_dir = self.paths.local_bin_dir();
+        let target = bin_dir.join(artifact.file_name);
+
+        // 1. Check existing file in local_bin_dir
+        let target_check = target.clone();
+        let expected_sha = artifact.sha256;
+        let local_valid = tokio::task::spawn_blocking(move || {
+            target_check.is_file()
+                && verify_file_sha256(&target_check, expected_sha).unwrap_or(false)
+        })
+        .await
+        .map_err(|e| DesktopError::Archive(format!("sidecar verify task failed: {e}")))?;
+        if local_valid {
+            return Ok(target);
+        }
+
+        if self.is_test {
+            return Err(DesktopError::NotFound(format!(
+                "{} is not installed (automatic sidecar provisioning disabled in test mode)",
+                artifact.file_name
+            )));
+        }
+
+        // 2. Check portable binary adjacent to AgentAIProxy.exe (`<dir>\<name>` or `<dir>\bin\<name>`)
+        if let Ok(install_dir) = self.resolve_install_dir() {
+            let candidates = [
+                install_dir.join(artifact.file_name),
+                install_dir.join("bin").join(artifact.file_name),
+            ];
+            let target_dest = target.clone();
+            let bin_dir_create = bin_dir.clone();
+            let copied = tokio::task::spawn_blocking(move || -> Result<bool> {
+                for cand in candidates {
+                    if cand.is_file() && verify_file_sha256(&cand, expected_sha).unwrap_or(false) {
+                        std::fs::create_dir_all(&bin_dir_create)?;
+                        let bytes = std::fs::read(&cand)?;
+                        write_atomic_bytes(&target_dest, &bytes)?;
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .await
+            .map_err(|e| DesktopError::Archive(format!("portable sidecar check failed: {e}")))??;
+
+            if copied {
+                if let Ok(meta) = tokio::fs::metadata(&target).await {
+                    self.record_sidecar_hash_cache(
+                        artifact.kind,
+                        meta.len(),
+                        meta.modified().ok(),
+                        true,
+                    );
+                }
+                return Ok(target);
+            }
+        }
+
+        // 3. Auto-download & verify SHA-256 seamlessly on first activation
+        let status = self.download_sidecar_locked(kind).await?;
+        Ok(status.path)
     }
 
     fn record_sidecar_hash_cache(
@@ -1241,11 +1408,147 @@ impl AppCoordinator {
         write_atomic_bytes(&self.paths.config_dir.join("custom-apps.json"), &bytes)
     }
 
+    fn list_app_overrides(&self) -> Vec<AppPathOverride> {
+        load_app_overrides_file(&self.paths.config_dir.join("app-overrides.json"))
+    }
+
+    fn save_app_overrides(&self, overrides: &[AppPathOverride]) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(overrides)?;
+        write_atomic_bytes(&self.paths.config_dir.join("app-overrides.json"), &bytes)
+    }
+
     pub async fn scan_apps(&self) -> Result<Vec<AppEntry>> {
         let custom = self.list_custom_apps();
-        tokio::task::spawn_blocking(move || scan_installed_apps(&custom))
-            .await
-            .map_err(|e| DesktopError::InvalidInput(format!("scan_apps task failed: {e}")))
+        let overrides = self.list_app_overrides();
+        let backup_dir = self.paths.app_backups_dir();
+        tokio::task::spawn_blocking(move || {
+            let scanned = scan_installed_apps(&custom);
+            let mut entries = apply_app_overrides(scanned, &overrides);
+            for entry in &mut entries {
+                entry.configured = backup_dir.join(&entry.id).join("manifest.json").is_file();
+            }
+            entries
+        })
+        .await
+        .map_err(|e| DesktopError::InvalidInput(format!("scan_apps task failed: {e}")))
+    }
+
+    pub async fn pick_file_cmd(
+        filter_kind: Option<String>,
+        initial_path: Option<String>,
+        owner_hwnd: Option<isize>,
+    ) -> Result<Option<String>> {
+        let kind = FilePickerKind::parse(filter_kind.as_deref());
+        let initial = initial_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let picked = tokio::task::spawn_blocking(move || {
+            pick_file_dialog(kind, initial.as_deref(), owner_hwnd)
+        })
+        .await
+        .map_err(|e| DesktopError::InvalidInput(format!("file picker task failed: {e}")))?
+        .map_err(DesktopError::InvalidInput)?;
+        Ok(picked.map(|p| p.to_string_lossy().into_owned()))
+    }
+
+    pub async fn update_app_paths(
+        &self,
+        app_id: &str,
+        exe_path: Option<String>,
+        config_path: Option<String>,
+        reset: bool,
+    ) -> Result<AppEntry> {
+        let clean_id = validate_app_id(app_id)?.to_string();
+        let current = self.resolve_app_entry(&clean_id).await?;
+        if current.configured {
+            return Err(DesktopError::InvalidInput(format!(
+                "cannot modify paths while `{clean_id}` is configured; roll back first"
+            )));
+        }
+
+        let exe = if reset {
+            None
+        } else {
+            validate_user_path_input(exe_path, "exe_path", true)?
+        };
+        let cfg = if reset {
+            None
+        } else {
+            validate_user_path_input(config_path, "config_path", false)?
+        };
+
+        let mut custom = self.list_custom_apps();
+        if let Some(entry) = custom
+            .iter_mut()
+            .find(|a| a.id.eq_ignore_ascii_case(&clean_id))
+        {
+            if reset {
+                return Err(DesktopError::InvalidInput(
+                    "auto-detect reset is only supported for built-in applications".to_string(),
+                ));
+            }
+            let Some(new_exe) = exe else {
+                return Err(DesktopError::InvalidInput(
+                    "exe_path must not be empty for custom applications".to_string(),
+                ));
+            };
+            entry.installed = new_exe.is_file();
+            entry.exe_path = Some(new_exe);
+            entry.config_path = cfg;
+            let updated = entry.clone();
+            self.save_custom_apps(&custom)?;
+            self.logger.push(
+                LogLevel::Info,
+                "Apps",
+                format!(
+                    "Updated custom app paths for `{}` ({clean_id})",
+                    updated.display_name
+                ),
+            );
+            return Ok(updated);
+        }
+
+        // Built-in discovered app: store or clear override in `app-overrides.json`.
+        let mut overrides = self.list_app_overrides();
+        if reset || (exe.is_none() && cfg.is_none()) {
+            overrides.retain(|o| !o.id.eq_ignore_ascii_case(&clean_id));
+            self.save_app_overrides(&overrides)?;
+            self.logger.push(
+                LogLevel::Info,
+                "Apps",
+                format!("Cleared custom path override for `{clean_id}`"),
+            );
+            return self.resolve_app_entry(&clean_id).await;
+        }
+
+        let new_override = AppPathOverride {
+            id: current.id.clone(),
+            clear_exe: exe.is_none(),
+            clear_config: cfg.is_none(),
+            exe_path: exe,
+            config_path: cfg,
+        };
+        if let Some(slot) = overrides
+            .iter_mut()
+            .find(|o| o.id.eq_ignore_ascii_case(&clean_id))
+        {
+            *slot = new_override;
+        } else {
+            overrides.push(new_override);
+        }
+        self.save_app_overrides(&overrides)?;
+        let updated = self.resolve_app_entry(&clean_id).await?;
+        self.logger.push(
+            LogLevel::Info,
+            "Apps",
+            format!(
+                "Saved path override for `{}` ({})",
+                updated.display_name, updated.id
+            ),
+        );
+        Ok(updated)
     }
 
     pub fn add_custom_app(&self, input: CustomAppInput) -> Result<AppEntry> {
@@ -1255,19 +1558,13 @@ impl AppCoordinator {
                 "display_name must not be empty".to_string(),
             ));
         }
-        let exe_trimmed = input.exe_path.trim();
-        if exe_trimmed.is_empty() {
+        let Some(exe_path) = validate_user_path_input(Some(input.exe_path), "exe_path", true)?
+        else {
             return Err(DesktopError::InvalidInput(
                 "exe_path must not be empty".to_string(),
             ));
-        }
-        let exe_path = PathBuf::from(exe_trimmed);
-        let config_path = input
-            .config_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+        };
+        let config_path = validate_user_path_input(input.config_path, "config_path", false)?;
 
         let id = input
             .id
@@ -1368,11 +1665,25 @@ impl AppCoordinator {
         let shim_exe = self.resolve_shim_exe()?;
         let port = self.bridge.bound_port();
         let backup_dir = self.paths.app_backups_dir();
+        let shims_dir = self.paths.shims_dir();
+        let is_test = self.is_test;
 
-        let report =
-            tokio::task::spawn_blocking(move || setup_app(&app, &shim_exe, port, &backup_dir))
-                .await
-                .map_err(|e| DesktopError::InvalidInput(format!("setup_app task failed: {e}")))??;
+        let report = tokio::task::spawn_blocking(move || {
+            if is_test {
+                agent_ai_proxy_app_manager::configurator::setup_app_with_paths(
+                    &app,
+                    &shim_exe,
+                    port,
+                    &backup_dir,
+                    Some(&shims_dir),
+                    &[],
+                )
+            } else {
+                setup_app(&app, &shim_exe, port, &backup_dir)
+            }
+        })
+        .await
+        .map_err(|e| DesktopError::InvalidInput(format!("setup_app task failed: {e}")))??;
         self.logger.push(
             LogLevel::Info,
             "Apps",
@@ -1903,7 +2214,7 @@ impl AppCoordinator {
                     DesktopError::NotFound("Xray profile URI secret missing".into())
                 })?;
                 let outbound = parse_share_uri(&raw_uri)?;
-                let xray_bin = self.paths.local_bin_dir().join("xray.exe");
+                let xray_bin = self.ensure_sidecar_ready(SidecarKind::Xray).await?;
                 let logger = Arc::clone(&self.logger);
                 let supervisor = tokio::task::spawn_blocking(move || {
                     XraySupervisor::start(&xray_bin, &outbound, false, Some(logger))
@@ -1983,7 +2294,16 @@ impl AppCoordinator {
             self.persist_config(&cfg)?;
         }
 
-        let xray_bin = self.paths.local_bin_dir().join("xray.exe");
+        let has_enabled_xray = cfg
+            .profiles
+            .iter()
+            .any(|p| p.enabled && matches!(p.kind, ProfileKind::Xray { .. }));
+        let xray_bin = if has_enabled_xray {
+            self.ensure_sidecar_ready(SidecarKind::Xray).await.ok()
+        } else {
+            let p = self.paths.local_bin_dir().join("xray.exe");
+            p.is_file().then_some(p)
+        };
         // Use a dedicated temporary slot so `AutoRouter` never drops an old `XraySupervisor`
         // while holding `self.xray_slot` on a Tokio worker thread.
         let temp_xray_slot: Arc<Mutex<Option<XraySupervisor>>> = Arc::new(Mutex::new(None));
@@ -1998,7 +2318,7 @@ impl AppCoordinator {
             cache_path: Some(self.paths.tunnel_cache_file()),
             cache_max_age_secs: 1800,
             probe_timeout: AUTO_ROUTE_PROBE_TIMEOUT,
-            xray_bin: xray_bin.is_file().then_some(xray_bin),
+            xray_bin,
             allow_unpinned_xray: false,
             secrets: Some(Arc::clone(&self.secrets)),
             routing: Arc::clone(&self.routing),
@@ -2275,13 +2595,7 @@ impl AppCoordinator {
                 false
             };
             if !staged_valid {
-                let local_wintun = self.paths.local_bin_dir().join("wintun.dll");
-                if !local_wintun.is_file() {
-                    return Err(DesktopError::NotFound(
-                        "wintun.dll is not downloaded yet; download the Wintun sidecar first"
-                            .to_string(),
-                    ));
-                }
+                let local_wintun = self.ensure_sidecar_ready(SidecarKind::Wintun).await?;
                 let stage_resp = self
                     .send_elevated(HelperRequest::StageBinary {
                         kind: SidecarKind::Wintun,
@@ -3755,11 +4069,49 @@ fn unwrap_single_root_dir(staging_dir: &Path) -> PathBuf {
     }
 }
 
-fn load_custom_apps_file(path: &Path) -> Vec<AppEntry> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
+fn validate_user_path_input(
+    raw: Option<String>,
+    field_name: &str,
+    must_exist_file: bool,
+) -> Result<Option<PathBuf>> {
+    let Some(trimmed) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
     };
-    serde_json::from_str::<Vec<AppEntry>>(&raw).unwrap_or_default()
+    if trimmed.chars().any(|c| c.is_control() || c == '"') {
+        return Err(DesktopError::InvalidInput(format!(
+            "{field_name} contains disallowed control characters or quotes"
+        )));
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err(DesktopError::InvalidInput(format!(
+            "{field_name} must be an absolute file path"
+        )));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(DesktopError::InvalidInput(format!(
+            "{field_name} must not contain `..` parent traversal segments"
+        )));
+    }
+    if path.is_dir() {
+        return Err(DesktopError::InvalidInput(format!(
+            "{field_name} points to a directory, expected a file"
+        )));
+    }
+    if must_exist_file {
+        if !path.is_file() {
+            return Err(DesktopError::InvalidInput(format!(
+                "{field_name} does not exist on disk: {}",
+                path.display()
+            )));
+        }
+    } else if !path.is_file() && !path.parent().is_some_and(|p| p.is_dir()) {
+        return Err(DesktopError::InvalidInput(format!(
+            "{field_name} parent directory does not exist: {}",
+            path.display()
+        )));
+    }
+    Ok(Some(path))
 }
 
 fn write_atomic_bytes(target: &Path, bytes: &[u8]) -> Result<()> {

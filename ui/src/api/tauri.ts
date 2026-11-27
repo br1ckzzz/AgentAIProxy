@@ -274,6 +274,19 @@ export const addCustomApp = (input: CustomAppInput): Promise<AppEntry> =>
 export const removeCustomApp = (appId: string): Promise<boolean> =>
   callBackend("remove_custom_app", { appId });
 
+export const updateAppPaths = (params: {
+  appId: string;
+  exePath?: string | null;
+  configPath?: string | null;
+  reset?: boolean;
+}): Promise<AppEntry> => callBackend("update_app_paths", params);
+
+export const pickFile = (
+  filterKind: "exe" | "config" | "any",
+  initialPath?: string,
+): Promise<string | null> =>
+  callBackend("pick_file", { filterKind, initialPath }, () => null);
+
 export const launchApp = (appId: string): Promise<number> =>
   callBackend("launch_app", { appId });
 

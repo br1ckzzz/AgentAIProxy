@@ -59,6 +59,62 @@ pub fn scan_installed_apps(custom_apps: &[AppEntry]) -> Vec<AppEntry> {
     scan_installed_apps_in(&roots, custom_apps, true)
 }
 
+/// Persisted user path override for any discovered or custom application.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AppPathOverride {
+    pub id: String,
+    pub exe_path: Option<PathBuf>,
+    pub config_path: Option<PathBuf>,
+    #[serde(default)]
+    pub clear_exe: bool,
+    #[serde(default)]
+    pub clear_config: bool,
+}
+
+/// Loads user-defined applications from `custom-apps.json`, returning empty on missing/corrupt data.
+pub fn load_custom_apps_file(path: &Path) -> Vec<AppEntry> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<AppEntry>>(&raw).unwrap_or_default()
+}
+
+/// Loads persisted path overrides from `app-overrides.json`, returning empty on missing/corrupt data.
+pub fn load_app_overrides_file(path: &Path) -> Vec<AppPathOverride> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<AppPathOverride>>(&raw).unwrap_or_default()
+}
+
+/// Applies persisted user `AppPathOverride` entries onto scanned applications and
+/// recomputes each entry's `installed` flag from disk presence.
+pub fn apply_app_overrides(
+    mut entries: Vec<AppEntry>,
+    overrides: &[AppPathOverride],
+) -> Vec<AppEntry> {
+    for entry in &mut entries {
+        if let Some(ov) = overrides
+            .iter()
+            .find(|o| o.id.eq_ignore_ascii_case(&entry.id))
+        {
+            if ov.clear_exe {
+                entry.exe_path = None;
+            } else if let Some(exe) = &ov.exe_path {
+                entry.exe_path = Some(exe.clone());
+            }
+            if ov.clear_config {
+                entry.config_path = None;
+            } else if let Some(cfg) = &ov.config_path {
+                entry.config_path = Some(cfg.clone());
+            }
+            entry.installed = entry.exe_path.as_ref().is_some_and(|p| p.is_file())
+                || entry.config_path.as_ref().is_some_and(|p| p.is_file());
+        }
+    }
+    entries
+}
+
 /// Scans `roots` for supported applications, optionally querying Win32 MSIX package APIs.
 #[doc(hidden)]
 pub fn scan_installed_apps_in(
@@ -72,6 +128,7 @@ pub fn scan_installed_apps_in(
     // 1. Electron / Chromium AI editors & desktop clients
     push_unique(&mut entries, &mut seen_ids, scan_google_antigravity(roots));
     push_unique(&mut entries, &mut seen_ids, scan_antigravity_ide(roots));
+    push_unique(&mut entries, &mut seen_ids, scan_antigravity_manager(roots));
     push_unique(&mut entries, &mut seen_ids, scan_cursor(roots));
     push_unique(&mut entries, &mut seen_ids, scan_vscode(roots));
     push_unique(&mut entries, &mut seen_ids, scan_windsurf(roots));
@@ -123,10 +180,22 @@ fn is_configured_in_backups(roots: &ScanRoots, app_id: &str) -> bool {
         .is_some_and(|dir| dir.join(app_id).join("manifest.json").is_file())
 }
 
+fn pick_preferred_config(candidates: Vec<PathBuf>) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
+}
+
 fn scan_google_antigravity(roots: &ScanRoots) -> AppEntry {
     let exe_path = first_existing_file(&candidate_paths(
         roots,
         &[
+            (
+                RootKind::LocalAppData,
+                r"Programs\antigravity\Antigravity.exe",
+            ),
             (
                 RootKind::LocalAppData,
                 r"Programs\Google Antigravity\Antigravity.exe",
@@ -135,6 +204,8 @@ fn scan_google_antigravity(roots: &ScanRoots) -> AppEntry {
                 RootKind::LocalAppData,
                 r"Google\Antigravity\Antigravity.exe",
             ),
+            (RootKind::LocalAppData, r"antigravity\Antigravity.exe"),
+            (RootKind::ProgramFiles, r"Antigravity\Antigravity.exe"),
             (
                 RootKind::ProgramFiles,
                 r"Google\Antigravity\Antigravity.exe",
@@ -145,12 +216,23 @@ fn scan_google_antigravity(roots: &ScanRoots) -> AppEntry {
             ),
         ],
     ));
-    let config_path = roots.appdata.as_ref().map(|d| {
-        d.join("Google")
-            .join("Antigravity")
-            .join("User")
-            .join("settings.json")
-    });
+    let mut cfg_candidates = Vec::new();
+    if let Some(appdata) = &roots.appdata {
+        cfg_candidates.push(
+            appdata
+                .join("Antigravity")
+                .join("User")
+                .join("settings.json"),
+        );
+        cfg_candidates.push(
+            appdata
+                .join("Google")
+                .join("Antigravity")
+                .join("User")
+                .join("settings.json"),
+        );
+    }
+    let config_path = pick_preferred_config(cfg_candidates);
     let installed = exe_path.is_some() || config_path.as_ref().is_some_and(|p| p.is_file());
     let id = "google-antigravity".to_string();
     let configured = is_configured_in_backups(roots, &id);
@@ -175,15 +257,27 @@ fn scan_antigravity_ide(roots: &ScanRoots) -> AppEntry {
         &[
             (
                 RootKind::LocalAppData,
-                r"Programs\Antigravity\Antigravity.exe",
+                r"Programs\Antigravity IDE\Antigravity IDE.exe",
             ),
-            (RootKind::ProgramFiles, r"Antigravity\Antigravity.exe"),
+            (
+                RootKind::LocalAppData,
+                r"Programs\Antigravity IDE\Antigravity.exe",
+            ),
+            (
+                RootKind::LocalAppData,
+                r"Programs\antigravity-ide\Antigravity IDE.exe",
+            ),
+            (
+                RootKind::ProgramFiles,
+                r"Antigravity IDE\Antigravity IDE.exe",
+            ),
+            (RootKind::ProgramFiles, r"Antigravity IDE\Antigravity.exe"),
         ],
     ));
     let config_path = roots
         .appdata
         .as_ref()
-        .map(|d| d.join("Antigravity").join("User").join("settings.json"));
+        .map(|d| d.join("Antigravity IDE").join("User").join("settings.json"));
     let installed = exe_path.is_some() || config_path.as_ref().is_some_and(|p| p.is_file());
     let id = "antigravity-ide".to_string();
     let configured = is_configured_in_backups(roots, &id);
@@ -194,6 +288,46 @@ fn scan_antigravity_ide(roots: &ScanRoots) -> AppEntry {
         family: AppFamily::Antigravity,
         exe_path,
         config_path,
+        is_cli: false,
+        is_msix: false,
+        installed,
+        configured,
+        custom: false,
+    }
+}
+
+fn scan_antigravity_manager(roots: &ScanRoots) -> AppEntry {
+    let exe_path = first_existing_file(&candidate_paths(
+        roots,
+        &[
+            (
+                RootKind::LocalAppData,
+                r"antigravity_manager\antigravity-manager.exe",
+            ),
+            (
+                RootKind::LocalAppData,
+                r"Programs\Antigravity Manager\Antigravity Manager.exe",
+            ),
+            (
+                RootKind::LocalAppData,
+                r"Programs\antigravity-manager\antigravity-manager.exe",
+            ),
+            (
+                RootKind::ProgramFiles,
+                r"Antigravity Manager\Antigravity Manager.exe",
+            ),
+        ],
+    ));
+    let installed = exe_path.is_some();
+    let id = "antigravity-manager".to_string();
+    let configured = is_configured_in_backups(roots, &id);
+
+    AppEntry {
+        id,
+        display_name: "Antigravity Manager".to_string(),
+        family: AppFamily::Antigravity,
+        exe_path,
+        config_path: None,
         is_cli: false,
         is_msix: false,
         installed,

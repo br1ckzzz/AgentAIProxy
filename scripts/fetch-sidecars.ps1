@@ -219,9 +219,10 @@ foreach ($item in $PinnedSidecars) {
 
         Write-Host ("[DOWNLOAD] {0} {1} <- {2}" -f $item.Id, $item.Version, $item.ArchiveUrl)
         $iwrParams = @{
-            Uri     = $item.ArchiveUrl
-            OutFile = $zipPath
-            Headers = @{ "User-Agent" = "AgentAIProxy" }
+            Uri        = $item.ArchiveUrl
+            OutFile    = $zipPath
+            Headers    = @{ "User-Agent" = "AgentAIProxy" }
+            TimeoutSec = 45
         }
         if ($PSVersionTable.PSVersion.Major -lt 6) {
             $iwrParams["UseBasicParsing"] = $true
