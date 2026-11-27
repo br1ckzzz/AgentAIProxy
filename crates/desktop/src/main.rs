@@ -1,0 +1,166 @@
+#![deny(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use agent_ai_proxy_core::{AppPaths, LogRingBuffer, RedactingLogLayer};
+use agent_ai_proxy_desktop::commands;
+use agent_ai_proxy_desktop::single_instance::{SingleInstanceGuard, attach_parent_console};
+use agent_ai_proxy_desktop::state::{AppCoordinator, CliCommand, parse_cli_args, run_cli_recover};
+use agent_ai_proxy_desktop::tray;
+use tauri::{Manager, RunEvent, WindowEvent};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+fn main() -> ExitCode {
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    let command = match parse_cli_args(&cli_args) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            attach_parent_console();
+            eprintln!("AgentAIProxy: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if let CliCommand::Recover { dry_run } = command {
+        attach_parent_console();
+        let report = run_cli_recover(dry_run);
+        if let Ok(json) = serde_json::to_string_pretty(&report) {
+            println!("{json}");
+        }
+        return if report.succeeded {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    let minimized = matches!(command, CliCommand::RunGui { minimized: true });
+
+    let _single_instance = match SingleInstanceGuard::acquire() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            // Another instance is already running; exit cleanly without duplicating listeners.
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            attach_parent_console();
+            eprintln!("AgentAIProxy single-instance check failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let logger = Arc::new(LogRingBuffer::new(2000));
+    let logs_dir = AppPaths::resolve().ok().map(|p| p.logs_dir());
+    let _ = tracing_subscriber::registry()
+        .with(RedactingLogLayer::new((*logger).clone(), logs_dir))
+        .try_init();
+
+    let coordinator = match tauri::async_runtime::block_on(AppCoordinator::new_with_logger(
+        None,
+        Arc::clone(&logger),
+    )) {
+        Ok(c) => Arc::new(c),
+        Err(err) => {
+            attach_parent_console();
+            eprintln!("AgentAIProxy failed to initialize backend coordinator: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let coord_for_setup = Arc::clone(&coordinator);
+    let coord_for_events = Arc::clone(&coordinator);
+
+    let builder = tauri::Builder::default()
+        .manage(Arc::clone(&coordinator))
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            coord_for_setup.attach_app_handle(handle.clone());
+            tray::setup_tray(&handle, Arc::clone(&coord_for_setup))?;
+
+            if minimized && let Some(window) = app.get_webview_window("main") {
+                let _ = window.hide();
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                // Hide to system tray on window close; full shutdown occurs via tray "Выход".
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            // General & Updates
+            commands::get_app_state,
+            commands::set_theme,
+            commands::check_updates,
+            commands::download_and_apply_update,
+            commands::save_github_pat,
+            commands::recover_internet,
+            commands::download_sidecar,
+            // Apps (Tab 1)
+            commands::scan_apps,
+            commands::add_custom_app,
+            commands::remove_custom_app,
+            commands::launch_app,
+            commands::setup_app,
+            commands::rollback_app,
+            commands::verify_repair_app,
+            commands::set_block_updaters,
+            // Connection & Routing (Tab 2)
+            commands::list_profiles,
+            commands::import_profile_uri,
+            commands::save_profile,
+            commands::delete_profile,
+            commands::activate_profile,
+            commands::run_auto_route,
+            commands::scan_public_tunnels,
+            commands::set_dpi_strategy,
+            commands::probe_dpi_strategies,
+            commands::toggle_windows_pac,
+            commands::toggle_split_wintun,
+            commands::toggle_windows_proxy_env,
+            commands::export_browser_extension,
+            commands::save_routing_rules,
+            // DNS (Tab 3)
+            commands::list_dns_servers,
+            commands::save_custom_dns,
+            commands::delete_custom_dns,
+            commands::import_mobileconfig,
+            commands::select_active_dns,
+            commands::run_dns_benchmark,
+            commands::toggle_system_nrpt,
+            commands::apply_manual_adapter_dns,
+            commands::restore_system_dns,
+            commands::full_reset_dns_nrpt,
+            // Logs (Tab 4)
+            commands::get_logs,
+            commands::clear_logs,
+            commands::export_redacted_logs,
+            // Diagnostics (Tab 5)
+            commands::run_service_diagnostics,
+            commands::run_client_audit,
+            commands::run_system_conflict_scan,
+        ]);
+
+    let app = match builder.build(tauri::generate_context!()) {
+        Ok(a) => a,
+        Err(err) => {
+            attach_parent_console();
+            eprintln!("AgentAIProxy Tauri build failed: {err}");
+            tauri::async_runtime::block_on(coordinator.shutdown());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    app.run(move |_app_handle, event| {
+        if let RunEvent::Exit = event {
+            tauri::async_runtime::block_on(coord_for_events.shutdown());
+        }
+    });
+
+    ExitCode::SUCCESS
+}

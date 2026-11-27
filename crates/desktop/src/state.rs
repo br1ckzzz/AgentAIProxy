@@ -1,0 +1,3247 @@
+use std::fs::OpenOptions;
+use std::future::Future;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::windows::process::CommandExt;
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use agent_ai_proxy_app_manager::diagnostics::{
+    ClientAuditItem, SystemConflictReport, run_client_audit, run_service_diagnostics,
+    run_system_conflict_scan,
+};
+use agent_ai_proxy_app_manager::recovery::{RecoveryOptions, RecoveryReport, recover_internet};
+use agent_ai_proxy_app_manager::updater::{
+    DEFAULT_GITHUB_REPO, UpdateStatus, check_github_release, download_and_verify_release,
+};
+use agent_ai_proxy_app_manager::{
+    AppEntry, AppFamily, RollbackReport, SetupReport, VerifyReport, export_browser_extension,
+    launch_via_proxy, rollback_app, scan_installed_apps, setup_app, verify_and_repair_app,
+    windows_pac,
+};
+use agent_ai_proxy_core::{
+    AiService, AppConfig, AppPaths, ConfigStore, DnsServerConfig, DpiStrategy, LogEntry, LogLevel,
+    LogRingBuffer, ProfileKind, ProxyProfile, RoutingConfig, SecretStore, SidecarKind,
+    SocksVersion, ThemeMode, XrayProtocol, pinned_artifacts, redact_secrets, verify_file_sha256,
+};
+use agent_ai_proxy_dns_engine::{
+    DnsBenchRow, DomainDnsRouter, parse_mobileconfig, run_dns_benchmark, windows_dns,
+};
+use agent_ai_proxy_elevated_helper::{ElevatedClient, HelperRequest, HelperResponse};
+use agent_ai_proxy_net_engine::autoroute::{
+    AutoRouteProgress, AutoRouteRequest, AutoRouteResult, AutoRouter,
+};
+use agent_ai_proxy_net_engine::bridge::{AsyncDomainLookup, LocalProxyBridge};
+use agent_ai_proxy_net_engine::dpi_probe::{
+    DpiProbeReport, DpiStrategyProbeResult, probe_userspace_strategies,
+};
+use agent_ai_proxy_net_engine::finder::{
+    ScanProgress, TunnelCache, TunnelFinder, VerifiedTunnel, default_public_proxy_sources,
+    parse_proxy_uri_to_upstream,
+};
+use agent_ai_proxy_net_engine::pac::generate_pac;
+use agent_ai_proxy_net_engine::probe::ServiceProbeResult;
+use agent_ai_proxy_net_engine::upstream::{ProxyCredentials, UpstreamTarget};
+use agent_ai_proxy_net_engine::xray_supervisor::XraySupervisor;
+use agent_ai_proxy_net_engine::xray_uri::parse_share_uri;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{Mutex as AsyncMutex, watch};
+
+use crate::{DesktopError, Result};
+
+const DEFAULT_BRIDGE_PORT: u16 = 18080;
+const DEFAULT_SOCKS_PORT: u16 = 10808;
+const LOG_RING_CAPACITY: usize = 2000;
+const AUTO_ROUTE_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const DPI_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const SIDECAR_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_SIDECAR_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_EXTRACTED_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 2048;
+const ELEVATED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const GITHUB_PAT_SECRET_KEY: &str = "github:pat";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Tauri event channel names emitted to the frontend.
+pub const EVENT_LOG_ENTRY: &str = "log-entry";
+pub const EVENT_AUTOROUTE_PROGRESS: &str = "autoroute-progress";
+pub const EVENT_TUNNEL_SCAN_PROGRESS: &str = "tunnel-scan-progress";
+pub const EVENT_DNS_BENCH_PROGRESS: &str = "dns-bench-progress";
+pub const EVENT_ROUTE_STATE_CHANGED: &str = "route-state-changed";
+pub const EVENT_UPDATE_STATUS: &str = "update-status";
+
+static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Parsed startup CLI mode handled before constructing the Tauri GUI window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliCommand {
+    RunGui { minimized: bool },
+    Recover { dry_run: bool },
+}
+
+/// Parses `AgentAIProxy.exe` CLI flags (`--minimized`, `--recover [--dry-run]`).
+pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
+    let mut minimized = false;
+    let mut recover = false;
+    let mut dry_run = false;
+
+    for raw in args {
+        match raw.as_str() {
+            "--minimized" => minimized = true,
+            "--recover" => recover = true,
+            "--dry-run" => dry_run = true,
+            other => {
+                return Err(DesktopError::InvalidInput(format!(
+                    "unknown CLI flag `{other}` (supported: --minimized, --recover [--dry-run])"
+                )));
+            }
+        }
+    }
+
+    if dry_run && !recover {
+        return Err(DesktopError::InvalidInput(
+            "`--dry-run` may only be combined with `--recover`".to_string(),
+        ));
+    }
+
+    if recover {
+        Ok(CliCommand::Recover { dry_run })
+    } else {
+        Ok(CliCommand::RunGui { minimized })
+    }
+}
+
+/// Executes offline recovery without starting the GUI or acquiring the single-instance mutex.
+pub fn run_cli_recover(dry_run: bool) -> RecoveryReport {
+    let backup_dir = AppPaths::resolve()
+        .map(|p| p.app_backups_dir())
+        .unwrap_or_else(|_| PathBuf::from("app-backups"));
+    let custom_apps = AppPaths::resolve()
+        .map(|p| load_custom_apps_file(&p.config_dir.join("custom-apps.json")))
+        .unwrap_or_default();
+    let app_entries = scan_installed_apps(&custom_apps);
+
+    recover_internet(RecoveryOptions {
+        dry_run,
+        gui_pid: None,
+        backup_dir,
+        app_entries,
+    })
+}
+
+/// Secret-free proxy profile summary returned to the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyProfileView {
+    pub id: String,
+    pub name: String,
+    pub kind_label: String,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub transport: Option<String>,
+    pub security: Option<String>,
+    pub sni: Option<String>,
+    pub has_secret: bool,
+    pub enabled: bool,
+    pub active: bool,
+    pub last_latency_ms: Option<u32>,
+    pub last_country: Option<String>,
+}
+
+/// Live routing/connection snapshot emitted via `route-state-changed` and returned on changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteStateSnapshot {
+    pub active_profile_id: Option<String>,
+    pub active_profile_name: String,
+    pub target_label: String,
+    pub bridge_port: u16,
+    pub socks_port: Option<u16>,
+    pub dpi_strategy: DpiStrategy,
+    pub exit_ip: Option<String>,
+    pub exit_country: Option<String>,
+    pub last_latency_ms: Option<u32>,
+    pub windows_pac_enabled: bool,
+    pub split_wintun_enabled: bool,
+    pub windows_proxy_env_enabled: bool,
+    pub system_nrpt_enabled: bool,
+    pub public_pool_enabled: bool,
+}
+
+/// Verification and presence status for a pinned sidecar binary (`xray.exe`, `wintun.dll`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarStatus {
+    pub id: String,
+    pub kind: SidecarKind,
+    pub version: String,
+    pub file_name: String,
+    pub installed: bool,
+    pub verified: bool,
+    pub path: PathBuf,
+}
+
+/// Aggregate application state returned by `get_app_state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppStateSnapshot {
+    pub version: String,
+    pub theme: ThemeMode,
+    pub check_prereleases: bool,
+    pub github_pat_configured: bool,
+    pub route: RouteStateSnapshot,
+    pub routing: RoutingConfig,
+    pub active_dns_id: Option<String>,
+    pub public_sources: Vec<String>,
+    pub blocked_countries: Vec<String>,
+    pub wintun_allowed_exes: Option<Vec<String>>,
+    pub sidecars: Vec<SidecarStatus>,
+    pub latest_update: Option<UpdateStatus>,
+}
+
+/// Input payload for creating or updating a proxy profile from the UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveProfileInput {
+    pub id: Option<String>,
+    pub name: String,
+    /// Protocol kind: `"http"`, `"https"`, `"socks4"`, `"socks4a"`, `"socks5"`, `"socks5h"`,
+    /// `"socks5s"`, `"vless"`, `"vmess"`, `"trojan"`, `"ss"`, `"direct"`, `"smart_dns_only"`, `"public_pool"`.
+    pub protocol: String,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    /// Optional raw Xray/proxy URI (stored encrypted in DPAPI for Xray profiles).
+    pub raw_uri: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+/// Input payload for registering a user-defined application entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomAppInput {
+    pub id: Option<String>,
+    pub display_name: String,
+    pub family: Option<AppFamily>,
+    pub exe_path: String,
+    pub config_path: Option<String>,
+    pub is_cli: bool,
+}
+
+/// Serializable DTO for a single DPI strategy probe result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DpiStrategyProbeResultView {
+    pub strategy: DpiStrategy,
+    pub label: String,
+    pub success: bool,
+    pub latency_ms: Option<u32>,
+    pub error: Option<String>,
+}
+
+/// Serializable DTO for a DPI probe report across strategies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DpiProbeReportView {
+    pub host: String,
+    pub ip: String,
+    pub best_strategy: Option<DpiStrategy>,
+    pub results: Vec<DpiStrategyProbeResultView>,
+}
+
+impl From<DpiProbeReport> for DpiProbeReportView {
+    fn from(rep: DpiProbeReport) -> Self {
+        Self {
+            host: rep.host,
+            ip: rep.ip.to_string(),
+            best_strategy: rep.best_strategy,
+            results: rep
+                .results
+                .into_iter()
+                .map(|r: DpiStrategyProbeResult| DpiStrategyProbeResultView {
+                    strategy: r.strategy,
+                    label: r.label,
+                    success: r.success,
+                    latency_ms: r.latency_ms,
+                    error: r.error,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Adapter connecting `DomainDnsRouter` to `LocalProxyBridge`'s `AsyncDomainLookup` trait.
+struct RouterDomainLookup {
+    router: Arc<DomainDnsRouter>,
+}
+
+impl AsyncDomainLookup for RouterDomainLookup {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> Pin<Box<dyn Future<Output = agent_ai_proxy_net_engine::Result<Vec<IpAddr>>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            self.router
+                .resolve_a(host)
+                .await
+                .map_err(|e| agent_ai_proxy_net_engine::NetError::DnsFailed(format!("{host}: {e}")))
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct RuntimeFlags {
+    target_label: String,
+    exit_ip: Option<String>,
+    exit_country: Option<String>,
+    last_latency_ms: Option<u32>,
+    windows_pac_enabled: bool,
+    split_wintun_enabled: bool,
+    windows_proxy_env_enabled: bool,
+    system_nrpt_enabled: bool,
+    winws_active: bool,
+    latest_update: Option<UpdateStatus>,
+}
+
+/// Central desktop backend coordinator owning config, secrets, local bridge, DNS router,
+/// Xray sidecar, elevated helper connection, and Tauri event emitter.
+pub struct AppCoordinator {
+    paths: AppPaths,
+    config_store: ConfigStore,
+    config: RwLock<AppConfig>,
+    secrets: Arc<SecretStore>,
+    routing: Arc<RwLock<RoutingConfig>>,
+    dns_router: Arc<DomainDnsRouter>,
+    dns_lookup: Arc<dyn AsyncDomainLookup>,
+    bridge: Arc<LocalProxyBridge>,
+    xray_slot: Arc<Mutex<Option<XraySupervisor>>>,
+    elevated_client: AsyncMutex<Option<ElevatedClient>>,
+    logger: Arc<LogRingBuffer>,
+    app_handle: RwLock<Option<AppHandle>>,
+    flags: RwLock<RuntimeFlags>,
+    log_forward_stop: watch::Sender<bool>,
+    is_test: bool,
+}
+
+impl AppCoordinator {
+    /// Initializes the production desktop coordinator using standard Windows `%APPDATA%` /
+    /// `%LOCALAPPDATA%` / `%ProgramData%` paths and binds `127.0.0.1`.
+    pub async fn new(app_handle: Option<AppHandle>) -> Result<Self> {
+        let logger = Arc::new(LogRingBuffer::new(LOG_RING_CAPACITY));
+        Self::new_with_logger(app_handle, logger).await
+    }
+
+    /// Initializes the production desktop coordinator with a pre-created shared `LogRingBuffer`
+    /// (typically wired into `tracing_subscriber`'s `RedactingLogLayer`).
+    pub async fn new_with_logger(
+        app_handle: Option<AppHandle>,
+        logger: Arc<LogRingBuffer>,
+    ) -> Result<Self> {
+        let paths = AppPaths::resolve()?;
+        paths.ensure_user_dirs()?;
+        let coord = Self::init_internal(paths, app_handle, logger, false).await?;
+        coord.write_runtime_discovery_files();
+        Ok(coord)
+    }
+
+    /// Initializes an isolated coordinator rooted under `data_dir` for integration tests.
+    ///
+    /// Never reads or writes real `%APPDATA%`, Windows Registry, or system tray state.
+    pub async fn new_for_test(data_dir: PathBuf) -> Result<Self> {
+        let paths = AppPaths::from_roots(
+            data_dir.join("config"),
+            data_dir.join("local"),
+            data_dir.join("programdata"),
+        );
+        paths.ensure_user_dirs()?;
+        let logger = Arc::new(LogRingBuffer::new(LOG_RING_CAPACITY));
+        Self::init_internal(paths, None, logger, true).await
+    }
+
+    async fn init_internal(
+        paths: AppPaths,
+        app_handle: Option<AppHandle>,
+        logger: Arc<LogRingBuffer>,
+        is_test: bool,
+    ) -> Result<Self> {
+        let config_store = ConfigStore::new(paths.config_dir.clone());
+        let cfg = config_store.load_or_default()?;
+        let secrets = Arc::new(SecretStore::open(paths.secrets_file())?);
+        let routing = Arc::new(RwLock::new(cfg.routing.clone()));
+
+        let dns_router = Arc::new(DomainDnsRouter::new(
+            Arc::clone(&routing),
+            cfg.dns_servers.clone(),
+            cfg.active_dns_id.clone(),
+            cfg.dpi_strategy.clone(),
+            Some(Arc::clone(&logger)),
+        ));
+        let dns_lookup: Arc<dyn AsyncDomainLookup> = Arc::new(RouterDomainLookup {
+            router: Arc::clone(&dns_router),
+        });
+
+        let initial_upstream = Self::initial_upstream_for_config(&cfg, &secrets);
+        let initial_label = Self::label_for_active_profile(&cfg);
+
+        let bridge = if is_test {
+            LocalProxyBridge::start(
+                0,
+                Some(0),
+                initial_upstream,
+                Arc::clone(&routing),
+                cfg.dpi_strategy.clone(),
+                Some(Arc::clone(&dns_lookup)),
+                Some(Arc::clone(&logger)),
+            )
+            .await?
+        } else {
+            match LocalProxyBridge::start(
+                DEFAULT_BRIDGE_PORT,
+                Some(DEFAULT_SOCKS_PORT),
+                initial_upstream.clone(),
+                Arc::clone(&routing),
+                cfg.dpi_strategy.clone(),
+                Some(Arc::clone(&dns_lookup)),
+                Some(Arc::clone(&logger)),
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(_) => {
+                    LocalProxyBridge::start(
+                        0,
+                        Some(0),
+                        initial_upstream,
+                        Arc::clone(&routing),
+                        cfg.dpi_strategy.clone(),
+                        Some(Arc::clone(&dns_lookup)),
+                        Some(Arc::clone(&logger)),
+                    )
+                    .await?
+                }
+            }
+        };
+
+        let (windows_pac_enabled, windows_proxy_env_enabled) = if is_test {
+            (false, false)
+        } else {
+            (
+                windows_pac::active_owned_pac().ok().flatten().is_some(),
+                windows_pac::has_owned_proxy_env().unwrap_or(false),
+            )
+        };
+
+        let (log_forward_stop, log_stop_rx) = watch::channel(false);
+        let app_handle_lock = RwLock::new(app_handle);
+
+        let coord = Self {
+            paths,
+            config_store,
+            config: RwLock::new(cfg),
+            secrets,
+            routing,
+            dns_router,
+            dns_lookup,
+            bridge: Arc::new(bridge),
+            xray_slot: Arc::new(Mutex::new(None)),
+            elevated_client: AsyncMutex::new(None),
+            logger,
+            app_handle: app_handle_lock,
+            flags: RwLock::new(RuntimeFlags {
+                target_label: initial_label,
+                windows_pac_enabled,
+                windows_proxy_env_enabled,
+                ..RuntimeFlags::default()
+            }),
+            log_forward_stop,
+            is_test,
+        };
+
+        if let Some(handle) = coord.current_app_handle() {
+            coord.spawn_log_forwarder(handle, log_stop_rx);
+        }
+
+        Ok(coord)
+    }
+
+    /// Attaches a Tauri `AppHandle` after builder setup and starts forwarding live log events.
+    pub fn attach_app_handle(&self, handle: AppHandle) {
+        *self.app_handle.write().unwrap_or_else(|p| p.into_inner()) = Some(handle.clone());
+        let rx = self.log_forward_stop.subscribe();
+        self.spawn_log_forwarder(handle, rx);
+    }
+
+    fn spawn_log_forwarder(&self, handle: AppHandle, mut stop_rx: watch::Receiver<bool>) {
+        let mut log_rx = self.logger.subscribe();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    entry = log_rx.recv() => {
+                        match entry {
+                            Ok(item) => {
+                                let _ = handle.emit(EVENT_LOG_ENTRY, &item);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn write_runtime_discovery_files(&self) {
+        if self.is_test {
+            return;
+        }
+        if let Ok(exe_path) = std::env::current_exe() {
+            let text = exe_path.to_string_lossy();
+            let _ = write_atomic_bytes(&self.paths.install_path_file(), text.as_bytes());
+        }
+        let port_str = self.bridge.bound_port().to_string();
+        let _ = write_atomic_bytes(
+            &self.paths.config_dir.join("bridge-port.txt"),
+            port_str.as_bytes(),
+        );
+    }
+
+    fn current_app_handle(&self) -> Option<AppHandle> {
+        self.app_handle
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn emit_event<T: Serialize>(&self, event: &str, payload: &T) {
+        if let Some(handle) = self.current_app_handle() {
+            let _ = handle.emit(event, payload);
+        }
+    }
+
+    fn emit_route_state(&self) {
+        let snap = self.route_state_snapshot();
+        self.emit_event(EVENT_ROUTE_STATE_CHANGED, &snap);
+    }
+
+    fn persist_config(&self, cfg: &AppConfig) -> Result<()> {
+        self.config_store.save_atomic(cfg)?;
+        Ok(())
+    }
+
+    fn snapshot_config(&self) -> AppConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn paths(&self) -> &AppPaths {
+        &self.paths
+    }
+
+    pub fn logger(&self) -> Arc<LogRingBuffer> {
+        Arc::clone(&self.logger)
+    }
+
+    pub fn bridge_port(&self) -> u16 {
+        self.bridge.bound_port()
+    }
+
+    pub fn socks_port(&self) -> Option<u16> {
+        self.bridge.socks_port()
+    }
+
+    pub fn theme(&self) -> ThemeMode {
+        self.config.read().unwrap_or_else(|p| p.into_inner()).theme
+    }
+
+    pub fn push_log(&self, subsystem: &str, message: &str) {
+        self.logger.push(LogLevel::Info, subsystem, message);
+    }
+
+    // -------------------------------------------------------------------------
+    // General & Updates
+    // -------------------------------------------------------------------------
+
+    pub fn route_state_snapshot(&self) -> RouteStateSnapshot {
+        let cfg = self.snapshot_config();
+        let flags = self.flags.read().unwrap_or_else(|p| p.into_inner());
+        let active_name = cfg
+            .active_profile_id
+            .as_deref()
+            .and_then(|id| cfg.profiles.iter().find(|p| p.id == id))
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Direct + DPI Desync".to_string());
+        let target_label = if flags.target_label.is_empty() {
+            Self::label_for_active_profile(&cfg)
+        } else {
+            flags.target_label.clone()
+        };
+
+        RouteStateSnapshot {
+            active_profile_id: cfg.active_profile_id.clone(),
+            active_profile_name: active_name,
+            target_label,
+            bridge_port: self.bridge.bound_port(),
+            socks_port: self.bridge.socks_port(),
+            dpi_strategy: cfg.dpi_strategy.clone(),
+            exit_ip: flags.exit_ip.clone(),
+            exit_country: flags.exit_country.clone(),
+            last_latency_ms: flags.last_latency_ms,
+            windows_pac_enabled: flags.windows_pac_enabled,
+            split_wintun_enabled: flags.split_wintun_enabled,
+            windows_proxy_env_enabled: flags.windows_proxy_env_enabled,
+            system_nrpt_enabled: flags.system_nrpt_enabled,
+            public_pool_enabled: cfg.public_pool_enabled,
+        }
+    }
+
+    pub fn get_app_state(&self) -> AppStateSnapshot {
+        let cfg = self.snapshot_config();
+        let route = self.route_state_snapshot();
+        let latest_update = self
+            .flags
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .latest_update
+            .clone();
+        let sidecars = self.sidecar_statuses();
+
+        AppStateSnapshot {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            theme: cfg.theme,
+            check_prereleases: cfg.check_prereleases,
+            github_pat_configured: cfg.github_pat_secret_ref.is_some(),
+            route,
+            routing: cfg.routing,
+            active_dns_id: cfg.active_dns_id,
+            public_sources: cfg.public_sources,
+            blocked_countries: cfg.blocked_countries,
+            wintun_allowed_exes: cfg.wintun_allowed_exes,
+            sidecars,
+            latest_update,
+        }
+    }
+
+    pub fn set_theme(&self, theme: ThemeMode) -> Result<ThemeMode> {
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.theme = theme;
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        Ok(theme)
+    }
+
+    pub fn save_github_pat(&self, pat: Option<String>) -> Result<bool> {
+        let cleaned = pat
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let configured = if let Some(token) = cleaned {
+            self.secrets.put(GITHUB_PAT_SECRET_KEY, &token)?;
+            let updated = {
+                let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+                cfg.github_pat_secret_ref = Some(GITHUB_PAT_SECRET_KEY.to_string());
+                cfg.clone()
+            };
+            self.persist_config(&updated)?;
+            self.logger
+                .push(LogLevel::Info, "Updater", "Saved GitHub PAT in DPAPI store");
+            true
+        } else {
+            self.secrets.delete(GITHUB_PAT_SECRET_KEY)?;
+            let updated = {
+                let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+                cfg.github_pat_secret_ref = None;
+                cfg.clone()
+            };
+            self.persist_config(&updated)?;
+            self.logger.push(
+                LogLevel::Info,
+                "Updater",
+                "Cleared GitHub PAT from DPAPI store",
+            );
+            false
+        };
+
+        Ok(configured)
+    }
+
+    pub async fn check_updates(&self, include_prereleases: Option<bool>) -> Result<UpdateStatus> {
+        let (check_pre, pat_ref) = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(flag) = include_prereleases {
+                cfg.check_prereleases = flag;
+            }
+            (cfg.check_prereleases, cfg.github_pat_secret_ref.clone())
+        };
+        if include_prereleases.is_some() {
+            let snapshot = self.snapshot_config();
+            self.persist_config(&snapshot)?;
+        }
+
+        let pat = match pat_ref {
+            Some(ref key) => self.secrets.get(key)?,
+            None => None,
+        };
+
+        let status = check_github_release(
+            DEFAULT_GITHUB_REPO,
+            env!("CARGO_PKG_VERSION"),
+            check_pre,
+            pat.as_deref(),
+        )
+        .await;
+
+        {
+            let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            flags.latest_update = Some(status.clone());
+        }
+        self.emit_event(EVENT_UPDATE_STATUS, &status);
+        Ok(status)
+    }
+
+    pub async fn download_and_apply_update(
+        &self,
+        asset_url: Option<String>,
+        checksums_url: Option<String>,
+        latest_version: Option<String>,
+    ) -> Result<String> {
+        let cached = self
+            .flags
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .latest_update
+            .clone();
+
+        let status = if asset_url.is_some() && checksums_url.is_some() {
+            UpdateStatus {
+                current_version: env!("CARGO_PKG_VERSION").to_string(),
+                latest_version,
+                update_available: true,
+                release_url: None,
+                asset_url,
+                checksums_url,
+                release_notes: None,
+                checked_at_unix: unix_now_secs(),
+                error: None,
+            }
+        } else if let Some(prev) = cached {
+            prev
+        } else {
+            self.check_updates(None).await?
+        };
+
+        let asset_url = status.asset_url.clone().ok_or_else(|| {
+            DesktopError::InvalidInput("release status has no downloadable asset URL".to_string())
+        })?;
+        let checksums_url = status.checksums_url.clone().ok_or_else(|| {
+            DesktopError::InvalidInput("release status has no SHA256SUMS URL".to_string())
+        })?;
+
+        let asset_name = derive_release_asset_name(status.latest_version.as_deref(), &asset_url);
+
+        let pat_ref = self.snapshot_config().github_pat_secret_ref;
+        let pat = match pat_ref {
+            Some(ref key) => self.secrets.get(key)?,
+            None => None,
+        };
+
+        let updates_dir = self.paths.data_dir.join("updates");
+        self.logger.push(
+            LogLevel::Info,
+            "Updater",
+            format!("Downloading verified update asset `{asset_name}`"),
+        );
+
+        let downloaded_zip = download_and_verify_release(
+            &asset_url,
+            &checksums_url,
+            &asset_name,
+            &updates_dir,
+            pat.as_deref(),
+        )
+        .await?;
+
+        let staging_dir = updates_dir.join(format!("staging-{}", unix_millis_u64()));
+        let zip_clone = downloaded_zip.clone();
+        let staging_clone = staging_dir.clone();
+        tokio::task::spawn_blocking(move || extract_zip_safely(&zip_clone, &staging_clone))
+            .await
+            .map_err(|e| DesktopError::Archive(format!("update extraction task failed: {e}")))??;
+
+        let effective_staging = unwrap_single_root_dir(&staging_dir);
+        let install_dir = self.resolve_install_dir()?;
+        let shim_exe = self.resolve_shim_exe()?;
+        if !shim_exe.is_file() {
+            return Err(DesktopError::NotFound(format!(
+                "agent-ai-shim.exe not found at `{}`",
+                shim_exe.display()
+            )));
+        }
+
+        let current_pid = std::process::id();
+        let mut cmd = Command::new(&shim_exe);
+        cmd.arg("--apply-update")
+            .arg(&effective_staging)
+            .arg(&install_dir)
+            .arg(current_pid.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()?;
+
+        self.logger.push(
+            LogLevel::Info,
+            "Updater",
+            "Verified update staged; launching agent-ai-shim to apply and restart",
+        );
+
+        let handle = self.current_app_handle();
+        self.shutdown().await;
+        if let Some(h) = handle {
+            h.exit(0);
+        }
+
+        Ok(format!(
+            "Update staged from `{asset_name}`; restarting via agent-ai-shim"
+        ))
+    }
+
+    pub async fn recover_internet_cmd(&self, dry_run: bool) -> Result<RecoveryReport> {
+        let backup_dir = self.paths.app_backups_dir();
+        let custom_apps = self.list_custom_apps();
+        let gui_pid = if self.is_test {
+            None
+        } else {
+            Some(std::process::id())
+        };
+
+        let report = tokio::task::spawn_blocking(move || {
+            let apps = scan_installed_apps(&custom_apps);
+            recover_internet(RecoveryOptions {
+                dry_run,
+                gui_pid,
+                backup_dir,
+                app_entries: apps,
+            })
+        })
+        .await
+        .map_err(|e| DesktopError::InvalidInput(format!("recovery task failed: {e}")))?;
+
+        if !dry_run {
+            {
+                let mut client_guard = self.elevated_client.lock().await;
+                *client_guard = None;
+            }
+            {
+                let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+                flags.windows_pac_enabled = false;
+                flags.windows_proxy_env_enabled = false;
+                flags.split_wintun_enabled = false;
+                flags.system_nrpt_enabled = false;
+                flags.winws_active = false;
+            }
+            let updated = {
+                let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+                cfg.wintun_enabled = false;
+                cfg.clone()
+            };
+            let _ = self.persist_config(&updated);
+            self.emit_route_state();
+        }
+
+        self.logger.push(
+            LogLevel::Info,
+            "Recovery",
+            format!(
+                "Internet recovery (dry_run={dry_run}) finished: succeeded={}, actions={}, errors={}",
+                report.succeeded,
+                report.actions.len(),
+                report.errors.len()
+            ),
+        );
+        Ok(report)
+    }
+
+    pub async fn download_sidecar(&self, kind: SidecarKind) -> Result<SidecarStatus> {
+        let artifact = pinned_artifacts()
+            .iter()
+            .find(|a| a.kind == kind)
+            .ok_or_else(|| {
+                DesktopError::NotFound(format!("no pinned sidecar artifact for {kind:?}"))
+            })?;
+
+        let bin_dir = self.paths.local_bin_dir();
+        std::fs::create_dir_all(&bin_dir)?;
+
+        let final_path = bin_dir.join(artifact.file_name);
+        if final_path.is_file() && verify_file_sha256(&final_path, artifact.sha256)? {
+            return Ok(SidecarStatus {
+                id: artifact.id.to_string(),
+                kind: artifact.kind,
+                version: artifact.version.to_string(),
+                file_name: artifact.file_name.to_string(),
+                installed: true,
+                verified: true,
+                path: final_path,
+            });
+        }
+
+        self.logger.push(
+            LogLevel::Info,
+            "Sidecars",
+            format!(
+                "Downloading pinned {} {} from {}",
+                artifact.id, artifact.version, artifact.archive_url
+            ),
+        );
+
+        let client = reqwest::Client::builder()
+            .user_agent("AgentAIProxy")
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(SIDECAR_DOWNLOAD_TIMEOUT)
+            .build()
+            .map_err(|e| DesktopError::Http(format!("failed to create HTTP client: {e}")))?;
+
+        let mut resp =
+            client.get(artifact.archive_url).send().await.map_err(|e| {
+                DesktopError::Http(redact_secrets(&format!("download failed: {e}")))
+            })?;
+
+        if !resp.status().is_success() {
+            return Err(DesktopError::Http(format!(
+                "sidecar download returned HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+
+        let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let zip_tmp = bin_dir.join(format!(
+            ".{}.zip.part.{}.{seq}",
+            artifact.id,
+            std::process::id()
+        ));
+        let bin_tmp = bin_dir.join(format!(
+            ".{}.bin.part.{}.{seq}",
+            artifact.file_name,
+            std::process::id()
+        ));
+
+        let write_res: Result<()> = async {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&zip_tmp)?;
+            let mut total = 0usize;
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| DesktopError::Http(redact_secrets(&format!("read error: {e}"))))?
+            {
+                total = total.saturating_add(chunk.len());
+                if total > MAX_SIDECAR_ARCHIVE_BYTES {
+                    return Err(DesktopError::Archive(format!(
+                        "sidecar archive exceeded {} bytes limit",
+                        MAX_SIDECAR_ARCHIVE_BYTES
+                    )));
+                }
+                file.write_all(&chunk)?;
+            }
+            file.sync_all()?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&zip_tmp);
+            return Err(err);
+        }
+
+        let archive_ok = verify_file_sha256(&zip_tmp, artifact.archive_sha256)?;
+        if !archive_ok {
+            let _ = std::fs::remove_file(&zip_tmp);
+            return Err(DesktopError::Archive(format!(
+                "SHA-256 verification failed for downloaded {} archive",
+                artifact.id
+            )));
+        }
+
+        let zip_for_extract = zip_tmp.clone();
+        let bin_for_extract = bin_tmp.clone();
+        let target_name = artifact.file_name;
+        let extract_res = tokio::task::spawn_blocking(move || {
+            extract_sidecar_binary_from_zip(&zip_for_extract, kind, target_name, &bin_for_extract)
+        })
+        .await
+        .map_err(|e| DesktopError::Archive(format!("sidecar extraction task failed: {e}")))?;
+
+        let _ = std::fs::remove_file(&zip_tmp);
+        if let Err(err) = extract_res {
+            let _ = std::fs::remove_file(&bin_tmp);
+            return Err(err);
+        }
+
+        let bin_ok = verify_file_sha256(&bin_tmp, artifact.sha256)?;
+        if !bin_ok {
+            let _ = std::fs::remove_file(&bin_tmp);
+            return Err(DesktopError::Archive(format!(
+                "SHA-256 verification failed for extracted `{}`",
+                artifact.file_name
+            )));
+        }
+
+        if let Err(err) = std::fs::rename(&bin_tmp, &final_path) {
+            let _ = std::fs::remove_file(&bin_tmp);
+            return Err(DesktopError::Io(err));
+        }
+
+        self.logger.push(
+            LogLevel::Info,
+            "Sidecars",
+            format!(
+                "Verified and installed {} {} at {}",
+                artifact.id,
+                artifact.version,
+                final_path.display()
+            ),
+        );
+
+        Ok(SidecarStatus {
+            id: artifact.id.to_string(),
+            kind: artifact.kind,
+            version: artifact.version.to_string(),
+            file_name: artifact.file_name.to_string(),
+            installed: true,
+            verified: true,
+            path: final_path,
+        })
+    }
+
+    fn sidecar_statuses(&self) -> Vec<SidecarStatus> {
+        let bin_dir = self.paths.local_bin_dir();
+        pinned_artifacts()
+            .iter()
+            .map(|a| {
+                let path = bin_dir.join(a.file_name);
+                let installed = path.is_file();
+                let verified = installed && verify_file_sha256(&path, a.sha256).unwrap_or(false);
+                SidecarStatus {
+                    id: a.id.to_string(),
+                    kind: a.kind,
+                    version: a.version.to_string(),
+                    file_name: a.file_name.to_string(),
+                    installed,
+                    verified,
+                    path,
+                }
+            })
+            .collect()
+    }
+
+    // -------------------------------------------------------------------------
+    // Apps (Tab 1)
+    // -------------------------------------------------------------------------
+
+    pub fn list_custom_apps(&self) -> Vec<AppEntry> {
+        load_custom_apps_file(&self.paths.config_dir.join("custom-apps.json"))
+    }
+
+    fn save_custom_apps(&self, apps: &[AppEntry]) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(apps)?;
+        write_atomic_bytes(&self.paths.config_dir.join("custom-apps.json"), &bytes)
+    }
+
+    pub async fn scan_apps(&self) -> Result<Vec<AppEntry>> {
+        let custom = self.list_custom_apps();
+        tokio::task::spawn_blocking(move || scan_installed_apps(&custom))
+            .await
+            .map_err(|e| DesktopError::InvalidInput(format!("scan_apps task failed: {e}")))
+    }
+
+    pub fn add_custom_app(&self, input: CustomAppInput) -> Result<AppEntry> {
+        let name = input.display_name.trim();
+        if name.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "display_name must not be empty".to_string(),
+            ));
+        }
+        let exe_trimmed = input.exe_path.trim();
+        if exe_trimmed.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "exe_path must not be empty".to_string(),
+            ));
+        }
+        let exe_path = PathBuf::from(exe_trimmed);
+        let config_path = input
+            .config_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        let id = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(slugify_identifier)
+            .unwrap_or_else(|| format!("custom-{}", slugify_identifier(name)));
+
+        let entry = AppEntry {
+            id: id.clone(),
+            display_name: name.to_string(),
+            family: input.family.unwrap_or(AppFamily::Custom),
+            installed: exe_path.is_file(),
+            exe_path: Some(exe_path),
+            config_path,
+            is_cli: input.is_cli,
+            is_msix: false,
+            configured: self
+                .paths
+                .app_backups_dir()
+                .join(&id)
+                .join("manifest.json")
+                .is_file(),
+            custom: true,
+        };
+
+        let mut list = self.list_custom_apps();
+        if let Some(existing) = list.iter_mut().find(|a| a.id == entry.id) {
+            *existing = entry.clone();
+        } else {
+            list.push(entry.clone());
+        }
+        self.save_custom_apps(&list)?;
+        self.logger.push(
+            LogLevel::Info,
+            "Apps",
+            format!(
+                "Registered custom app `{}` ({})",
+                entry.display_name, entry.id
+            ),
+        );
+        Ok(entry)
+    }
+
+    pub fn remove_custom_app(&self, app_id: &str) -> Result<bool> {
+        let target = app_id.trim();
+        if target.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "app_id must not be empty".to_string(),
+            ));
+        }
+        let mut list = self.list_custom_apps();
+        let before = list.len();
+        list.retain(|a| a.id != target);
+        let removed = list.len() != before;
+        if removed {
+            self.save_custom_apps(&list)?;
+            self.logger.push(
+                LogLevel::Info,
+                "Apps",
+                format!("Removed custom app `{target}`"),
+            );
+        }
+        Ok(removed)
+    }
+
+    async fn resolve_app_entry(&self, app_id: &str) -> Result<AppEntry> {
+        let target = app_id.trim().to_string();
+        if target.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "app_id must not be empty".to_string(),
+            ));
+        }
+        let apps = self.scan_apps().await?;
+        apps.into_iter()
+            .find(|a| a.id.eq_ignore_ascii_case(&target))
+            .ok_or_else(|| DesktopError::NotFound(format!("application `{target}` not found")))
+    }
+
+    pub async fn launch_app(&self, app_id: &str) -> Result<u32> {
+        let app = self.resolve_app_entry(app_id).await?;
+        let port = self.bridge.bound_port();
+        let app_name = app.display_name.clone();
+        let pid = tokio::task::spawn_blocking(move || launch_via_proxy(&app, port))
+            .await
+            .map_err(|e| DesktopError::InvalidInput(format!("launch task failed: {e}")))??;
+        self.logger.push(
+            LogLevel::Info,
+            "Apps",
+            format!("Launched `{app_name}` via 127.0.0.1:{port} (PID {pid})"),
+        );
+        Ok(pid)
+    }
+
+    pub async fn setup_app_cmd(&self, app_id: &str) -> Result<SetupReport> {
+        let app = self.resolve_app_entry(app_id).await?;
+        let shim_exe = self.resolve_shim_exe()?;
+        let port = self.bridge.bound_port();
+        let backup_dir = self.paths.app_backups_dir();
+
+        let report =
+            tokio::task::spawn_blocking(move || setup_app(&app, &shim_exe, port, &backup_dir))
+                .await
+                .map_err(|e| DesktopError::InvalidInput(format!("setup_app task failed: {e}")))??;
+        self.logger.push(
+            LogLevel::Info,
+            "Apps",
+            format!(
+                "Configured `{}` ({} files, {} shims, {} shortcuts)",
+                report.app_id,
+                report.modified_files.len(),
+                report.created_shims.len(),
+                report.modified_shortcuts.len()
+            ),
+        );
+        Ok(report)
+    }
+
+    pub async fn rollback_app_cmd(&self, app_id: &str) -> Result<RollbackReport> {
+        let app = self.resolve_app_entry(app_id).await?;
+        let backup_dir = self.paths.app_backups_dir();
+
+        let report = tokio::task::spawn_blocking(move || rollback_app(&app, &backup_dir))
+            .await
+            .map_err(|e| DesktopError::InvalidInput(format!("rollback_app task failed: {e}")))??;
+        self.logger.push(
+            LogLevel::Info,
+            "Apps",
+            format!(
+                "Rolled back `{}` ({} restored, {} removed)",
+                report.app_id,
+                report.restored_files.len(),
+                report.removed_files.len()
+            ),
+        );
+        Ok(report)
+    }
+
+    pub async fn verify_repair_app_cmd(&self, app_id: &str, repair: bool) -> Result<VerifyReport> {
+        let app = self.resolve_app_entry(app_id).await?;
+        let shim_exe = self.resolve_shim_exe()?;
+        let port = self.bridge.bound_port();
+        let backup_dir = self.paths.app_backups_dir();
+
+        let report = tokio::task::spawn_blocking(move || {
+            verify_and_repair_app(&app, &shim_exe, port, &backup_dir, repair)
+        })
+        .await
+        .map_err(|e| DesktopError::InvalidInput(format!("verify_repair task failed: {e}")))??;
+        Ok(report)
+    }
+
+    pub fn set_block_updaters(&self, enabled: bool) -> Result<bool> {
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.routing.block_updater_domains = enabled;
+            cfg.clone()
+        };
+        *self.routing.write().unwrap_or_else(|p| p.into_inner()) = updated.routing.clone();
+        self.persist_config(&updated)?;
+        self.logger.push(
+            LogLevel::Info,
+            "Routing",
+            format!("Updater domain blocking set to {enabled}"),
+        );
+        Ok(enabled)
+    }
+
+    // -------------------------------------------------------------------------
+    // Connection & Routing (Tab 2)
+    // -------------------------------------------------------------------------
+
+    pub fn list_profiles(&self) -> Vec<ProxyProfileView> {
+        let cfg = self.snapshot_config();
+        let active_id = cfg.active_profile_id.as_deref();
+        cfg.profiles
+            .iter()
+            .map(|p| profile_to_view(p, active_id == Some(p.id.as_str())))
+            .collect()
+    }
+
+    pub async fn import_uri(&self, uri: &str) -> Result<String> {
+        let trimmed = uri.trim();
+        if trimmed.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "profile URI must not be empty".to_string(),
+            ));
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        let profile = if lower.starts_with("vless://")
+            || lower.starts_with("vmess://")
+            || lower.starts_with("trojan://")
+            || lower.starts_with("ss://")
+        {
+            let parsed = parse_share_uri(trimmed)?;
+            let summary = parsed.summary();
+            let id =
+                generate_profile_id("xray", summary.remark.as_deref().unwrap_or(&summary.host));
+            let secret_key = format!("profile:{id}:uri");
+            self.secrets.put(&secret_key, trimmed)?;
+            let name = summary
+                .remark
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    format!("{:?} {}:{}", parsed.protocol, summary.host, summary.port)
+                });
+
+            ProxyProfile {
+                id,
+                name,
+                kind: ProfileKind::Xray {
+                    protocol: parsed.protocol,
+                    raw_uri_secret_ref: secret_key,
+                    summary,
+                },
+                enabled: true,
+                last_latency_ms: None,
+                last_country: None,
+            }
+        } else {
+            let (without_frag, remark) = match trimmed.split_once('#') {
+                Some((head, frag)) => {
+                    let dec = percent_decode_simple(frag);
+                    let r = if dec.trim().is_empty() {
+                        None
+                    } else {
+                        Some(dec)
+                    };
+                    (head.trim(), r)
+                }
+                None => (trimmed, None),
+            };
+
+            let (upstream, host, port, proto) = parse_proxy_uri_to_upstream(without_frag)?;
+            let id = generate_profile_id(&proto, remark.as_deref().unwrap_or(&host));
+            let name =
+                remark.unwrap_or_else(|| format!("{} {}:{}", proto.to_uppercase(), host, port));
+
+            let secret_ref = match extract_upstream_credentials(&upstream) {
+                Some(creds) => {
+                    let key = format!("profile:{id}:creds");
+                    let raw = format!("{}:{}", creds.username, creds.password);
+                    self.secrets.put(&key, &raw)?;
+                    Some(key)
+                }
+                None => None,
+            };
+
+            let kind = match proto.as_str() {
+                "http" => ProfileKind::Http {
+                    host,
+                    port,
+                    tls: false,
+                    secret_ref,
+                },
+                "https" => ProfileKind::Http {
+                    host,
+                    port,
+                    tls: true,
+                    secret_ref,
+                },
+                "socks4" => ProfileKind::Socks {
+                    version: SocksVersion::V4,
+                    host,
+                    port,
+                    secret_ref,
+                },
+                "socks4a" => ProfileKind::Socks {
+                    version: SocksVersion::V4a,
+                    host,
+                    port,
+                    secret_ref,
+                },
+                "socks5" => ProfileKind::Socks {
+                    version: SocksVersion::V5,
+                    host,
+                    port,
+                    secret_ref,
+                },
+                "socks5h" => ProfileKind::Socks {
+                    version: SocksVersion::V5h,
+                    host,
+                    port,
+                    secret_ref,
+                },
+                "socks5s" => ProfileKind::Socks {
+                    version: SocksVersion::V5s,
+                    host,
+                    port,
+                    secret_ref,
+                },
+                other => {
+                    return Err(DesktopError::InvalidInput(format!(
+                        "unsupported proxy protocol `{other}`"
+                    )));
+                }
+            };
+
+            ProxyProfile {
+                id,
+                name,
+                kind,
+                enabled: true,
+                last_latency_ms: None,
+                last_country: None,
+            }
+        };
+
+        let id = profile.id.clone();
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.profiles.push(profile);
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        self.logger.push(
+            LogLevel::Info,
+            "Profiles",
+            format!("Imported profile `{id}` ({})", redact_secrets(trimmed)),
+        );
+        Ok(id)
+    }
+
+    pub async fn save_profile(&self, input: SaveProfileInput) -> Result<ProxyProfileView> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "profile name must not be empty".to_string(),
+            ));
+        }
+
+        let proto = input.protocol.trim().to_ascii_lowercase();
+        let enabled = input.enabled.unwrap_or(true);
+        let existing_profile = input.id.as_deref().and_then(|id| {
+            self.config
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .profiles
+                .iter()
+                .find(|p| p.id == id)
+                .cloned()
+        });
+
+        let id = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| generate_profile_id(&proto, name));
+
+        let kind = match proto.as_str() {
+            "direct" => ProfileKind::Direct,
+            "smart_dns_only" | "smart_dns" => ProfileKind::SmartDnsOnly,
+            "public_pool" => ProfileKind::PublicPool,
+            "vless" | "vmess" | "trojan" | "ss" | "shadowsocks" | "xray" => {
+                if let Some(raw_uri) = input
+                    .raw_uri
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let parsed = parse_share_uri(raw_uri)?;
+                    let summary = parsed.summary();
+                    let secret_key = format!("profile:{id}:uri");
+                    self.secrets.put(&secret_key, raw_uri)?;
+                    ProfileKind::Xray {
+                        protocol: parsed.protocol,
+                        raw_uri_secret_ref: secret_key,
+                        summary,
+                    }
+                } else if let Some(ProfileKind::Xray {
+                    protocol,
+                    raw_uri_secret_ref,
+                    mut summary,
+                }) = existing_profile.as_ref().map(|p| p.kind.clone())
+                {
+                    if let Some(h) = input
+                        .host
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        summary.host = h.to_string();
+                    }
+                    if let Some(p) = input.port.filter(|&p| p > 0) {
+                        summary.port = p;
+                    }
+                    summary.remark = Some(name.to_string());
+                    ProfileKind::Xray {
+                        protocol,
+                        raw_uri_secret_ref,
+                        summary,
+                    }
+                } else {
+                    return Err(DesktopError::InvalidInput(
+                        "Xray profile requires `raw_uri`".to_string(),
+                    ));
+                }
+            }
+            "http" | "https" => {
+                let host = require_non_empty_host(input.host.as_deref())?;
+                let port = require_port(input.port)?;
+                let existing_ref = match existing_profile.as_ref().map(|p| &p.kind) {
+                    Some(ProfileKind::Http { secret_ref, .. }) => secret_ref.clone(),
+                    _ => None,
+                };
+                let secret_ref = self.update_profile_credentials(
+                    &id,
+                    input.username.as_deref(),
+                    input.password.as_deref(),
+                    existing_ref,
+                )?;
+                ProfileKind::Http {
+                    host,
+                    port,
+                    tls: proto == "https",
+                    secret_ref,
+                }
+            }
+            "socks4" | "socks4a" | "socks5" | "socks5h" | "socks5s" => {
+                let host = require_non_empty_host(input.host.as_deref())?;
+                let port = require_port(input.port)?;
+                let version = match proto.as_str() {
+                    "socks4" => SocksVersion::V4,
+                    "socks4a" => SocksVersion::V4a,
+                    "socks5" => SocksVersion::V5,
+                    "socks5h" => SocksVersion::V5h,
+                    _ => SocksVersion::V5s,
+                };
+                let existing_ref = match existing_profile.as_ref().map(|p| &p.kind) {
+                    Some(ProfileKind::Socks { secret_ref, .. }) => secret_ref.clone(),
+                    _ => None,
+                };
+                let secret_ref = self.update_profile_credentials(
+                    &id,
+                    input.username.as_deref(),
+                    input.password.as_deref(),
+                    existing_ref,
+                )?;
+                ProfileKind::Socks {
+                    version,
+                    host,
+                    port,
+                    secret_ref,
+                }
+            }
+            other => {
+                return Err(DesktopError::InvalidInput(format!(
+                    "unsupported profile protocol `{other}`"
+                )));
+            }
+        };
+
+        let profile = ProxyProfile {
+            id: id.clone(),
+            name: name.to_string(),
+            kind,
+            enabled,
+            last_latency_ms: existing_profile.as_ref().and_then(|p| p.last_latency_ms),
+            last_country: existing_profile
+                .as_ref()
+                .and_then(|p| p.last_country.clone()),
+        };
+
+        let (updated_cfg, is_active) = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(slot) = cfg.profiles.iter_mut().find(|p| p.id == id) {
+                *slot = profile.clone();
+            } else {
+                cfg.profiles.push(profile.clone());
+            }
+            let active = cfg.active_profile_id.as_deref() == Some(id.as_str());
+            (cfg.clone(), active)
+        };
+        self.persist_config(&updated_cfg)?;
+
+        Ok(profile_to_view(&profile, is_active))
+    }
+
+    pub async fn delete_profile(&self, profile_id: &str) -> Result<bool> {
+        let target = profile_id.trim();
+        if matches!(target, "public-pool" | "smart-dns-only" | "direct") {
+            return Err(DesktopError::InvalidInput(format!(
+                "built-in profile `{target}` cannot be deleted"
+            )));
+        }
+
+        let (removed_profile, updated_cfg, was_active) = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            let idx = cfg.profiles.iter().position(|p| p.id == target);
+            let Some(i) = idx else {
+                return Ok(false);
+            };
+            let removed = cfg.profiles.remove(i);
+            let was_active = cfg.active_profile_id.as_deref() == Some(target);
+            if was_active {
+                cfg.active_profile_id = Some("direct".to_string());
+            }
+            (removed, cfg.clone(), was_active)
+        };
+
+        if let Some(secret_ref) = profile_secret_ref(&removed_profile.kind) {
+            let _ = self.secrets.delete(secret_ref);
+        }
+        self.persist_config(&updated_cfg)?;
+
+        if was_active {
+            self.stop_xray_sidecar();
+            self.bridge.swap_upstream(UpstreamTarget::Direct);
+            {
+                let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+                flags.target_label = "direct".to_string();
+                flags.exit_ip = None;
+                flags.exit_country = None;
+            }
+            self.emit_route_state();
+        }
+        Ok(true)
+    }
+
+    pub async fn activate_profile(&self, profile_id: &str) -> Result<RouteStateSnapshot> {
+        let cfg = self.snapshot_config();
+        let profile = cfg
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+            .ok_or_else(|| DesktopError::NotFound(format!("profile `{profile_id}` not found")))?;
+
+        let (upstream, target_label, new_xray, dpi_for_bridge) = match &profile.kind {
+            ProfileKind::Direct => (
+                UpstreamTarget::Direct,
+                "direct".to_string(),
+                None,
+                cfg.dpi_strategy.clone(),
+            ),
+            ProfileKind::SmartDnsOnly => (
+                UpstreamTarget::SmartDnsDirect {
+                    resolved_ips: Vec::new(),
+                },
+                "smart-dns".to_string(),
+                None,
+                cfg.dpi_strategy.clone(),
+            ),
+            ProfileKind::Http {
+                host,
+                port,
+                tls,
+                secret_ref,
+            } => {
+                let auth = load_secret_credentials(&self.secrets, secret_ref.as_deref())?;
+                let scheme = if *tls { "https" } else { "http" };
+                let up = if *tls {
+                    UpstreamTarget::Https {
+                        host: host.clone(),
+                        port: *port,
+                        sni: None,
+                        auth,
+                        allow_insecure: false,
+                    }
+                } else {
+                    UpstreamTarget::Http {
+                        host: host.clone(),
+                        port: *port,
+                        auth,
+                    }
+                };
+                (
+                    up,
+                    format!("{scheme}://{host}:{port}"),
+                    None,
+                    DpiStrategy::Off,
+                )
+            }
+            ProfileKind::Socks {
+                version,
+                host,
+                port,
+                secret_ref,
+            } => {
+                let auth = load_secret_credentials(&self.secrets, secret_ref.as_deref())?;
+                let (scheme, up) = build_socks_upstream(*version, host, *port, auth);
+                (
+                    up,
+                    format!("{scheme}://{host}:{port}"),
+                    None,
+                    DpiStrategy::Off,
+                )
+            }
+            ProfileKind::Xray {
+                raw_uri_secret_ref,
+                summary,
+                ..
+            } => {
+                let raw_uri = self.secrets.get(raw_uri_secret_ref)?.ok_or_else(|| {
+                    DesktopError::NotFound("Xray profile URI secret missing".into())
+                })?;
+                let outbound = parse_share_uri(&raw_uri)?;
+                let xray_bin = self.paths.local_bin_dir().join("xray.exe");
+                let logger = Arc::clone(&self.logger);
+                let supervisor = tokio::task::spawn_blocking(move || {
+                    XraySupervisor::start(&xray_bin, &outbound, false, Some(logger))
+                })
+                .await
+                .map_err(|e| {
+                    DesktopError::InvalidInput(format!("Xray start task failed: {e}"))
+                })??;
+                let port = supervisor.socks_port();
+                (
+                    UpstreamTarget::Xray { socks_port: port },
+                    format!("xray://{}:{}", summary.host, summary.port),
+                    Some(supervisor),
+                    DpiStrategy::Off,
+                )
+            }
+            ProfileKind::PublicPool => {
+                let cache = TunnelCache::load(&self.paths.tunnel_cache_file()).unwrap_or_default();
+                if let Some(best) = cache.ranked_fresh(1800).into_iter().next() {
+                    let (up, _, _, _) = parse_proxy_uri_to_upstream(&best.uri)?;
+                    let label = redact_secrets(&best.uri);
+                    (up, label, None, DpiStrategy::Off)
+                } else {
+                    (
+                        UpstreamTarget::Direct,
+                        "public-pool (no cached tunnel; run auto-route)".to_string(),
+                        None,
+                        cfg.dpi_strategy.clone(),
+                    )
+                }
+            }
+        };
+
+        self.bridge.swap_upstream(upstream);
+        self.bridge.swap_dpi(dpi_for_bridge);
+        if let Ok(mut guard) = self.xray_slot.lock() {
+            *guard = new_xray;
+        }
+
+        let updated_cfg = {
+            let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
+            c.active_profile_id = Some(profile.id.clone());
+            c.clone()
+        };
+        self.persist_config(&updated_cfg)?;
+
+        {
+            let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            flags.target_label = target_label;
+            flags.last_latency_ms = profile.last_latency_ms;
+            flags.exit_country = profile.last_country.clone();
+            flags.exit_ip = None;
+        }
+
+        let snap = self.route_state_snapshot();
+        self.emit_event(EVENT_ROUTE_STATE_CHANGED, &snap);
+        self.logger.push(
+            LogLevel::Info,
+            "Profiles",
+            format!("Activated profile `{}` ({})", profile.name, profile.id),
+        );
+        Ok(snap)
+    }
+
+    pub async fn run_auto_route(
+        &self,
+        service: AiService,
+        public_pool_enabled: Option<bool>,
+    ) -> Result<AutoRouteResult> {
+        let cfg = {
+            let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(flag) = public_pool_enabled {
+                c.public_pool_enabled = flag;
+            }
+            c.clone()
+        };
+        if public_pool_enabled.is_some() {
+            self.persist_config(&cfg)?;
+        }
+
+        let xray_bin = self.paths.local_bin_dir().join("xray.exe");
+        let req = AutoRouteRequest {
+            service,
+            current_profile_id: cfg.active_profile_id.clone(),
+            profiles: cfg.profiles.clone(),
+            dpi_strategy: cfg.dpi_strategy.clone(),
+            blocked_countries: cfg.blocked_countries.clone(),
+            public_pool_enabled: cfg.public_pool_enabled,
+            public_sources: cfg.public_sources.clone(),
+            cache_path: Some(self.paths.tunnel_cache_file()),
+            cache_max_age_secs: 1800,
+            probe_timeout: AUTO_ROUTE_PROBE_TIMEOUT,
+            xray_bin: xray_bin.is_file().then_some(xray_bin),
+            allow_unpinned_xray: false,
+            secrets: Some(Arc::clone(&self.secrets)),
+            routing: Arc::clone(&self.routing),
+            dns_lookup: Some(Arc::clone(&self.dns_lookup)),
+            bridge: Some(Arc::clone(&self.bridge)),
+            xray_slot: Some(Arc::clone(&self.xray_slot)),
+        };
+
+        let app_handle = self.current_app_handle();
+        let res = AutoRouter::select_and_verify(req, move |progress: AutoRouteProgress| {
+            if let Some(h) = &app_handle {
+                let _ = h.emit(EVENT_AUTOROUTE_PROGRESS, &progress);
+            }
+        })
+        .await?;
+
+        let updated_cfg = {
+            let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(sel_id) = &res.selected_profile_id {
+                c.active_profile_id = Some(sel_id.clone());
+                if let Some(p) = c.profiles.iter_mut().find(|p| &p.id == sel_id) {
+                    p.last_latency_ms = Some(res.probe.latency_ms);
+                    p.last_country = res.probe.exit_country.clone();
+                }
+            }
+            c.clone()
+        };
+        self.persist_config(&updated_cfg)?;
+
+        {
+            let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            flags.target_label = res.target_label.clone();
+            flags.exit_ip = res.probe.exit_ip.clone();
+            flags.exit_country = res.probe.exit_country.clone();
+            flags.last_latency_ms = Some(res.probe.latency_ms);
+        }
+        self.emit_route_state();
+        Ok(res)
+    }
+
+    pub async fn scan_public_tunnels(
+        &self,
+        service: AiService,
+        force_fresh: bool,
+    ) -> Result<Vec<VerifiedTunnel>> {
+        let cfg = self.snapshot_config();
+        let sources = if cfg.public_sources.is_empty() {
+            default_public_proxy_sources()
+        } else {
+            cfg.public_sources
+        };
+        let cache_path = self.paths.tunnel_cache_file();
+        let mut cache = TunnelCache::load(&cache_path).unwrap_or_default();
+        let app_handle = self.current_app_handle();
+
+        let on_progress = move |progress: ScanProgress| {
+            if let Some(h) = &app_handle {
+                let _ = h.emit(EVENT_TUNNEL_SCAN_PROGRESS, &progress);
+            }
+        };
+
+        let mut tunnels = if force_fresh {
+            TunnelFinder::scan_fresh(
+                &sources,
+                service,
+                &mut cache,
+                &cfg.blocked_countries,
+                on_progress,
+            )
+            .await?
+        } else {
+            TunnelFinder::scan(
+                &sources,
+                service,
+                &mut cache,
+                &cfg.blocked_countries,
+                on_progress,
+            )
+            .await?
+        };
+        let _ = cache.save_atomic(&cache_path);
+        for t in &mut tunnels {
+            t.uri = redact_secrets(&t.uri);
+        }
+        Ok(tunnels)
+    }
+
+    pub async fn set_dpi_strategy(&self, strategy: DpiStrategy) -> Result<DpiStrategy> {
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.dpi_strategy = strategy.clone();
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        self.bridge.swap_dpi(strategy.clone());
+        self.dns_router.update_dpi(strategy.clone());
+
+        match &strategy {
+            DpiStrategy::ExternalPacketEngine { preset } => {
+                if !self.is_test {
+                    let hosts = collect_routing_domains(&updated.routing);
+                    let resp = self
+                        .send_elevated(HelperRequest::StartWinws {
+                            preset: preset.clone(),
+                            hosts,
+                        })
+                        .await?;
+                    ensure_helper_ok(resp)?;
+                    self.flags
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .winws_active = true;
+                }
+            }
+            _ => {
+                let was_winws = self
+                    .flags
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .winws_active;
+                if was_winws && !self.is_test {
+                    let _ = self
+                        .send_elevated_if_running(HelperRequest::StopWinws)
+                        .await;
+                    self.flags
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .winws_active = false;
+                }
+            }
+        }
+
+        self.emit_route_state();
+        Ok(strategy)
+    }
+
+    pub async fn probe_dpi_strategies(&self, host: Option<String>) -> Result<DpiProbeReportView> {
+        let target_host = host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("cloudcode-pa.googleapis.com")
+            .to_string();
+
+        let ip = match self.dns_router.resolve_a(&target_host).await {
+            Ok(ips) if !ips.is_empty() => ips[0],
+            _ => tokio::net::lookup_host((target_host.as_str(), 443))
+                .await
+                .map_err(|e| {
+                    DesktopError::InvalidInput(format!(
+                        "failed to resolve `{target_host}` for DPI probe: {e}"
+                    ))
+                })?
+                .next()
+                .map(|a| a.ip())
+                .ok_or_else(|| {
+                    DesktopError::InvalidInput(format!(
+                        "no IP addresses resolved for `{target_host}`"
+                    ))
+                })?,
+        };
+
+        let report = probe_userspace_strategies(&target_host, ip, DPI_PROBE_TIMEOUT).await;
+        Ok(DpiProbeReportView::from(report))
+    }
+
+    pub async fn toggle_windows_pac(&self, enabled: bool) -> Result<bool> {
+        if self.is_test {
+            self.flags
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .windows_pac_enabled = enabled;
+            return Ok(enabled);
+        }
+
+        let port = self.bridge.bound_port();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if enabled {
+                windows_pac::enable_selective_pac(port)?;
+            } else {
+                let _ = windows_pac::disable_owned_pac()?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| DesktopError::InvalidInput(format!("PAC toggle task failed: {e}")))??;
+
+        self.flags
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .windows_pac_enabled = enabled;
+        self.emit_route_state();
+        Ok(enabled)
+    }
+
+    pub async fn toggle_windows_proxy_env(&self, enabled: bool) -> Result<bool> {
+        if self.is_test {
+            self.flags
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .windows_proxy_env_enabled = enabled;
+            return Ok(enabled);
+        }
+
+        let port = self.bridge.bound_port();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if enabled {
+                windows_pac::set_user_proxy_env(port)?;
+            } else {
+                let _ = windows_pac::clear_owned_proxy_env()?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| DesktopError::InvalidInput(format!("proxy env toggle task failed: {e}")))??;
+
+        self.flags
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .windows_proxy_env_enabled = enabled;
+        self.emit_route_state();
+        Ok(enabled)
+    }
+
+    pub async fn toggle_split_wintun(&self, enabled: bool) -> Result<bool> {
+        if self.is_test {
+            let updated = {
+                let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+                cfg.wintun_enabled = enabled;
+                cfg.clone()
+            };
+            self.persist_config(&updated)?;
+            self.flags
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .split_wintun_enabled = enabled;
+            return Ok(enabled);
+        }
+
+        if enabled {
+            let elevated_wintun = self.paths.elevated_bin_dir().join("wintun.dll");
+            if !elevated_wintun.is_file() {
+                let local_wintun = self.paths.local_bin_dir().join("wintun.dll");
+                if !local_wintun.is_file() {
+                    return Err(DesktopError::NotFound(
+                        "wintun.dll is not downloaded yet; download the Wintun sidecar first"
+                            .to_string(),
+                    ));
+                }
+                let stage_resp = self
+                    .send_elevated(HelperRequest::StageBinary {
+                        kind: SidecarKind::Wintun,
+                        source_path: local_wintun,
+                    })
+                    .await?;
+                ensure_helper_ok(stage_resp)?;
+            }
+
+            let cfg = self.snapshot_config();
+            let domains = collect_routing_domains(&cfg.routing);
+            let resp = self
+                .send_elevated(HelperRequest::StartSplitTun {
+                    bridge_port: self.bridge.bound_port(),
+                    domains,
+                    dns_servers: cfg.dns_servers,
+                    routing: cfg.routing,
+                    dpi: cfg.dpi_strategy,
+                    allowed_exes: cfg.wintun_allowed_exes,
+                })
+                .await?;
+            ensure_helper_ok(resp)?;
+        } else if let Some(resp) = self
+            .send_elevated_if_running(HelperRequest::StopSplitTun)
+            .await?
+        {
+            ensure_helper_ok(resp)?;
+        }
+
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.wintun_enabled = enabled;
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        {
+            let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            flags.split_wintun_enabled = enabled;
+            flags.system_nrpt_enabled = enabled;
+        }
+        self.emit_route_state();
+        Ok(enabled)
+    }
+
+    pub fn export_browser_extension_cmd(&self, dest_dir: Option<String>) -> Result<PathBuf> {
+        let target_dir = dest_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.paths.data_dir.join("browser-extension"));
+
+        let routing = self
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let port = self.bridge.bound_port();
+        let pac_script = generate_pac(&routing, port, true);
+        export_browser_extension(&target_dir, port, &pac_script)?;
+        self.logger.push(
+            LogLevel::Info,
+            "Extension",
+            format!(
+                "Exported browser extension bundle to {}",
+                target_dir.display()
+            ),
+        );
+        Ok(target_dir)
+    }
+
+    pub fn save_routing_rules(
+        &self,
+        routing: RoutingConfig,
+        public_sources: Option<Vec<String>>,
+        blocked_countries: Option<Vec<String>>,
+        wintun_allowed_exes: Option<Option<Vec<String>>>,
+        public_pool_enabled: Option<bool>,
+    ) -> Result<RoutingConfig> {
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.routing = routing.clone();
+            if let Some(sources) = public_sources {
+                cfg.public_sources = sources;
+            }
+            if let Some(blocked) = blocked_countries {
+                cfg.blocked_countries = blocked;
+            }
+            if let Some(allowed) = wintun_allowed_exes {
+                cfg.wintun_allowed_exes = allowed;
+            }
+            if let Some(pool) = public_pool_enabled {
+                cfg.public_pool_enabled = pool;
+            }
+            cfg.clone()
+        };
+        *self.routing.write().unwrap_or_else(|p| p.into_inner()) = routing.clone();
+        self.persist_config(&updated)?;
+        self.emit_route_state();
+        Ok(routing)
+    }
+
+    // -------------------------------------------------------------------------
+    // DNS (Tab 3)
+    // -------------------------------------------------------------------------
+
+    pub fn list_dns_servers(&self) -> Vec<DnsServerConfig> {
+        self.config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .dns_servers
+            .clone()
+    }
+
+    pub fn save_custom_dns(&self, mut server: DnsServerConfig) -> Result<DnsServerConfig> {
+        if server.name.trim().is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "DNS server name must not be empty".to_string(),
+            ));
+        }
+        if server.endpoint.trim().is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "DNS server endpoint must not be empty".to_string(),
+            ));
+        }
+        if server.id.trim().is_empty() {
+            server.id = format!("custom-{}", slugify_identifier(&server.name));
+        }
+        server.built_in = false;
+
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = cfg.dns_servers.iter_mut().find(|s| s.id == server.id) {
+                if existing.built_in {
+                    return Err(DesktopError::InvalidInput(format!(
+                        "built-in DNS server `{}` cannot be overwritten",
+                        server.id
+                    )));
+                }
+                *existing = server.clone();
+            } else {
+                cfg.dns_servers.push(server.clone());
+            }
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        self.dns_router
+            .update_servers(updated.dns_servers, updated.active_dns_id);
+        Ok(server)
+    }
+
+    pub fn delete_custom_dns(&self, server_id: &str) -> Result<()> {
+        let target = server_id.trim();
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            let idx = cfg
+                .dns_servers
+                .iter()
+                .position(|s| s.id == target)
+                .ok_or_else(|| {
+                    DesktopError::NotFound(format!("DNS server `{target}` not found"))
+                })?;
+            if cfg.dns_servers[idx].built_in {
+                return Err(DesktopError::InvalidInput(format!(
+                    "built-in DNS server `{target}` cannot be deleted"
+                )));
+            }
+            cfg.dns_servers.remove(idx);
+            if cfg.active_dns_id.as_deref() == Some(target) {
+                cfg.active_dns_id = cfg.dns_servers.first().map(|s| s.id.clone());
+            }
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        self.dns_router
+            .update_servers(updated.dns_servers, updated.active_dns_id);
+        Ok(())
+    }
+
+    pub fn import_mobileconfig_cmd(
+        &self,
+        path: Option<String>,
+        content_base64: Option<String>,
+    ) -> Result<Vec<DnsServerConfig>> {
+        let bytes = if let Some(b64) = content_base64
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if b64.trim_start().starts_with("<?xml") || b64.trim_start().starts_with("<plist") {
+                b64.as_bytes().to_vec()
+            } else {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| {
+                        DesktopError::InvalidInput(format!("invalid mobileconfig base64: {e}"))
+                    })?
+            }
+        } else if let Some(p) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            std::fs::read(p)?
+        } else {
+            return Err(DesktopError::InvalidInput(
+                "either `path` or `content_base64` is required for mobileconfig import".to_string(),
+            ));
+        };
+
+        let parsed = parse_mobileconfig(&bytes)?;
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            for srv in &parsed {
+                if let Some(existing) = cfg.dns_servers.iter_mut().find(|s| s.id == srv.id) {
+                    if !existing.built_in {
+                        *existing = srv.clone();
+                    }
+                } else {
+                    cfg.dns_servers.push(srv.clone());
+                }
+            }
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        self.dns_router
+            .update_servers(updated.dns_servers, updated.active_dns_id);
+        Ok(parsed)
+    }
+
+    pub fn select_active_dns(&self, server_id: &str) -> Result<String> {
+        let target = server_id.trim();
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            if !cfg.dns_servers.iter().any(|s| s.id == target) {
+                return Err(DesktopError::NotFound(format!(
+                    "DNS server `{target}` not found"
+                )));
+            }
+            cfg.active_dns_id = Some(target.to_string());
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        self.dns_router
+            .update_servers(updated.dns_servers, updated.active_dns_id);
+        Ok(target.to_string())
+    }
+
+    pub async fn run_dns_benchmark_cmd(
+        &self,
+        server_ids: Option<Vec<String>>,
+        verify_api: bool,
+    ) -> Result<Vec<DnsBenchRow>> {
+        let cfg = self.snapshot_config();
+        let servers: Vec<DnsServerConfig> = match server_ids {
+            Some(ids) if !ids.is_empty() => cfg
+                .dns_servers
+                .into_iter()
+                .filter(|s| ids.iter().any(|id| id == &s.id))
+                .collect(),
+            _ => cfg.dns_servers,
+        };
+
+        let app_handle = self.current_app_handle();
+        let rows = run_dns_benchmark(&servers, &cfg.dpi_strategy, verify_api, move |row| {
+            if let Some(h) = &app_handle {
+                let _ = h.emit(EVENT_DNS_BENCH_PROGRESS, &row);
+            }
+        })
+        .await;
+        Ok(rows)
+    }
+
+    pub async fn toggle_system_nrpt(&self, enabled: bool) -> Result<bool> {
+        if self.is_test {
+            self.flags
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .system_nrpt_enabled = enabled;
+            return Ok(enabled);
+        }
+
+        if enabled {
+            let cfg = self.snapshot_config();
+            let domains = collect_routing_domains(&cfg.routing);
+            let resp = self
+                .send_elevated(HelperRequest::EnableSessionNrpt {
+                    domains,
+                    dns_servers: cfg.dns_servers,
+                    routing: cfg.routing,
+                    dpi: cfg.dpi_strategy,
+                })
+                .await?;
+            ensure_helper_ok(resp)?;
+        } else if let Some(resp) = self
+            .send_elevated_if_running(HelperRequest::DisableSessionNrpt)
+            .await?
+        {
+            ensure_helper_ok(resp)?;
+        }
+
+        self.flags
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .system_nrpt_enabled = enabled;
+        self.emit_route_state();
+        Ok(enabled)
+    }
+
+    pub async fn apply_manual_adapter_dns_cmd(
+        &self,
+        adapters: Vec<String>,
+        ipv4: Vec<String>,
+        ipv6: Vec<String>,
+    ) -> Result<String> {
+        let mut parsed_v4 = Vec::with_capacity(ipv4.len());
+        for raw in &ipv4 {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let ip: Ipv4Addr = trimmed.parse().map_err(|_| {
+                DesktopError::InvalidInput(format!("invalid IPv4 DNS address `{trimmed}`"))
+            })?;
+            parsed_v4.push(ip);
+        }
+        let mut parsed_v6 = Vec::with_capacity(ipv6.len());
+        for raw in &ipv6 {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let ip: Ipv6Addr = trimmed.parse().map_err(|_| {
+                DesktopError::InvalidInput(format!("invalid IPv6 DNS address `{trimmed}`"))
+            })?;
+            parsed_v6.push(ip);
+        }
+        windows_dns::validate_manual_adapter_ips(&parsed_v4, &parsed_v6)?;
+
+        let target_adapters = if adapters.is_empty() {
+            windows_dns::list_network_adapters()
+                .await?
+                .into_iter()
+                .filter(|a| a.status.eq_ignore_ascii_case("Up"))
+                .map(|a| a.name)
+                .collect()
+        } else {
+            adapters
+        };
+        if target_adapters.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "no active network adapters specified or found".to_string(),
+            ));
+        }
+
+        if self.is_test {
+            return Ok("manual adapter DNS validated (test mode)".to_string());
+        }
+
+        let resp = self
+            .send_elevated(HelperRequest::ApplyManualAdapterDns {
+                adapters: target_adapters,
+                v4: parsed_v4,
+                v6: parsed_v6,
+            })
+            .await?;
+        ensure_helper_ok(resp)
+    }
+
+    pub async fn restore_system_dns(&self) -> Result<String> {
+        if self.is_test {
+            self.flags
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .system_nrpt_enabled = false;
+            return Ok("system DNS restored (test mode)".to_string());
+        }
+
+        let msg = if let Some(resp) = self
+            .send_elevated_if_running(HelperRequest::RestoreDns)
+            .await?
+        {
+            ensure_helper_ok(resp)?
+        } else {
+            let resp = self.send_elevated(HelperRequest::RestoreDns).await?;
+            ensure_helper_ok(resp)?
+        };
+        self.flags
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .system_nrpt_enabled = false;
+        self.emit_route_state();
+        Ok(msg)
+    }
+
+    pub async fn full_reset_dns_nrpt(&self) -> Result<String> {
+        if self.is_test {
+            self.flags
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .system_nrpt_enabled = false;
+            return Ok("full DNS and NRPT reset (test mode)".to_string());
+        }
+
+        let resp = self.send_elevated(HelperRequest::FullResetDns).await?;
+        let msg = ensure_helper_ok(resp)?;
+        self.flags
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .system_nrpt_enabled = false;
+        self.emit_route_state();
+        Ok(msg)
+    }
+
+    // -------------------------------------------------------------------------
+    // Logs (Tab 4)
+    // -------------------------------------------------------------------------
+
+    pub fn get_logs(&self) -> Vec<LogEntry> {
+        self.logger.snapshot()
+    }
+
+    pub fn clear_logs(&self) {
+        self.logger.clear();
+    }
+
+    pub fn export_redacted_logs(&self, dest_path: Option<PathBuf>) -> Result<String> {
+        let entries = self.logger.snapshot();
+        let mut text = String::new();
+        for e in entries {
+            let line = format!(
+                "[{}] [{:?}] [{}] {}\n",
+                e.timestamp_ms, e.level, e.subsystem, e.message
+            );
+            text.push_str(&redact_secrets(&line));
+        }
+
+        if let Some(path) = dest_path {
+            write_atomic_bytes(&path, text.as_bytes())?;
+        }
+        Ok(text)
+    }
+
+    // -------------------------------------------------------------------------
+    // Diagnostics (Tab 5)
+    // -------------------------------------------------------------------------
+
+    pub async fn run_service_diagnostics_cmd(
+        &self,
+        service: AiService,
+    ) -> Result<ServiceProbeResult> {
+        let blocked = self.snapshot_config().blocked_countries;
+        let port = self.bridge.bound_port();
+        Ok(run_service_diagnostics(port, service, &blocked).await)
+    }
+
+    pub async fn run_client_audit_cmd(&self) -> Result<Vec<ClientAuditItem>> {
+        let apps = self.scan_apps().await?;
+        let shim_exe = self.resolve_shim_exe()?;
+        let port = self.bridge.bound_port();
+        let backup_dir = self.paths.app_backups_dir();
+
+        tokio::task::spawn_blocking(move || run_client_audit(&apps, &shim_exe, port, &backup_dir))
+            .await
+            .map_err(|e| DesktopError::InvalidInput(format!("client audit task failed: {e}")))
+    }
+
+    pub async fn run_system_conflict_scan_cmd(&self) -> Result<SystemConflictReport> {
+        let port = self.bridge.bound_port();
+        tokio::task::spawn_blocking(move || run_system_conflict_scan(port))
+            .await
+            .map_err(|e| {
+                DesktopError::InvalidInput(format!("system conflict scan task failed: {e}"))
+            })
+    }
+
+    // -------------------------------------------------------------------------
+    // Lifecycle & Shutdown
+    // -------------------------------------------------------------------------
+
+    /// Cleanly terminates `XraySupervisor`, requests graceful `elevated-helper` teardown,
+    /// stops the local bridge listener, and halts the log event forwarder.
+    pub async fn shutdown(&self) {
+        let _ = self.log_forward_stop.send(true);
+        self.stop_xray_sidecar();
+
+        let maybe_client = {
+            let mut guard = self.elevated_client.lock().await;
+            guard.take()
+        };
+        if let Some(client) = maybe_client
+            && client.is_alive()
+        {
+            let _ = tokio::time::timeout(ELEVATED_SHUTDOWN_TIMEOUT, client.shutdown()).await;
+        }
+
+        self.bridge.shutdown();
+    }
+
+    fn stop_xray_sidecar(&self) {
+        if let Ok(mut guard) = self.xray_slot.lock()
+            && let Some(mut sup) = guard.take()
+        {
+            sup.stop();
+        }
+    }
+
+    async fn send_elevated(&self, req: HelperRequest) -> Result<HelperResponse> {
+        let mut guard = self.elevated_client.lock().await;
+        if let Some(client) = guard.as_ref()
+            && client.is_alive()
+        {
+            match client.send(req.clone()).await {
+                Ok(resp) => return Ok(resp),
+                Err(_) => {
+                    *guard = None;
+                }
+            }
+        }
+
+        let helper_exe = self.resolve_elevated_helper_exe()?;
+        let client = ElevatedClient::ensure_running(&helper_exe, std::process::id()).await?;
+        let resp = client.send(req).await?;
+        *guard = Some(client);
+        Ok(resp)
+    }
+
+    async fn send_elevated_if_running(&self, req: HelperRequest) -> Result<Option<HelperResponse>> {
+        let mut guard = self.elevated_client.lock().await;
+        let Some(client) = guard.as_ref() else {
+            return Ok(None);
+        };
+        if !client.is_alive() {
+            *guard = None;
+            return Ok(None);
+        }
+        match client.send(req).await {
+            Ok(resp) => Ok(Some(resp)),
+            Err(_) => {
+                *guard = None;
+                Ok(None)
+            }
+        }
+    }
+
+    fn resolve_install_dir(&self) -> Result<PathBuf> {
+        let exe = std::env::current_exe()?;
+        exe.parent().map(PathBuf::from).ok_or_else(|| {
+            DesktopError::NotFound("unable to determine installation directory".to_string())
+        })
+    }
+
+    fn resolve_shim_exe(&self) -> Result<PathBuf> {
+        let dir = self.resolve_install_dir()?;
+        let direct = dir.join("agent-ai-shim.exe");
+        if direct.is_file() {
+            return Ok(direct);
+        }
+        Ok(self.paths.local_bin_dir().join("agent-ai-shim.exe"))
+    }
+
+    fn resolve_elevated_helper_exe(&self) -> Result<PathBuf> {
+        let dir = self.resolve_install_dir()?;
+        let direct = dir.join("agent-ai-elevated-helper.exe");
+        if direct.is_file() {
+            return Ok(direct);
+        }
+        let local = self
+            .paths
+            .local_bin_dir()
+            .join("agent-ai-elevated-helper.exe");
+        if local.is_file() {
+            return Ok(local);
+        }
+        Err(DesktopError::NotFound(format!(
+            "agent-ai-elevated-helper.exe not found in `{}`",
+            dir.display()
+        )))
+    }
+
+    fn update_profile_credentials(
+        &self,
+        profile_id: &str,
+        username: Option<&str>,
+        password: Option<&str>,
+        existing_ref: Option<String>,
+    ) -> Result<Option<String>> {
+        let user = username.map(str::trim).unwrap_or("");
+        let pass = password.map(str::trim).unwrap_or("");
+        if user.is_empty() && pass.is_empty() {
+            return Ok(existing_ref);
+        }
+        let key = format!("profile:{profile_id}:creds");
+        self.secrets.put(&key, &format!("{user}:{pass}"))?;
+        Ok(Some(key))
+    }
+
+    fn initial_upstream_for_config(cfg: &AppConfig, secrets: &SecretStore) -> UpstreamTarget {
+        let Some(active_id) = cfg.active_profile_id.as_deref() else {
+            return UpstreamTarget::Direct;
+        };
+        let Some(profile) = cfg.profiles.iter().find(|p| p.id == active_id) else {
+            return UpstreamTarget::Direct;
+        };
+        match &profile.kind {
+            ProfileKind::Direct | ProfileKind::PublicPool => UpstreamTarget::Direct,
+            ProfileKind::SmartDnsOnly => UpstreamTarget::SmartDnsDirect {
+                resolved_ips: Vec::new(),
+            },
+            ProfileKind::Http {
+                host,
+                port,
+                tls,
+                secret_ref,
+            } => {
+                let auth = load_secret_credentials(secrets, secret_ref.as_deref())
+                    .ok()
+                    .flatten();
+                if *tls {
+                    UpstreamTarget::Https {
+                        host: host.clone(),
+                        port: *port,
+                        sni: None,
+                        auth,
+                        allow_insecure: false,
+                    }
+                } else {
+                    UpstreamTarget::Http {
+                        host: host.clone(),
+                        port: *port,
+                        auth,
+                    }
+                }
+            }
+            ProfileKind::Socks {
+                version,
+                host,
+                port,
+                secret_ref,
+            } => {
+                let auth = load_secret_credentials(secrets, secret_ref.as_deref())
+                    .ok()
+                    .flatten();
+                build_socks_upstream(*version, host, *port, auth).1
+            }
+            ProfileKind::Xray { .. } => {
+                // Xray sidecar is started lazily on explicit activation or auto-route.
+                UpstreamTarget::Direct
+            }
+        }
+    }
+
+    fn label_for_active_profile(cfg: &AppConfig) -> String {
+        let Some(active_id) = cfg.active_profile_id.as_deref() else {
+            return "direct".to_string();
+        };
+        let Some(profile) = cfg.profiles.iter().find(|p| p.id == active_id) else {
+            return "direct".to_string();
+        };
+        match &profile.kind {
+            ProfileKind::Direct => "direct".to_string(),
+            ProfileKind::SmartDnsOnly => "smart-dns".to_string(),
+            ProfileKind::PublicPool => "public-pool".to_string(),
+            ProfileKind::Http {
+                host, port, tls, ..
+            } => format!("{}://{host}:{port}", if *tls { "https" } else { "http" }),
+            ProfileKind::Socks {
+                version,
+                host,
+                port,
+                ..
+            } => format!("{}://{host}:{port}", socks_scheme(*version)),
+            ProfileKind::Xray { summary, .. } => {
+                format!("xray://{}:{}", summary.host, summary.port)
+            }
+        }
+    }
+}
+
+fn ensure_helper_ok(resp: HelperResponse) -> Result<String> {
+    match resp {
+        HelperResponse::Ok { message, .. } => Ok(message),
+        HelperResponse::Err { message } => Err(DesktopError::InvalidInput(format!(
+            "elevated helper error: {message}"
+        ))),
+    }
+}
+
+fn profile_to_view(profile: &ProxyProfile, active: bool) -> ProxyProfileView {
+    match &profile.kind {
+        ProfileKind::Direct => ProxyProfileView {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            kind_label: "direct".to_string(),
+            host: None,
+            port: None,
+            transport: None,
+            security: None,
+            sni: None,
+            has_secret: false,
+            enabled: profile.enabled,
+            active,
+            last_latency_ms: profile.last_latency_ms,
+            last_country: profile.last_country.clone(),
+        },
+        ProfileKind::SmartDnsOnly => ProxyProfileView {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            kind_label: "smart_dns_only".to_string(),
+            host: None,
+            port: None,
+            transport: None,
+            security: None,
+            sni: None,
+            has_secret: false,
+            enabled: profile.enabled,
+            active,
+            last_latency_ms: profile.last_latency_ms,
+            last_country: profile.last_country.clone(),
+        },
+        ProfileKind::PublicPool => ProxyProfileView {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            kind_label: "public_pool".to_string(),
+            host: None,
+            port: None,
+            transport: None,
+            security: None,
+            sni: None,
+            has_secret: false,
+            enabled: profile.enabled,
+            active,
+            last_latency_ms: profile.last_latency_ms,
+            last_country: profile.last_country.clone(),
+        },
+        ProfileKind::Http {
+            host,
+            port,
+            tls,
+            secret_ref,
+        } => ProxyProfileView {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            kind_label: if *tls { "https" } else { "http" }.to_string(),
+            host: Some(host.clone()),
+            port: Some(*port),
+            transport: Some("tcp".to_string()),
+            security: Some(if *tls { "tls" } else { "none" }.to_string()),
+            sni: None,
+            has_secret: secret_ref.is_some(),
+            enabled: profile.enabled,
+            active,
+            last_latency_ms: profile.last_latency_ms,
+            last_country: profile.last_country.clone(),
+        },
+        ProfileKind::Socks {
+            version,
+            host,
+            port,
+            secret_ref,
+        } => ProxyProfileView {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            kind_label: socks_scheme(*version).to_string(),
+            host: Some(host.clone()),
+            port: Some(*port),
+            transport: Some("tcp".to_string()),
+            security: Some(
+                if *version == SocksVersion::V5s {
+                    "tls"
+                } else {
+                    "none"
+                }
+                .to_string(),
+            ),
+            sni: None,
+            has_secret: secret_ref.is_some(),
+            enabled: profile.enabled,
+            active,
+            last_latency_ms: profile.last_latency_ms,
+            last_country: profile.last_country.clone(),
+        },
+        ProfileKind::Xray {
+            protocol, summary, ..
+        } => ProxyProfileView {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            kind_label: xray_protocol_label(*protocol).to_string(),
+            host: Some(summary.host.clone()),
+            port: Some(summary.port),
+            transport: Some(summary.transport.clone()),
+            security: Some(summary.security.clone()),
+            sni: summary.sni.clone(),
+            has_secret: true,
+            enabled: profile.enabled,
+            active,
+            last_latency_ms: profile.last_latency_ms,
+            last_country: profile.last_country.clone(),
+        },
+    }
+}
+
+fn xray_protocol_label(protocol: XrayProtocol) -> &'static str {
+    match protocol {
+        XrayProtocol::Vless => "vless",
+        XrayProtocol::Vmess => "vmess",
+        XrayProtocol::Trojan => "trojan",
+        XrayProtocol::Shadowsocks => "ss",
+    }
+}
+
+fn socks_scheme(version: SocksVersion) -> &'static str {
+    match version {
+        SocksVersion::V4 => "socks4",
+        SocksVersion::V4a => "socks4a",
+        SocksVersion::V5 => "socks5",
+        SocksVersion::V5h => "socks5h",
+        SocksVersion::V5s => "socks5s",
+    }
+}
+
+fn build_socks_upstream(
+    version: SocksVersion,
+    host: &str,
+    port: u16,
+    auth: Option<ProxyCredentials>,
+) -> (&'static str, UpstreamTarget) {
+    match version {
+        SocksVersion::V4 => (
+            "socks4",
+            UpstreamTarget::Socks4 {
+                host: host.to_string(),
+                port,
+                user_id: auth.map(|a| a.username),
+            },
+        ),
+        SocksVersion::V4a => (
+            "socks4a",
+            UpstreamTarget::Socks4a {
+                host: host.to_string(),
+                port,
+                user_id: auth.map(|a| a.username),
+            },
+        ),
+        SocksVersion::V5 => (
+            "socks5",
+            UpstreamTarget::Socks5 {
+                host: host.to_string(),
+                port,
+                auth,
+            },
+        ),
+        SocksVersion::V5h => (
+            "socks5h",
+            UpstreamTarget::Socks5h {
+                host: host.to_string(),
+                port,
+                auth,
+            },
+        ),
+        SocksVersion::V5s => (
+            "socks5s",
+            UpstreamTarget::Socks5s {
+                host: host.to_string(),
+                port,
+                sni: None,
+                auth,
+                allow_insecure: false,
+            },
+        ),
+    }
+}
+
+fn extract_upstream_credentials(upstream: &UpstreamTarget) -> Option<ProxyCredentials> {
+    match upstream {
+        UpstreamTarget::Http { auth, .. }
+        | UpstreamTarget::Https { auth, .. }
+        | UpstreamTarget::Socks5 { auth, .. }
+        | UpstreamTarget::Socks5h { auth, .. }
+        | UpstreamTarget::Socks5s { auth, .. } => auth.clone(),
+        UpstreamTarget::Socks4 { user_id, .. } | UpstreamTarget::Socks4a { user_id, .. } => {
+            user_id.as_ref().map(|u| ProxyCredentials {
+                username: u.clone(),
+                password: String::new(),
+            })
+        }
+        UpstreamTarget::Direct
+        | UpstreamTarget::SmartDnsDirect { .. }
+        | UpstreamTarget::Xray { .. } => None,
+    }
+}
+
+fn profile_secret_ref(kind: &ProfileKind) -> Option<&str> {
+    match kind {
+        ProfileKind::Http { secret_ref, .. } | ProfileKind::Socks { secret_ref, .. } => {
+            secret_ref.as_deref()
+        }
+        ProfileKind::Xray {
+            raw_uri_secret_ref, ..
+        } => Some(raw_uri_secret_ref.as_str()),
+        ProfileKind::Direct | ProfileKind::PublicPool | ProfileKind::SmartDnsOnly => None,
+    }
+}
+
+fn load_secret_credentials(
+    secrets: &SecretStore,
+    secret_ref: Option<&str>,
+) -> Result<Option<ProxyCredentials>> {
+    let Some(key) = secret_ref else {
+        return Ok(None);
+    };
+    let Some(raw) = secrets.get(key)? else {
+        return Ok(None);
+    };
+    let (username, password) = match raw.split_once(':') {
+        Some((u, p)) => (u.to_string(), p.to_string()),
+        None => (String::new(), raw),
+    };
+    Ok(Some(ProxyCredentials { username, password }))
+}
+
+fn collect_routing_domains(routing: &RoutingConfig) -> Vec<String> {
+    let mut domains = Vec::new();
+    for rule in routing
+        .ai_domains
+        .iter()
+        .chain(routing.custom_proxy_domains.iter())
+        .chain(routing.smart_dns_domains.iter())
+    {
+        let pat = rule
+            .pattern
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !pat.is_empty()
+            && windows_dns::validate_domain_label(&pat).is_ok()
+            && !domains.contains(&pat)
+        {
+            domains.push(pat);
+        }
+    }
+    domains
+}
+
+fn derive_release_asset_name(latest_version: Option<&str>, asset_url: &str) -> String {
+    if let Some(ver) = latest_version.map(str::trim).filter(|s| !s.is_empty()) {
+        let stripped = ver
+            .strip_prefix('v')
+            .or_else(|| ver.strip_prefix('V'))
+            .unwrap_or(ver);
+        return format!("AgentAIProxy-v{stripped}-windows-x64.zip");
+    }
+    if let Some(seg) = asset_url
+        .split('?')
+        .next()
+        .and_then(|u| u.rsplit('/').next())
+        .filter(|s| s.ends_with(".zip") && !s.contains(".."))
+    {
+        return seg.to_string();
+    }
+    "AgentAIProxy-windows-x64.zip".to_string()
+}
+
+fn extract_sidecar_binary_from_zip(
+    zip_path: &Path,
+    kind: SidecarKind,
+    target_file_name: &str,
+    dest_path: &Path,
+) -> Result<()> {
+    let file = std::fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| DesktopError::Archive(format!("failed to open zip archive: {e}")))?;
+
+    for idx in 0..archive.len().min(MAX_ZIP_ENTRIES) {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| DesktopError::Archive(format!("failed to read zip entry {idx}: {e}")))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(rel_path) = entry.enclosed_name() else {
+            continue;
+        };
+        let norm = rel_path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let matched = match kind {
+            SidecarKind::Wintun => norm.ends_with("amd64/wintun.dll") || norm == "wintun.dll",
+            SidecarKind::Xray => rel_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target_file_name)),
+        };
+
+        if matched {
+            let mut out = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest_path)?;
+            let mut total = 0u64;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = entry.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > MAX_SIDECAR_ARCHIVE_BYTES as u64 {
+                    return Err(DesktopError::Archive(
+                        "extracted sidecar exceeded size limit".to_string(),
+                    ));
+                }
+                out.write_all(&buf[..n])?;
+            }
+            out.sync_all()?;
+            return Ok(());
+        }
+    }
+
+    Err(DesktopError::Archive(format!(
+        "target binary `{target_file_name}` not found inside archive"
+    )))
+}
+
+fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<()> {
+    let file = std::fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| DesktopError::Archive(format!("failed to open update zip: {e}")))?;
+
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(DesktopError::Archive(format!(
+            "update archive has too many entries ({})",
+            archive.len()
+        )));
+    }
+
+    std::fs::create_dir_all(dest_dir)?;
+    let mut total_bytes = 0u64;
+
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| DesktopError::Archive(format!("zip entry error: {e}")))?;
+        let Some(rel_path) = entry.enclosed_name() else {
+            return Err(DesktopError::Archive(
+                "update archive contains unsafe path traversal entry".to_string(),
+            ));
+        };
+        for comp in rel_path.components() {
+            if !matches!(comp, Component::Normal(_)) {
+                return Err(DesktopError::Archive(
+                    "update archive contains disallowed path component".to_string(),
+                ));
+            }
+        }
+
+        let target = dest_dir.join(&rel_path);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target)?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&target)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = entry.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(n as u64);
+            if total_bytes > MAX_EXTRACTED_UPDATE_BYTES {
+                return Err(DesktopError::Archive(
+                    "extracted update exceeded maximum size limit".to_string(),
+                ));
+            }
+            out.write_all(&buf[..n])?;
+        }
+        out.sync_all()?;
+    }
+    Ok(())
+}
+
+fn unwrap_single_root_dir(staging_dir: &Path) -> PathBuf {
+    let Ok(entries) = std::fs::read_dir(staging_dir) else {
+        return staging_dir.to_path_buf();
+    };
+    let items: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    if items.len() == 1 && items[0].is_dir() && items[0].join("AgentAIProxy.exe").is_file() {
+        items[0].clone()
+    } else {
+        staging_dir.to_path_buf()
+    }
+}
+
+fn load_custom_apps_file(path: &Path) -> Vec<AppEntry> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<AppEntry>>(&raw).unwrap_or_default()
+}
+
+fn write_atomic_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        DesktopError::InvalidInput(format!("target path has no parent: {}", target.display()))
+    })?;
+    std::fs::create_dir_all(parent)?;
+
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.tmp");
+    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(DesktopError::Io(err));
+    }
+    Ok(())
+}
+
+fn require_non_empty_host(host: Option<&str>) -> Result<String> {
+    let h = host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DesktopError::InvalidInput("proxy host must not be empty".to_string()))?;
+    if h.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(DesktopError::InvalidInput(
+            "proxy host contains whitespace or control characters".to_string(),
+        ));
+    }
+    Ok(h.to_string())
+}
+
+fn require_port(port: Option<u16>) -> Result<u16> {
+    port.filter(|&p| p > 0)
+        .ok_or_else(|| DesktopError::InvalidInput("port must be 1..=65535".to_string()))
+}
+
+fn generate_profile_id(prefix: &str, hint: &str) -> String {
+    let slug = slugify_identifier(hint);
+    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = unix_millis_u64() % 100_000;
+    format!("{prefix}-{slug}-{ts}{seq}")
+}
+
+fn slugify_identifier(input: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "item".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn percent_decode_simple(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn unix_millis_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}

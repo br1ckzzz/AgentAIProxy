@@ -1,0 +1,42 @@
+[package]
+name = "agent-ai-proxy-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "agent_ai_proxy_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "AgentAIProxy"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+agent-ai-proxy-app-manager = { path = "../app-manager" }
+agent-ai-proxy-core = { path = "../core" }
+agent-ai-proxy-dns-engine = { path = "../dns-engine" }
+agent-ai-proxy-elevated-helper = { path = "../elevated-helper" }
+agent-ai-proxy-net-engine = { path = "../net-engine" }
+base64.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+thiserror.workspace = true
+tokio = { version = "1.43", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["fmt", "registry"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile.workspace = true

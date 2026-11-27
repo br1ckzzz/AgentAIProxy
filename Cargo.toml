@@ -8,6 +8,7 @@ members = [
     "crates/elevated-helper",
     "crates/shim",
     "crates/app-manager",
+    "crates/desktop",
 ]
 
 [workspace.package]
