@@ -35,6 +35,7 @@ $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $RepoRoot "dist"
 }
+$OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
 $TauriConfPath = Join-Path $RepoRoot "crates\desktop\tauri.conf.json"
 
 if (-not (Test-Path -LiteralPath $TauriConfPath -PathType Leaf)) {
@@ -119,6 +120,7 @@ New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
 $ZipName = "AgentAIProxy-v$Version-windows-x64.zip"
 $ZipPath = Join-Path $OutDir $ZipName
+$ZipPartPath = Join-Path $OutDir (".{0}.part.{1}.{2}" -f $ZipName, $PID, ([Guid]::NewGuid().ToString("N")))
 $SumsPath = Join-Path $OutDir "SHA256SUMS.txt"
 $StagingDir = Join-Path $OutDir "staging"
 
@@ -140,14 +142,10 @@ try {
         Copy-Item -LiteralPath (Join-Path $ExtSourceDir $extFile) -Destination (Join-Path $StagedExtDir $extFile) -Force
     }
 
-    if (Test-Path -LiteralPath $ZipPath) {
-        Remove-Item -LiteralPath $ZipPath -Force
-    }
-
     $StagingRootFull = (Resolve-Path -LiteralPath $StagingDir).Path
     $StagedFiles = Get-ChildItem -LiteralPath $StagingRootFull -Recurse -File | Sort-Object FullName
 
-    $zip = [System.IO.Compression.ZipFile]::Open($ZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    $zip = [System.IO.Compression.ZipFile]::Open($ZipPartPath, [System.IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($file in $StagedFiles) {
             $relPath = $file.FullName.Substring($StagingRootFull.Length).TrimStart('\', '/')
@@ -163,8 +161,18 @@ try {
     finally {
         $zip.Dispose()
     }
+
+    if (Test-Path -LiteralPath $ZipPath) {
+        [System.IO.File]::Replace($ZipPartPath, $ZipPath, [NullString]::Value)
+    }
+    else {
+        [System.IO.File]::Move($ZipPartPath, $ZipPath)
+    }
 }
 finally {
+    if (Test-Path -LiteralPath $ZipPartPath) {
+        Remove-Item -LiteralPath $ZipPartPath -Force -ErrorAction SilentlyContinue
+    }
     if (Test-Path -LiteralPath $StagingDir) {
         Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
     }

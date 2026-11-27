@@ -27,6 +27,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+$OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
+
 # Ensure TLS 1.2 is enabled for GitHub / wintun.net downloads on Windows PowerShell 5.1.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
@@ -154,7 +156,7 @@ function Move-FileAtomic {
     try {
         [System.IO.File]::Copy($SourcePath, $stageInDest, $false)
         if (Test-Path -LiteralPath $DestinationPath) {
-            [System.IO.File]::Replace($stageInDest, $DestinationPath, $null)
+            [System.IO.File]::Replace($stageInDest, $DestinationPath, [NullString]::Value)
         }
         else {
             [System.IO.File]::Move($stageInDest, $DestinationPath)

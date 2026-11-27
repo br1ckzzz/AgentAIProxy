@@ -16,7 +16,7 @@
 | `crates/shim` | Легковесный лаунчер (`agent-ai-shim.exe`) для запуска IDE/CLI через локальный прокси и атомарного применения обновлений (`--apply-update`). |
 | `crates/app-manager` | Обратимая настройка приложений с SHA-256 бэкапами, экспорт PAC и браузерного расширения, аудит и диагностика, модуль офлайн-восстановления и клиент GitHub Releases. |
 | `crates/desktop` | Tauri v2 бэкенд (`AgentAIProxy.exe`), системный трей, единый координатор состояния и CLI-режим восстановления (`--recover`). |
-| `ui/` | 5-вкладочный интерфейс на React 18 + TypeScript + Vite (Обзор, Приложения, Прокси и туннели, DNS и маршруты, Диагностика и настройки). |
+| `ui/` | 5-вкладочный интерфейс на React 19 + TypeScript + Vite (**Приложения**, **Подключение**, **DNS**, **Журнал**, **Диагностика**). |
 | `browser-extension/` | Расширение Manifest V3 для выборочного проксирования AI-доменов в Chromium-браузерах. |
 
 ## Основные возможности
@@ -75,7 +75,7 @@ powershell -ExecutionPolicy Bypass -File scripts/fetch-sidecars.ps1 -VerifyOnly
 powershell -ExecutionPolicy Bypass -File scripts/fetch-sidecars.ps1 -OutDir "C:\Tools\AgentAIProxy\bin" -Force
 ```
 
-Сайдкары также можно скачать напрямую из UI (вкладка **Диагностика и настройки**) с тем же двойным контролем SHA-256.
+Сайдкары также можно скачать напрямую из UI: вкладка **«Подключение»** → *«Дополнительные настройки (правила доменов, расширение браузера, sidecars)»* — с тем же двойным контролем SHA-256.
 
 ## Портативная сборка (`dist/`)
 
@@ -98,16 +98,18 @@ powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1
 
 ```powershell
 # Предварительный просмотр действий без изменения системы (выводит JSON-отчёт)
-.\target\release\AgentAIProxy.exe --recover --dry-run
+.\target\release\AgentAIProxy.exe --recover --dry-run | Out-String
 
 # Выполнить полное восстановление (отключает PAC/Proxy env/NRPT/Wintun и откатывает конфиги по SHA-256 бэкапам)
-.\target\release\AgentAIProxy.exe --recover
+.\target\release\AgentAIProxy.exe --recover | Out-String
 ```
+
+> **Примечание для PowerShell:** release-сборка компилируется с `windows_subsystem = "windows"`, поэтому в PowerShell передавайте вывод через конвейер (например, `.\AgentAIProxy.exe --recover --dry-run | Out-String`), чтобы оболочка дождалась завершения процесса и корректно отобразила JSON-отчёт.
 
 ## Обновления через приватные GitHub Releases
 
 Встроенный апдейтер проверяет релизы репозитория `br1ckzzz/AgentAIProxy` через GitHub API:
 
-1. Для приватного репозитория укажите персональный токен (GitHub PAT с правом чтения релизов) во вкладке **Диагностика и настройки** — токен сохраняется в зашифрованном DPAPI-хранилище и отправляется только на `api.github.com` / `github.com`.
+1. Для приватного репозитория укажите персональный токен (GitHub PAT с правом чтения релизов) в окне настроек обновлений (кнопка **⚙** в нижней части боковой панели) — токен сохраняется в зашифрованном DPAPI-хранилище и отправляется только на `api.github.com` / `github.com`.
 2. При обновлении скачиваются архив `AgentAIProxy-v<version>-windows-x64.zip` и `SHA256SUMS.txt`, выполняется проверка SHA-256.
 3. После проверки архив безопасно распаковывается во временный каталог, запускается `agent-ai-shim.exe --apply-update <staging_dir> <install_dir> <parent_pid>`, который дожидается выхода `AgentAIProxy.exe`, атомарно заменяет файлы (с откатом при ошибке) и перезапускает приложение.
