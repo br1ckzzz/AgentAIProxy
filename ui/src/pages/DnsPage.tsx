@@ -5,7 +5,6 @@ import {
   fullResetDnsNrpt,
   importMobileconfig,
   restoreSystemDns,
-  runDnsBenchmark,
   saveCustomDns,
   selectActiveDns,
   toggleSystemNrpt,
@@ -142,6 +141,7 @@ export function DnsPage({
     setDnsFormError(null);
     const validated = validateCustomDnsInput({
       id: editingId,
+      existingIds: servers.map((s) => s.id),
       name,
       protocol,
       endpoint,
@@ -173,9 +173,12 @@ export function DnsPage({
   const handlePickFastest = async () => {
     setBusyKey("fastest");
     try {
-      let rows = Object.values(benchRows);
+      const activeServerIds = new Set(servers.map((s) => s.id));
+      let rows = Object.values(benchRows).filter((r) => activeServerIds.has(r.server_id));
       if (rows.length === 0) {
-        rows = await onStartBenchmark(undefined, verifyApi);
+        rows = (await onStartBenchmark(undefined, verifyApi)).filter((r) =>
+          activeServerIds.has(r.server_id),
+        );
       }
       const sorted = sortDnsRowsByLatency(rows);
       const best = sorted.find(
@@ -457,7 +460,7 @@ export function DnsPage({
                           onClick={async () => {
                             setBusyKey(`ping_${srv.id}`);
                             try {
-                              await runDnsBenchmark({ serverIds: [srv.id], verifyApi });
+                              await onStartBenchmark([srv.id], verifyApi);
                             } catch (err) {
                               onNotify("error", String(err));
                             } finally {

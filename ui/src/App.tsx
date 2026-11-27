@@ -49,6 +49,19 @@ interface ToastItem {
 
 const MAX_UI_LOGS = 2000;
 
+function mergeLogEntries(prev: LogEntry[], incoming: LogEntry[]): LogEntry[] {
+  if (incoming.length === 0) return prev;
+  const byId = new Map<number, LogEntry>();
+  for (const entry of prev) {
+    byId.set(entry.id, entry);
+  }
+  for (const entry of incoming) {
+    byId.set(entry.id, entry);
+  }
+  const merged = Array.from(byId.values()).sort((a, b) => a.id - b.id);
+  return merged.length > MAX_UI_LOGS ? merged.slice(merged.length - MAX_UI_LOGS) : merged;
+}
+
 function applyDocumentTheme(mode: ThemeMode) {
   const root = document.documentElement;
   if (mode === "system") {
@@ -143,7 +156,7 @@ export function App() {
         if (snap.latest_update) setUpdateStatus(snap.latest_update);
         setProfiles(profs);
         setDnsServers(dns);
-        setLogs(initialLogs.slice(-MAX_UI_LOGS));
+        setLogs((prev) => mergeLogEntries(prev, initialLogs));
       } catch (err) {
         if (!cancelled) notify("error", `Ошибка загрузки состояния: ${String(err)}`);
       }
@@ -172,42 +185,57 @@ export function App() {
     const unlisteners: Array<() => void> = [];
     let disposed = false;
 
-    const register = async () => {
-      const fns = await Promise.all([
-        onLogEntry((entry) => {
-          setLogs((prev) => {
-            const next = [...prev, entry];
-            return next.length > MAX_UI_LOGS ? next.slice(next.length - MAX_UI_LOGS) : next;
-          });
-        }),
-        onAutoRouteProgress((prog) => {
-          setAutoRouteProgress(prog);
-        }),
-        onTunnelScanProgress((prog) => {
-          setTunnelScanProgress(prog);
-        }),
-        onDnsBenchProgress((row) => {
-          setBenchRows((prev) => ({ ...prev, [row.server_id]: row }));
-        }),
-        onRouteStateChanged((route) => {
-          setState((prev) => (prev ? { ...prev, route } : prev));
-        }),
-        onUpdateStatus((upd) => {
-          setUpdateStatus(upd);
-        }),
-      ]);
-
-      if (disposed) {
-        fns.forEach((u) => u());
-      } else {
-        unlisteners.push(...fns);
-      }
+    const subscribe = (promise: Promise<() => void>) => {
+      promise
+        .then((unlisten) => {
+          if (disposed) {
+            unlisten();
+          } else {
+            unlisteners.push(unlisten);
+          }
+        })
+        .catch(() => {
+          // Keep remaining event subscriptions alive if a single listener fails
+        });
     };
 
-    void register();
+    subscribe(
+      onLogEntry((entry) => {
+        setLogs((prev) => mergeLogEntries(prev, [entry]));
+      }),
+    );
+    subscribe(
+      onAutoRouteProgress((prog) => {
+        setAutoRouteProgress(prog);
+      }),
+    );
+    subscribe(
+      onTunnelScanProgress((prog) => {
+        setTunnelScanProgress(prog);
+      }),
+    );
+    subscribe(
+      onDnsBenchProgress((row) => {
+        setBenchRows((prev) => ({ ...prev, [row.server_id]: row }));
+      }),
+    );
+    subscribe(
+      onRouteStateChanged((route) => {
+        setState((prev) => (prev ? { ...prev, route } : prev));
+      }),
+    );
+    subscribe(
+      onUpdateStatus((upd) => {
+        setUpdateStatus(upd);
+      }),
+    );
+
     return () => {
       disposed = true;
-      unlisteners.forEach((u) => u());
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
+      unlisteners.length = 0;
     };
   }, []);
 

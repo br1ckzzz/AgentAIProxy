@@ -2,7 +2,11 @@ import { describe, expect, it } from "vitest";
 import type { DnsBenchRow, LogEntry } from "../types/backend";
 import {
   buildVlessUriFromForm,
+  extractUrisFromPaste,
   filterLogs,
+  hasVlessConnectionParamsChanged,
+  isLoopbackOrUnspecifiedIp,
+  isValidIpv6,
   sortDnsRowsByLatency,
   validateCustomDnsInput,
   validateManualAdapterDnsIps,
@@ -121,6 +125,70 @@ describe("validateCustomDnsInput", () => {
       scopeDomainsText: "   ",
     });
     expect(emptyDomains.ok).toBe(false);
+  });
+
+  it("generates distinct non-colliding IDs for Cyrillic and duplicate names while preserving edit ID", () => {
+    const first = validateCustomDnsInput({
+      name: "Мой DNS",
+      protocol: "doh",
+      endpoint: "https://dns1.example.org/dns-query",
+      bootstrapIpsText: "",
+      portText: "443",
+      sniOverride: "",
+      scopeKind: "global_ai_domains",
+      scopeDomainsText: "",
+    });
+    const second = validateCustomDnsInput({
+      name: "Домашний DNS",
+      protocol: "doh",
+      endpoint: "https://dns2.example.org/dns-query",
+      bootstrapIpsText: "",
+      portText: "443",
+      sniOverride: "",
+      scopeKind: "global_ai_domains",
+      scopeDomainsText: "",
+      existingIds: first.ok ? [first.value.id] : [],
+    });
+    const dup = validateCustomDnsInput({
+      name: "Мой DNS",
+      protocol: "doh",
+      endpoint: "https://dns3.example.org/dns-query",
+      bootstrapIpsText: "",
+      portText: "443",
+      sniOverride: "",
+      scopeKind: "global_ai_domains",
+      scopeDomainsText: "",
+      existingIds: first.ok && second.ok ? [first.value.id, second.value.id] : [],
+    });
+
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(dup.ok).toBe(true);
+    if (first.ok && second.ok && dup.ok) {
+      expect(first.value.id).not.toBe(second.value.id);
+      expect(first.value.id).not.toBe(dup.value.id);
+      expect(second.value.id).not.toBe(dup.value.id);
+    }
+
+    const edited = validateCustomDnsInput({
+      id: "custom-existing-id",
+      name: "Обновлённый DNS",
+      protocol: "doh",
+      endpoint: "https://dns.example.org/dns-query",
+      bootstrapIpsText: "[2606:4700:4700::1111], 0:0:0:0:0:ffff:1.1.1.1",
+      portText: "443",
+      sniOverride: "",
+      scopeKind: "global_ai_domains",
+      scopeDomainsText: "",
+    });
+    expect(edited.ok).toBe(true);
+    if (edited.ok) {
+      expect(edited.value.id).toBe("custom-existing-id");
+      expect(edited.value.bootstrap_ips).toEqual([
+        "2606:4700:4700::1111",
+        "0:0:0:0:0:ffff:1.1.1.1",
+      ]);
+    }
   });
 });
 
@@ -333,19 +401,141 @@ describe("buildVlessUriFromForm", () => {
     });
     expect(res.ok).toBe(false);
   });
+
+  it("omits flow when security is none and trims alpn whitespace", () => {
+    const plain = buildVlessUriFromForm({
+      name: "Plain TCP",
+      uuid: "11111111-2222-3333-4444-555555555555",
+      host: "plain.example.com",
+      port: 80,
+      transport: "tcp",
+      security: "none",
+      flow: "xtls-rprx-vision",
+      sni: "www.microsoft.com",
+      fp: "chrome",
+      pbk: "",
+      sid: "",
+      spx: "",
+      alpn: "h2, http/1.1",
+      path: "",
+      hostHeader: "",
+      xhttpMode: "auto",
+      grpcServiceName: "",
+      grpcMode: "gun",
+      allowInsecure: false,
+    });
+    expect(plain.ok).toBe(true);
+    if (plain.ok) {
+      expect(plain.uri).toContain("security=none");
+      expect(plain.uri).not.toContain("flow=");
+      expect(plain.uri).not.toContain("alpn=");
+    }
+
+    const tls = buildVlessUriFromForm({
+      name: "TLS Node",
+      uuid: "11111111-2222-3333-4444-555555555555",
+      host: "tls.example.com",
+      port: 443,
+      transport: "tcp",
+      security: "tls",
+      flow: "xtls-rprx-vision",
+      sni: "tls.example.com",
+      fp: "chrome",
+      pbk: "",
+      sid: "",
+      spx: "",
+      alpn: " h2 , http/1.1 , ",
+      path: "",
+      hostHeader: "",
+      xhttpMode: "auto",
+      grpcServiceName: "",
+      grpcMode: "gun",
+      allowInsecure: false,
+    });
+    expect(tls.ok).toBe(true);
+    if (tls.ok) {
+      expect(tls.uri).toContain("flow=xtls-rprx-vision");
+      expect(tls.uri).toContain("alpn=h2%2Chttp%2F1.1");
+      expect(tls.uri).not.toContain("+");
+    }
+  });
+
+  it("detects VLESS connection parameter changes vs rename-only edits", () => {
+    const base = {
+      name: "Initial",
+      uuid: "",
+      host: "edge.example.com",
+      port: 443,
+      transport: "tcp" as const,
+      security: "reality" as const,
+      flow: "xtls-rprx-vision",
+      sni: "www.microsoft.com",
+      fp: "chrome",
+      pbk: "",
+      sid: "",
+      spx: "/",
+      alpn: "h2,http/1.1",
+      path: "/",
+      hostHeader: "",
+      xhttpMode: "auto" as const,
+      grpcServiceName: "",
+      grpcMode: "gun" as const,
+      allowInsecure: false,
+    };
+    expect(hasVlessConnectionParamsChanged({ ...base, name: "Renamed" }, base)).toBe(false);
+    expect(hasVlessConnectionParamsChanged({ ...base, host: "other.example.com" }, base)).toBe(true);
+    expect(hasVlessConnectionParamsChanged({ ...base, port: 8443 }, base)).toBe(true);
+    expect(hasVlessConnectionParamsChanged({ ...base, sni: "example.org" }, base)).toBe(true);
+    expect(hasVlessConnectionParamsChanged({ ...base, security: "tls" }, base)).toBe(true);
+  });
 });
 
 describe("validateManualAdapterDnsIps", () => {
-  it("rejects loopback IPv4 and IPv6 addresses", () => {
+  it("rejects loopback IPv4, IPv6, and IPv4-mapped IPv6 addresses", () => {
     expect(validateManualAdapterDnsIps(["127.0.0.1"], []).ok).toBe(false);
     expect(validateManualAdapterDnsIps(["127.0.0.53"], []).ok).toBe(false);
     expect(validateManualAdapterDnsIps([], ["::1"]).ok).toBe(false);
+    expect(validateManualAdapterDnsIps([], ["::"]).ok).toBe(false);
     expect(validateManualAdapterDnsIps(["0.0.0.0"], []).ok).toBe(false);
     expect(validateManualAdapterDnsIps([], []).ok).toBe(false);
+
+    // IPv4-mapped IPv6 loopback / unspecified variants
+    expect(validateManualAdapterDnsIps([], ["::ffff:127.0.0.1"]).ok).toBe(false);
+    expect(validateManualAdapterDnsIps([], ["::ffff:127.0.0.53"]).ok).toBe(false);
+    expect(validateManualAdapterDnsIps([], ["::ffff:0.0.0.0"]).ok).toBe(false);
+    expect(validateManualAdapterDnsIps([], ["::ffff:7f00:1"]).ok).toBe(false);
+    expect(validateManualAdapterDnsIps([], ["0:0:0:0:0:ffff:127.0.0.1"]).ok).toBe(false);
+    expect(validateManualAdapterDnsIps([], ["[::ffff:127.0.0.1]"]).ok).toBe(false);
+
+    expect(isLoopbackOrUnspecifiedIp("::ffff:127.0.0.1")).toBe(true);
+    expect(isLoopbackOrUnspecifiedIp("::ffff:7f00:1")).toBe(true);
+    expect(isLoopbackOrUnspecifiedIp("0:0:0:0:0:ffff:127.0.0.1")).toBe(true);
+    expect(isLoopbackOrUnspecifiedIp("::ffff:0.0.0.0")).toBe(true);
+    expect(isLoopbackOrUnspecifiedIp("0:0:0:0:0:ffff:1.1.1.1")).toBe(false);
+    expect(isValidIpv6("0:0:0:0:0:ffff:1.1.1.1")).toBe(true);
+    expect(isValidIpv6("[2606:4700:4700::1111")).toBe(false);
   });
 
-  it("accepts valid remote IPv4 and IPv6 DNS addresses", () => {
-    const res = validateManualAdapterDnsIps(["1.1.1.1", "8.8.8.8"], ["2606:4700:4700::1111"]);
+  it("accepts and normalizes valid remote IPv4 and bracketed/uncompressed IPv6 DNS addresses", () => {
+    const res = validateManualAdapterDnsIps(
+      ["1.1.1.1", "8.8.8.8"],
+      ["[2606:4700:4700::1111]", "0:0:0:0:0:ffff:1.1.1.1"],
+    );
     expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.value.ipv6).toEqual(["2606:4700:4700::1111", "0:0:0:0:0:ffff:1.1.1.1"]);
+    }
+  });
+});
+
+describe("extractUrisFromPaste", () => {
+  it("decodes UTF-8 base64 subscription with Cyrillic remarks without mojibake", () => {
+    const rawUri = "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?security=tls#МойСервер";
+    const bytes = new TextEncoder().encode(rawUri);
+    let bin = "";
+    for (const b of bytes) bin += String.fromCharCode(b);
+    const b64 = btoa(bin);
+    const extracted = extractUrisFromPaste(b64);
+    expect(extracted).toEqual([rawUri]);
   });
 });

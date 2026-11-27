@@ -333,6 +333,9 @@ textarea:focus-visible,
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--text-secondary);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .update-actions {
@@ -882,10 +885,16 @@ textarea:focus-visible,
 @media (max-width: 960px) {
   .split-pane.horizontal.stack-narrow {
     flex-direction: column;
+    gap: 10px;
   }
-  .split-pane.horizontal.stack-narrow > .split-pane-first,
+  .split-pane.horizontal.stack-narrow > .split-pane-first {
+    flex: 0 1 42% !important;
+    min-height: 140px;
+    width: 100% !important;
+  }
   .split-pane.horizontal.stack-narrow > .split-pane-second {
-    flex-basis: auto !important;
+    flex: 1 1 0% !important;
+    min-height: 0;
     width: 100% !important;
   }
   .split-pane.horizontal.stack-narrow > .split-pane-handle {
@@ -1074,6 +1083,10 @@ textarea:focus-visible,
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.5;
+}
+
+.split-pane-second > .diag-output {
+  min-height: 0;
 }
 
 .log-line {

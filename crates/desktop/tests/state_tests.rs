@@ -430,3 +430,58 @@ async fn set_dpi_strategy_external_packet_engine_failure_leaves_config_unchanged
     .await
     .expect("test timed out");
 }
+
+#[tokio::test]
+async fn save_routing_rules_sets_preserves_and_clears_wintun_allowed_exes() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        let routing = coord.get_app_state().await.routing;
+        assert_eq!(coord.get_app_state().await.wintun_allowed_exes, None);
+
+        // 1. Setting non-empty allowlist trims and filters empty entries.
+        coord
+            .save_routing_rules(
+                routing.clone(),
+                None,
+                None,
+                Some(vec![
+                    " codex.exe ".to_string(),
+                    "   ".to_string(),
+                    "claude.exe".to_string(),
+                ]),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            coord.get_app_state().await.wintun_allowed_exes,
+            Some(vec!["codex.exe".to_string(), "claude.exe".to_string()])
+        );
+
+        // 2. Passing None preserves existing allowlist unchanged.
+        coord
+            .save_routing_rules(routing.clone(), None, None, None, Some(false))
+            .unwrap();
+        assert_eq!(
+            coord.get_app_state().await.wintun_allowed_exes,
+            Some(vec!["codex.exe".to_string(), "claude.exe".to_string()])
+        );
+
+        // 3. Passing Some(vec![]) clears wintun_allowed_exes back to None.
+        coord
+            .save_routing_rules(routing, None, None, Some(vec![]), None)
+            .unwrap();
+        assert_eq!(coord.get_app_state().await.wintun_allowed_exes, None);
+
+        let store = ConfigStore::new(tmp.path().join("config"));
+        let persisted = store.load_or_default().unwrap();
+        assert_eq!(persisted.wintun_allowed_exes, None);
+
+        coord.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}

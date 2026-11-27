@@ -17,6 +17,7 @@ export type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: s
 
 export interface CustomDnsFormInput {
   id?: string;
+  existingIds?: string[];
   name: string;
   protocol: DnsProtocol;
   endpoint: string;
@@ -82,38 +83,63 @@ export function isValidIpv4(ip: string): boolean {
   return true;
 }
 
-export function isValidIpv6(ip: string): boolean {
-  const raw = ip.trim().replace(/^\[|\]$/g, "");
-  if (!raw || !raw.includes(":")) return false;
-  if (raw.includes(":::")) return false;
-  const doubleColons = raw.split("::").length - 1;
-  if (doubleColons > 1) return false;
-
-  const [leftRaw, rightRaw = ""] = raw.split("::");
-  const left = leftRaw ? leftRaw.split(":") : [];
-  const right = rightRaw ? rightRaw.split(":") : [];
-
-  const checkGroup = (g: string) => /^[0-9a-fA-F]{1,4}$/.test(g);
-  for (const g of left) {
-    if (!checkGroup(g)) return false;
-  }
-  for (let i = 0; i < right.length; i++) {
-    const g = right[i];
-    if (i === right.length - 1 && g.includes(".")) {
-      if (!isValidIpv4(g)) return false;
-    } else if (!checkGroup(g)) {
-      return false;
+function stripIpv6Brackets(ip: string): string | null {
+  const trimmed = ip.trim();
+  if (trimmed.startsWith("[") || trimmed.endsWith("]")) {
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      return trimmed.slice(1, -1);
     }
+    return null;
   }
+  return trimmed;
+}
 
-  const ipv4SuffixGroups =
-    right.length > 0 && right[right.length - 1].includes(".") ? 1 : 0;
-  const totalGroups = left.length + right.length + ipv4SuffixGroups;
+function parseIpv6Groups(ip: string): number[] | null {
+  const raw = stripIpv6Brackets(ip);
+  if (!raw || !raw.includes(":") || raw.includes(":::")) return null;
 
-  if (doubleColons === 1) {
-    return totalGroups < 8;
+  const doubleParts = raw.split("::");
+  if (doubleParts.length > 2) return null;
+  const hasCompression = doubleParts.length === 2;
+
+  const leftTokens = doubleParts[0] ? doubleParts[0].split(":") : [];
+  const rightTokens = hasCompression && doubleParts[1] ? doubleParts[1].split(":") : [];
+
+  const parseSegmentList = (tokens: string[], allowTrailingIpv4: boolean): number[] | null => {
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (!token) return null;
+      if (allowTrailingIpv4 && i === tokens.length - 1 && token.includes(".")) {
+        if (!isValidIpv4(token)) return null;
+        const octets = token.split(".").map(Number);
+        out.push((octets[0] << 8) | octets[1]);
+        out.push((octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(token)) return null;
+        out.push(Number.parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+
+  const leftNums = parseSegmentList(leftTokens, !hasCompression);
+  if (!leftNums) return null;
+  const rightNums = parseSegmentList(rightTokens, hasCompression);
+  if (!rightNums) return null;
+
+  const total = leftNums.length + rightNums.length;
+  if (hasCompression) {
+    if (total >= 8) return null;
+    const missing = 8 - total;
+    return [...leftNums, ...Array<number>(missing).fill(0), ...rightNums];
   }
-  return totalGroups === 8;
+  if (total !== 8) return null;
+  return leftNums;
+}
+
+export function isValidIpv6(ip: string): boolean {
+  return parseIpv6Groups(ip) !== null;
 }
 
 export function isValidIp(ip: string): boolean {
@@ -121,33 +147,65 @@ export function isValidIp(ip: string): boolean {
 }
 
 export function isLoopbackOrUnspecifiedIp(ip: string): boolean {
-  const trimmed = ip.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  const trimmed = ip.trim().toLowerCase();
   if (isValidIpv4(trimmed)) {
     const octets = trimmed.split(".").map(Number);
-    return octets[0] === 127 || (octets[0] === 0 && octets[1] === 0 && octets[2] === 0 && octets[3] === 0);
-  }
-  if (isValidIpv6(trimmed)) {
-    const expanded = expandIpv6(trimmed);
-    if (!expanded) return true;
     return (
-      expanded === "0000:0000:0000:0000:0000:0000:0000:0001" ||
-      expanded === "0000:0000:0000:0000:0000:0000:0000:0000"
+      octets[0] === 127 ||
+      (octets[0] === 0 && octets[1] === 0 && octets[2] === 0 && octets[3] === 0)
     );
+  }
+  const groups = parseIpv6Groups(ip);
+  if (groups) {
+    const allZero = groups.every((g) => g === 0);
+    if (allZero) return true;
+    const isV6Loopback =
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0 &&
+      groups[6] === 0 &&
+      groups[7] === 1;
+    if (isV6Loopback) return true;
+
+    // IPv4-mapped IPv6: ::ffff:a.b.c.d (0:0:0:0:0:ffff:XXYY:ZZWW)
+    const isIpv4Mapped =
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0xffff;
+    if (isIpv4Mapped) {
+      const o0 = (groups[6] >> 8) & 0xff;
+      const o1 = groups[6] & 0xff;
+      const o2 = (groups[7] >> 8) & 0xff;
+      const o3 = groups[7] & 0xff;
+      return o0 === 127 || (o0 === 0 && o1 === 0 && o2 === 0 && o3 === 0);
+    }
   }
   return false;
 }
 
-function expandIpv6(raw: string): string | null {
-  if (!isValidIpv6(raw)) return null;
-  const [leftRaw, rightRaw = ""] = raw.split("::");
-  const left = leftRaw ? leftRaw.split(":") : [];
-  const right = rightRaw ? rightRaw.split(":") : [];
-  const missing = 8 - (left.length + right.length);
-  if (missing < 0) return null;
-  const middle = raw.includes("::") ? Array<string>(missing).fill("0") : [];
-  const full = [...left, ...middle, ...right];
-  if (full.length !== 8) return null;
-  return full.map((g) => g.padStart(4, "0").toLowerCase()).join(":");
+let customDnsIdSeq = 0;
+
+function generateUniqueCustomDnsId(slug: string, existingIds?: string[]): string {
+  const base = `custom-${slug || "dns"}`;
+  const taken = new Set(existingIds ?? []);
+  const makeSuffix = (): string => {
+    customDnsIdSeq += 1;
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID().slice(0, 8);
+    }
+    return `${Date.now().toString(36)}-${customDnsIdSeq.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  };
+  let candidate = `${base}-${makeSuffix()}`;
+  while (taken.has(candidate)) {
+    candidate = `${base}-${makeSuffix()}`;
+  }
+  return candidate;
 }
 
 export function validateCustomDnsInput(
@@ -188,10 +246,17 @@ export function validateCustomDnsInput(
     }
   }
 
-  const bootstrapIps = parseLinesOrCsv(input.bootstrapIpsText);
-  for (const ip of bootstrapIps) {
+  const rawBootstrapIps = parseLinesOrCsv(input.bootstrapIpsText);
+  const bootstrapIps: string[] = [];
+  const seenIps = new Set<string>();
+  for (const ip of rawBootstrapIps) {
     if (!isValidIp(ip)) {
       return { ok: false, error: `Некорректный Bootstrap IP-адрес: «${ip}». Укажите IPv4 или IPv6.` };
+    }
+    const normalized = isValidIpv6(ip) ? (stripIpv6Brackets(ip) ?? ip.trim()) : ip.trim();
+    if (!seenIps.has(normalized)) {
+      seenIps.add(normalized);
+      bootstrapIps.push(normalized);
     }
   }
 
@@ -226,7 +291,7 @@ export function validateCustomDnsInput(
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
-  const id = input.id?.trim() || `custom-${slug || "dns"}`;
+  const id = input.id?.trim() || generateUniqueCustomDnsId(slug, input.existingIds);
 
   return {
     ok: true,
@@ -250,9 +315,9 @@ export function validateManualAdapterDnsIps(
   ipv6List: string[],
 ): ValidationResult<{ ipv4: string[]; ipv6: string[] }> {
   const ipv4 = ipv4List.map((s) => s.trim()).filter(Boolean);
-  const ipv6 = ipv6List.map((s) => s.trim()).filter(Boolean);
+  const rawIpv6 = ipv6List.map((s) => s.trim()).filter(Boolean);
 
-  if (ipv4.length === 0 && ipv6.length === 0) {
+  if (ipv4.length === 0 && rawIpv6.length === 0) {
     return {
       ok: false,
       error: "Укажите хотя бы один удалённый IPv4 или IPv6 адрес DNS.",
@@ -271,16 +336,19 @@ export function validateManualAdapterDnsIps(
     }
   }
 
-  for (const ip of ipv6) {
+  const ipv6: string[] = [];
+  for (const ip of rawIpv6) {
     if (!isValidIpv6(ip)) {
       return { ok: false, error: `Некорректный IPv6 адрес: «${ip}».` };
     }
-    if (isLoopbackOrUnspecifiedIp(ip)) {
+    const normalized = stripIpv6Brackets(ip) ?? ip;
+    if (isLoopbackOrUnspecifiedIp(normalized)) {
       return {
         ok: false,
-        error: `Адрес «${ip}» запрещён для ручной настройки адаптера (нельзя указывать ::1 или ::).`,
+        error: `Адрес «${ip}» запрещён для ручной настройки адаптера (нельзя указывать ::1, :: или IPv4-mapped loopback).`,
       };
     }
+    ipv6.push(normalized);
   }
 
   return { ok: true, value: { ipv4, ipv6 } };
@@ -330,6 +398,31 @@ export function filterLogs(entries: LogEntry[], filter: LogFilter): LogEntry[] {
   });
 }
 
+export function hasVlessConnectionParamsChanged(
+  current: VlessFormInput,
+  initial: VlessFormInput,
+): boolean {
+  return (
+    current.host.trim() !== initial.host.trim() ||
+    Number(current.port) !== Number(initial.port) ||
+    current.transport !== initial.transport ||
+    current.security !== initial.security ||
+    current.sni.trim() !== initial.sni.trim() ||
+    current.flow.trim() !== initial.flow.trim() ||
+    current.fp.trim() !== initial.fp.trim() ||
+    current.pbk.trim() !== initial.pbk.trim() ||
+    current.sid.trim() !== initial.sid.trim() ||
+    current.spx.trim() !== initial.spx.trim() ||
+    current.path.trim() !== initial.path.trim() ||
+    current.xhttpMode !== initial.xhttpMode ||
+    current.hostHeader.trim() !== initial.hostHeader.trim() ||
+    current.grpcServiceName.trim() !== initial.grpcServiceName.trim() ||
+    current.grpcMode !== initial.grpcMode ||
+    current.alpn.trim() !== initial.alpn.trim() ||
+    current.allowInsecure !== initial.allowInsecure
+  );
+}
+
 export function buildVlessUriFromForm(
   form: VlessFormInput,
 ): { ok: true; uri: string } | { ok: false; error: string } {
@@ -362,14 +455,23 @@ export function buildVlessUriFromForm(
   params.set("type", form.transport);
   params.set("security", form.security);
 
-  if (form.transport === "tcp" && form.flow.trim()) {
+  if (
+    form.transport === "tcp" &&
+    (form.security === "tls" || form.security === "reality") &&
+    form.flow.trim()
+  ) {
     params.set("flow", form.flow.trim());
   }
 
   if (form.security === "tls" || form.security === "reality") {
     if (form.sni.trim()) params.set("sni", form.sni.trim());
     if (form.fp.trim()) params.set("fp", form.fp.trim());
-    if (form.alpn.trim()) params.set("alpn", form.alpn.trim());
+    const normalizedAlpn = form.alpn
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(",");
+    if (normalizedAlpn) params.set("alpn", normalizedAlpn);
   }
 
   if (form.security === "reality") {
@@ -445,7 +547,9 @@ export function extractUrisFromPaste(raw: string): string[] {
     try {
       const normalized = trimmed.replace(/-/g, "+").replace(/_/g, "/").replace(/\s+/g, "");
       const pad = normalized.length % 4 === 0 ? "" : "=".repeat(4 - (normalized.length % 4));
-      const decoded = atob(normalized + pad);
+      const binary = atob(normalized + pad);
+      const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+      const decoded = new TextDecoder("utf-8").decode(bytes);
       const decodedLines = decoded
         .split(/\r?\n/)
         .map((l) => l.trim())

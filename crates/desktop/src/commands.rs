@@ -287,7 +287,7 @@ pub async fn save_routing_rules(
     routing: RoutingConfig,
     public_sources: Option<Vec<String>>,
     blocked_countries: Option<Vec<String>>,
-    wintun_allowed_exes: Option<Option<Vec<String>>>,
+    wintun_allowed_exes: Option<Vec<String>>,
     public_pool_enabled: Option<bool>,
 ) -> CmdResult<RoutingConfig> {
     state

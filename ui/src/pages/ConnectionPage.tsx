@@ -32,6 +32,7 @@ import {
   formatDpiStrategy,
   formatLatency,
   formatServiceLabel,
+  hasVlessConnectionParamsChanged,
   parseDomainRulesText,
   parseLinesOrCsv,
   type VlessFormInput,
@@ -110,6 +111,7 @@ export function ConnectionPage({
   const [rawXrayUri, setRawXrayUri] = useState("");
   const [showEditorSecrets, setShowEditorSecrets] = useState(false);
   const [vless, setVless] = useState<VlessFormInput>(EMPTY_VLESS);
+  const [initialVlessSnapshot, setInitialVlessSnapshot] = useState<VlessFormInput | null>(null);
   const [editorError, setEditorError] = useState<string | null>(null);
 
   // DPI strategy controls
@@ -187,6 +189,7 @@ export function ConnectionPage({
     setProxyPass("");
     setRawXrayUri("");
     setVless(EMPTY_VLESS);
+    setInitialVlessSnapshot(null);
     setEditorError(null);
     setShowEditorSecrets(false);
     setEditorOpen(true);
@@ -216,7 +219,7 @@ export function ConnectionPage({
     setProxyUser("");
     setProxyPass("");
     setRawXrayUri("");
-    setVless({
+    const initialVless: VlessFormInput = {
       ...EMPTY_VLESS,
       name: profile.name,
       host: profile.host ?? "",
@@ -229,7 +232,9 @@ export function ConnectionPage({
       security:
         profile.security === "tls" || profile.security === "none" ? profile.security : "reality",
       sni: profile.sni ?? "www.microsoft.com",
-    });
+    };
+    setVless(initialVless);
+    setInitialVlessSnapshot(proto === "vless" ? initialVless : null);
     setEditorError(null);
     setShowEditorSecrets(false);
     setEditorOpen(true);
@@ -242,25 +247,36 @@ export function ConnectionPage({
       return;
     }
     setBusyKey("import");
+    let imported = 0;
     try {
-      let imported = 0;
       for (const uri of uris) {
         await importProfileUri(uri);
         imported += 1;
       }
       setPasteUri("");
-      await onRefreshAll();
       onNotify("success", `Импортировано профилей: ${imported}.`);
     } catch (err) {
-      onNotify("error", `Ошибка импорта URI: ${String(err)}`);
+      onNotify(
+        "error",
+        imported > 0
+          ? `Импортировано ${imported}, затем ошибка импорта URI: ${String(err)}`
+          : `Ошибка импорта URI: ${String(err)}`,
+      );
     } finally {
+      if (imported > 0) {
+        try {
+          await onRefreshAll();
+        } catch {
+          // Non-fatal refresh error
+        }
+      }
       setBusyKey(null);
     }
   };
 
   const handleSaveEditor = async () => {
     setEditorError(null);
-    const name = (profileName || vless.name).trim();
+    const name = profileName.trim();
     if (!name) {
       setEditorError("Укажите название профиля.");
       return;
@@ -269,12 +285,20 @@ export function ConnectionPage({
     setBusyKey("save_profile");
     try {
       if (editorProtocol === "vless") {
-        // When editing an existing VLESS profile without re-entering UUID/secret, keep existing secret_ref
-        const hasNewUriData = vless.uuid.trim().length > 0 || rawXrayUri.trim().length > 0;
         let finalUri: string | null = null;
         if (rawXrayUri.trim()) {
           finalUri = rawXrayUri.trim();
-        } else if (hasNewUriData || !editingId) {
+        } else if (editingId && initialVlessSnapshot && !vless.uuid.trim()) {
+          if (hasVlessConnectionParamsChanged(vless, initialVlessSnapshot)) {
+            setEditorError(
+              "Чтобы изменить параметры подключения VLESS, заново введите UUID (и Public Key pbk для REALITY) для пересборки зашифрованного URI. Без UUID можно изменить только название профиля.",
+            );
+            setBusyKey(null);
+            return;
+          }
+          // Rename-only edit: keep existing DPAPI-encrypted URI intact
+          finalUri = null;
+        } else {
           const built = buildVlessUriFromForm({ ...vless, name });
           if (!built.ok) {
             setEditorError(built.error);
@@ -429,7 +453,7 @@ export function ConnectionPage({
         },
         publicSources: parseLinesOrCsv(publicSourcesText),
         blockedCountries: parseLinesOrCsv(blockedCountriesText).map((c) => c.toUpperCase()),
-        wintunAllowedExes: allowedExes.length > 0 ? allowedExes : null,
+        wintunAllowedExes: allowedExes,
       });
       await onRefreshAll();
       onNotify("success", "Правила маршрутизации и списки источников сохранены.");
@@ -1309,7 +1333,8 @@ export function ConnectionPage({
                       <option value="none">Нет</option>
                     </select>
                   </div>
-                  {vless.transport === "tcp" && (
+                  {vless.transport === "tcp" &&
+                    (vless.security === "tls" || vless.security === "reality") && (
                     <div className="field">
                       <label htmlFor="vless-flow">Flow</label>
                       <select

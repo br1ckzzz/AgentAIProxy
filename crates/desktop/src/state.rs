@@ -2330,7 +2330,7 @@ impl AppCoordinator {
         routing: RoutingConfig,
         public_sources: Option<Vec<String>>,
         blocked_countries: Option<Vec<String>>,
-        wintun_allowed_exes: Option<Option<Vec<String>>>,
+        wintun_allowed_exes: Option<Vec<String>>,
         public_pool_enabled: Option<bool>,
     ) -> Result<RoutingConfig> {
         let updated = {
@@ -2343,7 +2343,16 @@ impl AppCoordinator {
                 cfg.blocked_countries = blocked;
             }
             if let Some(allowed) = wintun_allowed_exes {
-                cfg.wintun_allowed_exes = allowed;
+                let cleaned: Vec<String> = allowed
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                cfg.wintun_allowed_exes = if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                };
             }
             if let Some(pool) = public_pool_enabled {
                 cfg.public_pool_enabled = pool;

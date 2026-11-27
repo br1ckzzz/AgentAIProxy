@@ -342,7 +342,7 @@ export const saveRoutingRules = (params: {
   routing: RoutingConfig;
   publicSources?: string[];
   blockedCountries?: string[];
-  wintunAllowedExes?: string[] | null;
+  wintunAllowedExes?: string[];
   publicPoolEnabled?: boolean;
 }): Promise<RoutingConfig> =>
   callBackend("save_routing_rules", params, () => params.routing);
