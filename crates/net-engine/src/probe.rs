@@ -503,30 +503,120 @@ fn build_proxy_probe_client(
     builder.build()
 }
 
+async fn fetch_cf_country(client: &reqwest::Client, url: &str) -> Option<CloudflareTrace> {
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = read_capped_body(resp, MAX_PROBE_BODY_BYTES).await;
+    parse_cloudflare_trace(&body)
+}
+
+async fn fetch_ipinfo_country(client: &reqwest::Client, url: &str) -> Option<CloudflareTrace> {
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = read_capped_body(resp, MAX_PROBE_BODY_BYTES).await;
+    parse_ipinfo_json(&body)
+}
+
 async fn fetch_exit_country(
     client: &reqwest::Client,
     cf_url: &str,
     ipinfo_url: &str,
 ) -> Option<CloudflareTrace> {
-    if let Ok(resp) = client.get(cf_url).send().await
-        && resp.status().is_success()
-    {
-        let body = read_capped_body(resp, MAX_PROBE_BODY_BYTES).await;
-        if let Some(parsed) = parse_cloudflare_trace(&body) {
-            return Some(parsed);
+    let mut cf_fut = std::pin::pin!(fetch_cf_country(client, cf_url));
+    let mut ip_fut = std::pin::pin!(fetch_ipinfo_country(client, ipinfo_url));
+
+    tokio::select! {
+        res = &mut cf_fut => {
+            if let Some(trace) = res {
+                return Some(trace);
+            }
+            ip_fut.await
+        }
+        res = &mut ip_fut => {
+            if let Some(trace) = res {
+                return Some(trace);
+            }
+            cf_fut.await
         }
     }
+}
 
-    if let Ok(resp) = client.get(ipinfo_url).send().await
-        && resp.status().is_success()
-    {
-        let body = read_capped_body(resp, MAX_PROBE_BODY_BYTES).await;
-        if let Some(parsed) = parse_ipinfo_json(&body) {
-            return Some(parsed);
-        }
+/// Checks direct TCP reachability to `host:port` within `timeout`, returning elapsed milliseconds.
+pub async fn probe_tcp_endpoint(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> std::result::Result<u32, String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || port == 0 {
+        return Err("некорректный адрес или порт узла".to_string());
+    }
+    let normalized = if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    if normalized.is_empty() {
+        return Err("некорректный адрес или порт узла".to_string());
     }
 
-    None
+    let start = Instant::now();
+    if let Ok(ip) = normalized.parse::<std::net::IpAddr>() {
+        let addr = std::net::SocketAddr::new(ip, port);
+        return match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                drop(stream);
+                Ok(u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX))
+            }
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err(format!("таймаут TCP > {} мс", timeout.as_millis())),
+        };
+    }
+
+    let res = tokio::time::timeout(timeout, async {
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((normalized, port))
+            .await
+            .map_err(|e| format!("ошибка DNS для `{trimmed}`: {e}"))?
+            .take(8)
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("нет IP-адресов для `{trimmed}`"));
+        }
+
+        // Race resolved addresses concurrently so a single blackholed family (e.g. AAAA)
+        // never starves a reachable address before `timeout` elapses.
+        let mut set = tokio::task::JoinSet::new();
+        for addr in addrs {
+            set.spawn(async move { tokio::net::TcpStream::connect(addr).await });
+        }
+        let mut last_err: Option<std::io::Error> = None;
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(Ok(stream)) => {
+                    drop(stream);
+                    set.abort_all();
+                    return Ok(());
+                }
+                Ok(Err(e)) => last_err = Some(e),
+                Err(_) => {}
+            }
+        }
+        match last_err {
+            Some(e) => Err(e.to_string()),
+            None => Err(format!("не удалось подключиться к `{trimmed}:{port}`")),
+        }
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => Ok(u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX)),
+        Ok(Err(err)) => Err(err),
+        Err(_) => Err(format!("таймаут TCP > {} мс", timeout.as_millis())),
+    }
 }
 
 async fn probe_single_endpoint(

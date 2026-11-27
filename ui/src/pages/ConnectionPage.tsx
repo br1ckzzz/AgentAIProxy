@@ -1,22 +1,24 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  activateProfile,
+  activateAndVerifyProfile,
+  applyStrategyAndScan,
   deleteProfile,
   downloadSidecar,
   exportBrowserExtension,
   importProfileUri,
-  probeDpiStrategies,
+  probeAndApplyDpi,
   saveProfile,
   saveRoutingRules,
   scanPublicTunnels,
-  setDpiStrategy,
   toggleSplitWintun,
   toggleWindowsPac,
   toggleWindowsProxyEnv,
 } from "../api/tauri";
 import type {
+  ActionRouteResult,
   AiService,
   AppStateSnapshot,
+  AutoRouteProgress,
   DpiProbeReportView,
   DpiStrategy,
   ProxyProfileView,
@@ -31,6 +33,7 @@ import {
   formatDomainRulesText,
   formatDpiStrategy,
   formatLatency,
+  formatRouteTier,
   formatServiceLabel,
   hasVlessConnectionParamsChanged,
   parseDomainRulesText,
@@ -43,7 +46,13 @@ interface ConnectionPageProps {
   profiles: ProxyProfileView[];
   selectedService: AiService;
   onSelectService: (service: AiService) => void;
+  autoApplyLaunch: boolean;
+  onChangeAutoApplyLaunch: (enabled: boolean) => void;
+  globalBusy?: boolean;
+  autoRouteProgress: AutoRouteProgress | null;
+  onClearAutoRouteProgress: () => void;
   tunnelScanProgress: ScanProgress | null;
+  onRefreshApps: () => Promise<void>;
   onRefreshAll: () => Promise<void>;
   onNotify: (kind: "info" | "success" | "warn" | "error", text: string) => void;
 }
@@ -90,13 +99,20 @@ export function ConnectionPage({
   profiles,
   selectedService,
   onSelectService,
+  autoApplyLaunch,
+  onChangeAutoApplyLaunch,
+  globalBusy,
+  autoRouteProgress,
+  onClearAutoRouteProgress,
   tunnelScanProgress,
+  onRefreshApps,
   onRefreshAll,
   onNotify,
 }: ConnectionPageProps) {
   const [pasteUri, setPasteUri] = useState("");
   const [showPasteSecret, setShowPasteSecret] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const isBusy = busyKey !== null || Boolean(globalBusy);
 
   // Structured profile editor modal
   const [editorOpen, setEditorOpen] = useState(false);
@@ -132,6 +148,7 @@ export function ConnectionPage({
       : "multisplit",
   );
   const [dpiProbeReport, setDpiProbeReport] = useState<DpiProbeReportView | null>(null);
+  const [lastActionResult, setLastActionResult] = useState<ActionRouteResult | null>(null);
 
   // Public tunnels
   const [tunnels, setTunnels] = useState<VerifiedTunnel[]>([]);
@@ -391,38 +408,50 @@ export function ConnectionPage({
     }
   };
 
+  const finishRouteAction = async (res: ActionRouteResult) => {
+    setLastActionResult(res);
+    if (res.dpi_report) {
+      setDpiProbeReport(res.dpi_report);
+    }
+    setDpiMode(res.route.dpi_strategy.mode);
+    await onRefreshAll();
+    if (res.launch_prep && res.launch_prep.configured_apps.length > 0) {
+      await onRefreshApps();
+    }
+    onNotify(res.probe.ok ? "success" : "warn", res.summary_message);
+  };
+
   const handleApplyDpiStrategy = async () => {
     setBusyKey("dpi_set");
+    setLastActionResult(null);
+    setDpiProbeReport(null);
     try {
-      const strat = await setDpiStrategy(buildSelectedDpiStrategy());
-      await onRefreshAll();
-      onNotify("success", `Стратегия DPI-обхода применена: ${formatDpiStrategy(strat)}.`);
+      const res = await applyStrategyAndScan(
+        buildSelectedDpiStrategy(),
+        selectedService,
+        autoApplyLaunch,
+      );
+      await finishRouteAction(res);
     } catch (err) {
-      onNotify("error", `Не удалось применить DPI-стратегию: ${String(err)}`);
+      onNotify("error", `Не удалось применить и проверить стратегию: ${String(err)}`);
     } finally {
       setBusyKey(null);
+      onClearAutoRouteProgress();
     }
   };
 
   const handleProbeDpi = async () => {
     setBusyKey("dpi_probe");
+    setLastActionResult(null);
+    setDpiProbeReport(null);
     try {
-      const rep = await probeDpiStrategies();
-      setDpiProbeReport(rep);
-      if (rep.best_strategy) {
-        await setDpiStrategy(rep.best_strategy);
-        await onRefreshAll();
-        onNotify(
-          "success",
-          `Подобрана лучшая DPI-стратегия для ${rep.host}: ${formatDpiStrategy(rep.best_strategy)}.`,
-        );
-      } else {
-        onNotify("warn", `Ни одна userspace DPI-стратегия не прошла проверку для ${rep.host}.`);
-      }
+      const res = await probeAndApplyDpi(selectedService, autoApplyLaunch);
+      await finishRouteAction(res);
     } catch (err) {
-      onNotify("error", `Ошибка подбора DPI-стратегии: ${String(err)}`);
+      onNotify("error", `Ошибка подбора стратегии: ${String(err)}`);
     } finally {
       setBusyKey(null);
+      onClearAutoRouteProgress();
     }
   };
 
@@ -490,8 +519,65 @@ export function ConnectionPage({
   const xrayReady = Boolean(xraySidecar?.installed && xraySidecar?.verified);
   const hasXrayProfile = profiles.some((p) => XRAY_KIND_LABELS.has(p.kind_label.toLowerCase()));
 
+  const prepSummaryParts: string[] = [];
+  if (lastActionResult?.launch_prep) {
+    if (lastActionResult.launch_prep.pac_enabled) {
+      prepSummaryParts.push("✓ Селективный PAC включён");
+    }
+    if (lastActionResult.launch_prep.configured_apps.length > 0) {
+      prepSummaryParts.push(
+        `✓ Применено к: ${lastActionResult.launch_prep.configured_apps.join(", ")}`,
+      );
+    }
+    if (lastActionResult.launch_prep.pac_note) {
+      prepSummaryParts.push(`⚠ PAC: ${lastActionResult.launch_prep.pac_note}`);
+    }
+  }
+
   return (
     <div className="page-scroll">
+      {lastActionResult && (
+        <div className={`inline-alert ${lastActionResult.probe.ok ? "success" : "danger"}`}>
+          <div className="toolbar" style={{ alignItems: "flex-start" }}>
+            <div style={{ fontWeight: 600 }}>{lastActionResult.summary_message}</div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              aria-label="Скрыть результат проверки"
+              onClick={() => setLastActionResult(null)}
+            >
+              ✕
+            </button>
+          </div>
+          {prepSummaryParts.length > 0 && (
+            <div style={{ marginTop: 4, fontSize: 12 }}>{prepSummaryParts.join(" · ")}</div>
+          )}
+          {lastActionResult.launch_prep && lastActionResult.launch_prep.failed_apps.length > 0 && (
+            <div style={{ marginTop: 4, fontSize: 12, color: "var(--warn)" }}>
+              ⚠ Не удалось настроить приложения:{" "}
+              {lastActionResult.launch_prep.failed_apps.join("; ")}
+            </div>
+          )}
+          {lastActionResult.launch_prep &&
+            lastActionResult.launch_prep.running_app_warnings.length > 0 && (
+              <div style={{ marginTop: 4, fontSize: 12, color: "var(--warn)" }}>
+                ⚠ Приложения уже запущены:{" "}
+                {lastActionResult.launch_prep.running_app_warnings.join(", ")} — перезапустите их
+                (или нажмите «Запустить через прокси»), чтобы применился новый прокси.
+              </div>
+            )}
+          {lastActionResult.attempts.length > 0 && (
+            <ul style={{ margin: "6px 0 0 18px", padding: 0, fontSize: 12 }}>
+              {lastActionResult.attempts.map((a, idx) => (
+                <li key={`${a.tier}_${a.candidate_label}_${idx}`} className="mono">
+                  {a.ok ? "✓" : "✕"} [{formatRouteTier(a.tier)}] {a.candidate_label}: {a.detail}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
       {/* Section 1: Private & Xray Profiles */}
       <section className="card">
         <div className="card-header">
@@ -591,13 +677,18 @@ export function ConnectionPage({
                   <button
                     type="button"
                     className={`btn btn-sm ${p.active ? "btn-success" : "btn-primary"}`}
-                    disabled={busyKey !== null || p.active}
+                    disabled={isBusy || p.active}
                     onClick={async () => {
                       setBusyKey(`act_${p.id}`);
+                      setLastActionResult(null);
+                      setDpiProbeReport(null);
                       try {
-                        await activateProfile(p.id);
-                        await onRefreshAll();
-                        onNotify("success", `Профиль «${p.name}» активирован.`);
+                        const res = await activateAndVerifyProfile(
+                          p.id,
+                          selectedService,
+                          autoApplyLaunch,
+                        );
+                        await finishRouteAction(res);
                       } catch (err) {
                         onNotify("error", String(err));
                       } finally {
@@ -610,7 +701,7 @@ export function ConnectionPage({
                       : busyKey === `act_${p.id}`
                         ? isXrayKind && !xrayReady
                           ? "Загрузка Xray…"
-                          : "Активация…"
+                          : "Проверка…"
                         : "Активировать"}
                   </button>
                   {!isBuiltin && (
@@ -673,7 +764,7 @@ export function ConnectionPage({
               aria-checked={state.route.windows_pac_enabled}
               aria-label="Селективный PAC Windows"
               className={`toggle${state.route.windows_pac_enabled ? " on" : ""}`}
-              disabled={busyKey !== null}
+              disabled={isBusy}
               onClick={async () => {
                 setBusyKey("pac");
                 try {
@@ -711,7 +802,7 @@ export function ConnectionPage({
               aria-checked={state.route.split_wintun_enabled}
               aria-label="Split-Tunnel Wintun"
               className={`toggle${state.route.split_wintun_enabled ? " on" : ""}`}
-              disabled={busyKey !== null}
+              disabled={isBusy}
               onClick={async () => {
                 setBusyKey("wintun");
                 try {
@@ -736,19 +827,20 @@ export function ConnectionPage({
         <section className="card">
           <div className="card-header">
             <div>
-              <h2 className="card-title">DPI-обход</h2>
+              <h2 className="card-title">DPI-обход и проверка стратегий</h2>
               <p className="card-subtitle">
-                Встроенная фрагментация TLS/TCP в userspace без прав администратора или внешний
-                пакетный режим WinDivert.
+                Активация стратегии автоматически проверяет способы подключения для{" "}
+                <strong>{formatServiceLabel(selectedService)}</strong> и при успехе сразу применяет
+                рабочий маршрут к запуску.
               </p>
             </div>
             <button
               type="button"
               className="btn btn-sm"
-              disabled={busyKey !== null}
+              disabled={isBusy}
               onClick={() => void handleProbeDpi()}
             >
-              {busyKey === "dpi_probe" ? "Подбор…" : "Подобрать стратегию"}
+              {busyKey === "dpi_probe" ? "Подбор…" : "Подобрать и применить"}
             </button>
           </div>
 
@@ -823,19 +915,46 @@ export function ConnectionPage({
             )}
           </div>
 
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={autoApplyLaunch}
+              onChange={(e) => onChangeAutoApplyLaunch(e.target.checked)}
+            />
+            <span>
+              При удачной проверке сразу применять маршрут к запуску (PAC Windows + настройка
+              установленных приложений)
+            </span>
+          </label>
+
           <div className="toolbar-group">
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              disabled={busyKey !== null || dpiMode === "external_packet_engine"}
+              disabled={isBusy || dpiMode === "external_packet_engine"}
               onClick={() => void handleApplyDpiStrategy()}
             >
-              Применить стратегию
+              {busyKey === "dpi_set" ? "Проверка способов…" : "Активировать и проверить"}
             </button>
             <span className="pill">
               Сейчас: {formatDpiStrategy(state.route.dpi_strategy)}
             </span>
           </div>
+
+          {(busyKey === "dpi_set" || busyKey === "dpi_probe") && autoRouteProgress && (
+            <div className="progress-strip" role="status" aria-live="polite">
+              <div className="toolbar" style={{ fontSize: 12 }}>
+                <span>
+                  <strong>{formatRouteTier(autoRouteProgress.tier)}</strong> —{" "}
+                  {autoRouteProgress.candidate_label}
+                </span>
+                <span style={{ color: "var(--muted)" }}>{autoRouteProgress.detail}</span>
+              </div>
+              <div className="progress-bar-track">
+                <div className="progress-bar-fill indeterminate" />
+              </div>
+            </div>
+          )}
 
           {dpiProbeReport && (
             <div className="table-wrap">
@@ -986,14 +1105,19 @@ export function ConnectionPage({
                         <button
                           type="button"
                           className="btn btn-sm"
-                          disabled={busyKey !== null}
+                          disabled={isBusy}
                           onClick={async () => {
                             setBusyKey(`use_${t.uri}`);
+                            setLastActionResult(null);
+                            setDpiProbeReport(null);
                             try {
                               const id = await importProfileUri(t.uri);
-                              await activateProfile(id);
-                              await onRefreshAll();
-                              onNotify("success", `Туннель ${t.uri} импортирован и активирован.`);
+                              const res = await activateAndVerifyProfile(
+                                id,
+                                selectedService,
+                                autoApplyLaunch,
+                              );
+                              await finishRouteAction(res);
                             } catch (err) {
                               onNotify("error", String(err));
                             } finally {

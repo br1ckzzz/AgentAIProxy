@@ -12,7 +12,7 @@ import {
   onRouteStateChanged,
   onTunnelScanProgress,
   onUpdateStatus,
-  runAutoRoute,
+  runAutoRouteAndPrepare,
   runDnsBenchmark,
   saveGithubPat,
   saveRoutingRules,
@@ -39,7 +39,17 @@ import type {
   ThemeMode,
   UpdateStatus,
 } from "./types/backend";
-import { formatCountryBadge, formatLatency } from "./utils/uiHelpers";
+
+const AUTO_APPLY_STORAGE_KEY = "agentaiproxy.auto_apply_launch";
+
+function readAutoApplyPreference(): boolean {
+  try {
+    const raw = window.localStorage.getItem(AUTO_APPLY_STORAGE_KEY);
+    return raw === null ? true : raw === "1";
+  } catch {
+    return true;
+  }
+}
 
 interface ToastItem {
   id: number;
@@ -80,6 +90,7 @@ export function App() {
   const [dnsServers, setDnsServers] = useState<DnsServerConfig[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [selectedService, setSelectedService] = useState<AiService>("antigravity");
+  const [autoApplyLaunch, setAutoApplyLaunch] = useState<boolean>(readAutoApplyPreference);
 
   const [scanningApps, setScanningApps] = useState(false);
   const [autoRouting, setAutoRouting] = useState(false);
@@ -298,25 +309,35 @@ export function App() {
     }
   };
 
+  const handleChangeAutoApplyLaunch = useCallback((enabled: boolean) => {
+    setAutoApplyLaunch(enabled);
+    try {
+      window.localStorage.setItem(AUTO_APPLY_STORAGE_KEY, enabled ? "1" : "0");
+    } catch {
+      // Ignore storage failures in restricted contexts
+    }
+  }, []);
+
   const handleRunAutoRoute = async () => {
     if (!state) return;
     setAutoRouting(true);
     setAutoRouteProgress(null);
     try {
-      const res = await runAutoRoute(selectedService, state.route.public_pool_enabled);
+      const res = await runAutoRouteAndPrepare(
+        selectedService,
+        state.route.public_pool_enabled,
+        autoApplyLaunch,
+      );
       await refreshAll();
-      if (res.probe.ok) {
-        notify(
-          "success",
-          `Маршрут выбран: ${res.target_label} (${formatCountryBadge(res.probe.exit_country)}, ${formatLatency(res.probe.latency_ms)}).`,
-        );
-      } else {
-        notify("warn", res.probe.failure || "Автоподбор завершён, но маршрут требует проверки.");
+      if (res.launch_prep && res.launch_prep.configured_apps.length > 0) {
+        await refreshApps();
       }
+      notify(res.probe.ok ? "success" : "warn", res.summary_message);
     } catch (err) {
       notify("error", `Автоподбор маршрута не удался: ${String(err)}`);
     } finally {
       setAutoRouting(false);
+      setAutoRouteProgress(null);
     }
   };
 
@@ -409,7 +430,13 @@ export function App() {
             profiles={profiles}
             selectedService={selectedService}
             onSelectService={setSelectedService}
+            autoApplyLaunch={autoApplyLaunch}
+            onChangeAutoApplyLaunch={handleChangeAutoApplyLaunch}
+            globalBusy={autoRouting}
+            autoRouteProgress={autoRouteProgress}
+            onClearAutoRouteProgress={() => setAutoRouteProgress(null)}
             tunnelScanProgress={tunnelScanProgress}
+            onRefreshApps={refreshApps}
             onRefreshAll={refreshAll}
             onNotify={notify}
           />

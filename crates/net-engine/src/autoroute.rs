@@ -15,7 +15,9 @@ use crate::finder::{
     TunnelCache, TunnelFinder, VerifiedTunnel, default_public_proxy_sources,
     parse_proxy_uri_to_upstream,
 };
-use crate::probe::{ServiceProbeResult, probe_routing_config, verify_service_via_proxy};
+use crate::probe::{
+    ServiceProbeResult, probe_routing_config, probe_tcp_endpoint, verify_service_via_proxy,
+};
 use crate::upstream::{ProxyCredentials, UpstreamTarget};
 use crate::xray_supervisor::XraySupervisor;
 use crate::xray_uri::parse_share_uri;
@@ -57,6 +59,9 @@ pub struct AutoRouteRequest {
     pub dns_lookup: Option<Arc<dyn AsyncDomainLookup>>,
     pub bridge: Option<Arc<LocalProxyBridge>>,
     pub xray_slot: Option<Arc<Mutex<Option<XraySupervisor>>>>,
+    /// When `true`, probes `Direct+DPI -> SmartDNS+DPI` with `dpi_strategy` before falling back
+    /// to private profiles and the public tunnel pool.
+    pub prefer_dpi_first: bool,
 }
 
 impl fmt::Debug for AutoRouteRequest {
@@ -115,6 +120,7 @@ struct PlannedCandidate {
     profile_id: Option<String>,
     label: String,
     target_label: String,
+    remote_endpoint: Option<(String, u16)>,
     upstream: CandidateUpstream,
     dpi: DpiStrategy,
     tunnel: Option<VerifiedTunnel>,
@@ -125,8 +131,32 @@ pub struct AutoRouter;
 
 impl AutoRouter {
     /// Selects, activates, and live-verifies the best working route in strict priority order:
-    /// `Current -> Private Profiles -> Direct+DPI -> SmartDNS+DPI -> Cached/Fresh Public Pool`.
+    /// `Current -> Private Profiles -> Direct+DPI -> SmartDNS+DPI -> Cached/Fresh Public Pool`
+    /// (or `Direct+DPI -> SmartDNS+DPI -> Private Profiles -> Public Pool` when `prefer_dpi_first`
+    /// is set). Returns `Err(AutoRouteFailed)` if all candidates fail.
     pub async fn select_and_verify(
+        req: AutoRouteRequest,
+        on_progress: impl Fn(AutoRouteProgress) + Send + Sync,
+    ) -> Result<AutoRouteResult> {
+        let outcome = Self::select_and_verify_outcome(req, on_progress).await?;
+        if outcome.probe.ok {
+            Ok(outcome)
+        } else {
+            let summary = outcome
+                .attempts
+                .last()
+                .map(|a| a.detail.clone())
+                .unwrap_or_else(|| "no enabled route candidates".to_string());
+            Err(NetError::AutoRouteFailed(format!(
+                "all {} candidate route(s) failed ({summary})",
+                outcome.attempts.len()
+            )))
+        }
+    }
+
+    /// Runs the full auto-route scan and returns the structured outcome (including per-candidate
+    /// `attempts`) even when every candidate failed, without raising `AutoRouteFailed`.
+    pub async fn select_and_verify_outcome(
         req: AutoRouteRequest,
         on_progress: impl Fn(AutoRouteProgress) + Send + Sync,
     ) -> Result<AutoRouteResult> {
@@ -216,6 +246,34 @@ impl AutoRouter {
         F: FnMut(ProbePhase, RouteTier, String, UpstreamTarget, DpiStrategy) -> Fut,
         Fut: Future<Output = ServiceProbeResult>,
     {
+        let outcome =
+            Self::select_and_verify_with_probe_outcome(req, on_progress, probe_fn).await?;
+        if outcome.probe.ok {
+            Ok(outcome)
+        } else {
+            let summary = outcome
+                .attempts
+                .last()
+                .map(|a| a.detail.clone())
+                .unwrap_or_else(|| "no enabled route candidates".to_string());
+            Err(NetError::AutoRouteFailed(format!(
+                "all {} candidate route(s) failed ({summary})",
+                outcome.attempts.len()
+            )))
+        }
+    }
+
+    /// Testable entry point returning the full `AutoRouteResult` (including `attempts` and rollback
+    /// flags) even when every candidate fails.
+    pub async fn select_and_verify_with_probe_outcome<F, Fut>(
+        req: AutoRouteRequest,
+        on_progress: impl Fn(AutoRouteProgress) + Send + Sync,
+        probe_fn: F,
+    ) -> Result<AutoRouteResult>
+    where
+        F: FnMut(ProbePhase, RouteTier, String, UpstreamTarget, DpiStrategy) -> Fut,
+        Fut: Future<Output = ServiceProbeResult>,
+    {
         Self::select_and_verify_inner(req, false, &on_progress, probe_fn).await
     }
 
@@ -233,6 +291,17 @@ impl AutoRouter {
             .bridge
             .as_ref()
             .map(|b| (b.current_upstream(), b.current_dpi()));
+        let current_target_label = req
+            .current_profile_id
+            .as_deref()
+            .map(|id| {
+                req.profiles
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| id.to_string())
+            })
+            .unwrap_or_else(|| "direct".to_string());
 
         let mut attempts = Vec::new();
         let mut cache = load_cache_or_empty(req.cache_path.as_deref());
@@ -246,6 +315,7 @@ impl AutoRouter {
             if let Some(res) = try_candidate(
                 &req,
                 candidate,
+                allow_live_scan,
                 &prev_state,
                 &mut attempts,
                 on_progress,
@@ -314,14 +384,25 @@ impl AutoRouter {
                 let _ = cache.save_atomic(cache_path);
             }
 
+            if scanned.is_empty() {
+                attempts.push(AutoRouteAttempt {
+                    tier: RouteTier::PublicPool,
+                    candidate_label: "Публичные туннели".to_string(),
+                    ok: false,
+                    rolled_back: false,
+                    detail: "рабочих публичных туннелей не найдено".to_string(),
+                });
+            }
+
             for tunnel in scanned {
-                if let Ok((upstream, _, _, _)) = parse_proxy_uri_to_upstream(&tunnel.uri) {
+                if let Ok((upstream, host, port, _)) = parse_proxy_uri_to_upstream(&tunnel.uri) {
                     let safe_label = redact_secrets(&tunnel.uri);
                     let candidate = PlannedCandidate {
                         tier: RouteTier::PublicPool,
                         profile_id: Some("public-pool".to_string()),
                         label: safe_label.clone(),
                         target_label: safe_label,
+                        remote_endpoint: Some((host, port)),
                         upstream: CandidateUpstream::Ready(upstream),
                         dpi: DpiStrategy::Off,
                         tunnel: Some(tunnel),
@@ -329,6 +410,7 @@ impl AutoRouter {
                     if let Some(res) = try_candidate(
                         &req,
                         candidate,
+                        allow_live_scan,
                         &prev_state,
                         &mut attempts,
                         on_progress,
@@ -348,20 +430,34 @@ impl AutoRouter {
             bridge.swap_dpi(prev_dpi.clone());
         }
 
+        let any_rolled_back = attempts.iter().any(|a| a.rolled_back);
         let summary = attempts
             .last()
             .map(|a| a.detail.clone())
             .unwrap_or_else(|| "no enabled route candidates".to_string());
-        Err(NetError::AutoRouteFailed(format!(
-            "all {} candidate route(s) failed ({summary})",
-            attempts.len()
-        )))
+        Ok(AutoRouteResult {
+            selected_profile_id: req.current_profile_id,
+            tier: RouteTier::Current,
+            target_label: current_target_label,
+            probe: ServiceProbeResult {
+                ok: false,
+                latency_ms: 0,
+                exit_ip: None,
+                exit_country: None,
+                details: Vec::new(),
+                failure: Some(format!("Ни один маршрут не прошёл проверку ({summary})")),
+            },
+            selected_tunnel: None,
+            rolled_back: any_rolled_back,
+            attempts,
+        })
     }
 }
 
 async fn try_candidate<F, Fut>(
     req: &AutoRouteRequest,
     candidate: PlannedCandidate,
+    allow_live_scan: bool,
     prev_state: &Option<(UpstreamTarget, DpiStrategy)>,
     attempts: &mut Vec<AutoRouteAttempt>,
     on_progress: &(impl Fn(AutoRouteProgress) + Send + Sync),
@@ -378,8 +474,24 @@ where
         stage: "probing".to_string(),
         tier,
         candidate_label: label.clone(),
-        detail: format!("Testing {}", candidate.target_label),
+        detail: format!("Проверка {}", candidate.target_label),
     });
+
+    if allow_live_scan
+        && let Some((host, port)) = &candidate.remote_endpoint
+        && !host.is_empty()
+        && *port > 0
+        && let Err(tcp_err) = probe_tcp_endpoint(host, *port, Duration::from_millis(2500)).await
+    {
+        attempts.push(AutoRouteAttempt {
+            tier,
+            candidate_label: label,
+            ok: false,
+            rolled_back: false,
+            detail: format!("сервер {host}:{port} недоступен ({tcp_err})"),
+        });
+        return None;
+    }
 
     // Resolve and start Xray lazily on a blocking thread ONLY when this candidate is reached.
     let (upstream, xray_guard) = match candidate.upstream {
@@ -445,6 +557,7 @@ where
     .await;
 
     if !candidate_probe.ok {
+        stop_xray_blocking(xray_guard).await;
         let reason = candidate_probe
             .failure
             .unwrap_or_else(|| "candidate probe failed".to_string());
@@ -515,6 +628,7 @@ where
         bridge.swap_upstream(prev_up.clone());
         bridge.swap_dpi(prev_dpi.clone());
     }
+    stop_xray_blocking(xray_guard).await;
 
     let reason = post_probe
         .failure
@@ -536,6 +650,12 @@ where
     None
 }
 
+async fn stop_xray_blocking(xray_guard: Option<XraySupervisor>) {
+    if let Some(mut sup) = xray_guard {
+        let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
+    }
+}
+
 fn build_priority_candidates(
     req: &AutoRouteRequest,
     cache: &TunnelCache,
@@ -544,6 +664,13 @@ fn build_priority_candidates(
 ) -> Vec<PlannedCandidate> {
     let mut candidates = Vec::new();
     let mut seen_profile_ids = std::collections::HashSet::new();
+
+    if req.prefer_dpi_first {
+        push_dpi_tiers(req, &mut candidates, &mut seen_profile_ids);
+        push_private_profiles(req, &mut candidates, &mut seen_profile_ids, attempts);
+        push_cached_public_pool(req, cache, cache_max_age_secs, &mut candidates);
+        return candidates;
+    }
 
     // Tier 1: Current active profile (only if concrete non-PublicPool profile so Private Profiles always beat Public Pool).
     if let Some(current_id) = &req.current_profile_id
@@ -565,7 +692,19 @@ fn build_priority_candidates(
         }
     }
 
-    // Tier 2: Private Profiles (Http, Socks, Xray) sorted by last_latency_ms.
+    push_private_profiles(req, &mut candidates, &mut seen_profile_ids, attempts);
+    push_dpi_tiers(req, &mut candidates, &mut seen_profile_ids);
+    push_cached_public_pool(req, cache, cache_max_age_secs, &mut candidates);
+
+    candidates
+}
+
+fn push_private_profiles(
+    req: &AutoRouteRequest,
+    candidates: &mut Vec<PlannedCandidate>,
+    seen_profile_ids: &mut std::collections::HashSet<String>,
+    attempts: &mut Vec<AutoRouteAttempt>,
+) {
     let mut private_profiles: Vec<&ProxyProfile> = req
         .profiles
         .iter()
@@ -593,8 +732,13 @@ fn build_priority_candidates(
             }),
         }
     }
+}
 
-    // Tier 3: Direct + DPI Desync
+fn push_dpi_tiers(
+    req: &AutoRouteRequest,
+    candidates: &mut Vec<PlannedCandidate>,
+    seen_profile_ids: &mut std::collections::HashSet<String>,
+) {
     let direct_profile = req
         .profiles
         .iter()
@@ -611,13 +755,13 @@ fn build_priority_candidates(
             profile_id: Some("direct".to_string()),
             label: "Direct + DPI Desync".to_string(),
             target_label: "direct".to_string(),
+            remote_endpoint: None,
             upstream: CandidateUpstream::Ready(UpstreamTarget::Direct),
             dpi: req.dpi_strategy.clone(),
             tunnel: None,
         });
     }
 
-    // Tier 4: Smart DNS + DPI Desync
     if let Some(p) = req
         .profiles
         .iter()
@@ -627,31 +771,37 @@ fn build_priority_candidates(
     {
         candidates.push(c);
     }
+}
 
-    // Tier 5 (cached phase): Cached fresh Public Pool tunnels sorted by latency.
-    if req.public_pool_enabled {
-        let max_age = if cache_max_age_secs > 0 {
-            cache_max_age_secs
-        } else {
-            DEFAULT_CACHE_MAX_AGE_SECS
-        };
-        for tunnel in cache.ranked_fresh(max_age) {
-            if let Ok((upstream, _, _, _)) = parse_proxy_uri_to_upstream(&tunnel.uri) {
-                let safe_label = redact_secrets(&tunnel.uri);
-                candidates.push(PlannedCandidate {
-                    tier: RouteTier::PublicPool,
-                    profile_id: Some("public-pool".to_string()),
-                    label: safe_label.clone(),
-                    target_label: safe_label,
-                    upstream: CandidateUpstream::Ready(upstream),
-                    dpi: DpiStrategy::Off,
-                    tunnel: Some(tunnel),
-                });
-            }
+fn push_cached_public_pool(
+    req: &AutoRouteRequest,
+    cache: &TunnelCache,
+    cache_max_age_secs: i64,
+    candidates: &mut Vec<PlannedCandidate>,
+) {
+    if !req.public_pool_enabled {
+        return;
+    }
+    let max_age = if cache_max_age_secs > 0 {
+        cache_max_age_secs
+    } else {
+        DEFAULT_CACHE_MAX_AGE_SECS
+    };
+    for tunnel in cache.ranked_fresh(max_age) {
+        if let Ok((upstream, host, port, _)) = parse_proxy_uri_to_upstream(&tunnel.uri) {
+            let safe_label = redact_secrets(&tunnel.uri);
+            candidates.push(PlannedCandidate {
+                tier: RouteTier::PublicPool,
+                profile_id: Some("public-pool".to_string()),
+                label: safe_label.clone(),
+                target_label: safe_label,
+                remote_endpoint: Some((host, port)),
+                upstream: CandidateUpstream::Ready(upstream),
+                dpi: DpiStrategy::Off,
+                tunnel: Some(tunnel),
+            });
         }
     }
-
-    candidates
 }
 
 fn resolve_profile_candidate(
@@ -665,6 +815,7 @@ fn resolve_profile_candidate(
             profile_id: Some(profile.id.clone()),
             label: profile.name.clone(),
             target_label: "direct".to_string(),
+            remote_endpoint: None,
             upstream: CandidateUpstream::Ready(UpstreamTarget::Direct),
             dpi: req.dpi_strategy.clone(),
             tunnel: None,
@@ -674,6 +825,7 @@ fn resolve_profile_candidate(
             profile_id: Some(profile.id.clone()),
             label: profile.name.clone(),
             target_label: "smart-dns".to_string(),
+            remote_endpoint: None,
             upstream: CandidateUpstream::Ready(UpstreamTarget::SmartDnsDirect {
                 resolved_ips: Vec::new(),
             }),
@@ -708,6 +860,7 @@ fn resolve_profile_candidate(
                 profile_id: Some(profile.id.clone()),
                 label: profile.name.clone(),
                 target_label: format!("{scheme}://{host}:{port}"),
+                remote_endpoint: Some((host.clone(), *port)),
                 upstream: CandidateUpstream::Ready(upstream),
                 dpi: DpiStrategy::Off,
                 tunnel: None,
@@ -769,6 +922,7 @@ fn resolve_profile_candidate(
                 profile_id: Some(profile.id.clone()),
                 label: profile.name.clone(),
                 target_label: format!("{scheme}://{host}:{port}"),
+                remote_endpoint: Some((host.clone(), *port)),
                 upstream: CandidateUpstream::Ready(upstream),
                 dpi: DpiStrategy::Off,
                 tunnel: None,
@@ -778,17 +932,25 @@ fn resolve_profile_candidate(
             raw_uri_secret_ref,
             summary,
             ..
-        } => Ok(PlannedCandidate {
-            tier,
-            profile_id: Some(profile.id.clone()),
-            label: profile.name.clone(),
-            target_label: format!("xray://{}:{}", summary.host, summary.port),
-            upstream: CandidateUpstream::LazyXray {
-                raw_uri_secret_ref: raw_uri_secret_ref.clone(),
-            },
-            dpi: DpiStrategy::Off,
-            tunnel: None,
-        }),
+        } => {
+            let endpoint = if summary.host.trim().is_empty() || summary.port == 0 {
+                None
+            } else {
+                Some((summary.host.clone(), summary.port))
+            };
+            Ok(PlannedCandidate {
+                tier,
+                profile_id: Some(profile.id.clone()),
+                label: profile.name.clone(),
+                target_label: format!("xray://{}:{}", summary.host, summary.port),
+                remote_endpoint: endpoint,
+                upstream: CandidateUpstream::LazyXray {
+                    raw_uri_secret_ref: raw_uri_secret_ref.clone(),
+                },
+                dpi: DpiStrategy::Off,
+                tunnel: None,
+            })
+        }
         ProfileKind::PublicPool => Err(NetError::InvalidTarget(
             "PublicPool is resolved via TunnelCache/TunnelFinder".to_string(),
         )),

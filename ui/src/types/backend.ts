@@ -317,4 +317,21 @@ export interface SystemConflictReport {
   summary: string;
 }
 
+export interface LaunchPrepSummary {
+  pac_enabled: boolean;
+  pac_note: string | null;
+  configured_apps: string[];
+  failed_apps: string[];
+  running_app_warnings: string[];
+}
+
+export interface ActionRouteResult {
+  route: RouteStateSnapshot;
+  probe: ServiceProbeResult;
+  attempts: AutoRouteAttempt[];
+  dpi_report: DpiProbeReportView | null;
+  launch_prep: LaunchPrepSummary | null;
+  summary_message: string;
+}
+
 export type TabId = "apps" | "connection" | "dns" | "logs" | "diagnostics";

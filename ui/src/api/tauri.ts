@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  ActionRouteResult,
   AiService,
   AppEntry,
   AppStateSnapshot,
@@ -321,11 +322,56 @@ export const deleteProfile = (profileId: string): Promise<boolean> =>
 export const activateProfile = (profileId: string): Promise<RouteStateSnapshot> =>
   callBackend("activate_profile", { profileId });
 
+const previewProbeResult = {
+  ok: false,
+  latency_ms: 0,
+  exit_ip: null,
+  exit_country: null,
+  details: [],
+  failure: "Предпросмотр в браузере (нет бэкенда Tauri)",
+};
+
+export const activateAndVerifyProfile = (
+  profileId: string,
+  service: AiService,
+  autoApplyLaunch?: boolean,
+): Promise<ActionRouteResult> =>
+  callBackend(
+    "activate_and_verify_profile",
+    { profileId, service, autoApplyLaunch },
+    () => ({
+      route: PREVIEW_STATE.route,
+      probe: previewProbeResult,
+      attempts: [],
+      dpi_report: null,
+      launch_prep: null,
+      summary_message: previewProbeResult.failure,
+    }),
+  );
+
 export const runAutoRoute = (
   service: AiService,
   publicPoolEnabled?: boolean,
 ): Promise<AutoRouteResult> =>
   callBackend("run_auto_route", { service, publicPoolEnabled });
+
+export const runAutoRouteAndPrepare = (
+  service: AiService,
+  publicPoolEnabled?: boolean,
+  autoApplyLaunch?: boolean,
+): Promise<ActionRouteResult> =>
+  callBackend(
+    "run_auto_route_and_prepare",
+    { service, publicPoolEnabled, autoApplyLaunch },
+    () => ({
+      route: PREVIEW_STATE.route,
+      probe: previewProbeResult,
+      attempts: [],
+      dpi_report: null,
+      launch_prep: null,
+      summary_message: previewProbeResult.failure,
+    }),
+  );
 
 export const scanPublicTunnels = (
   service: AiService,
@@ -336,8 +382,35 @@ export const scanPublicTunnels = (
 export const setDpiStrategy = (strategy: DpiStrategy): Promise<DpiStrategy> =>
   callBackend("set_dpi_strategy", { strategy }, () => strategy);
 
+export const applyStrategyAndScan = (
+  strategy: DpiStrategy,
+  service: AiService,
+  autoApplyLaunch?: boolean,
+): Promise<ActionRouteResult> =>
+  callBackend("apply_strategy_and_scan", { strategy, service, autoApplyLaunch }, () => ({
+    route: { ...PREVIEW_STATE.route, dpi_strategy: strategy },
+    probe: previewProbeResult,
+    attempts: [],
+    dpi_report: null,
+    launch_prep: null,
+    summary_message: previewProbeResult.failure,
+  }));
+
 export const probeDpiStrategies = (host?: string): Promise<DpiProbeReportView> =>
   callBackend("probe_dpi_strategies", { host });
+
+export const probeAndApplyDpi = (
+  service: AiService,
+  autoApplyLaunch?: boolean,
+): Promise<ActionRouteResult> =>
+  callBackend("probe_and_apply_dpi", { service, autoApplyLaunch }, () => ({
+    route: PREVIEW_STATE.route,
+    probe: previewProbeResult,
+    attempts: [],
+    dpi_report: null,
+    launch_prep: null,
+    summary_message: previewProbeResult.failure,
+  }));
 
 export const toggleWindowsPac = (enabled: boolean): Promise<boolean> =>
   callBackend("toggle_windows_pac", { enabled }, () => enabled);

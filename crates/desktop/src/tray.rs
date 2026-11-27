@@ -57,7 +57,9 @@ pub fn setup_tray(app: &AppHandle, coordinator: Arc<AppCoordinator>) -> tauri::R
                 MENU_AUTOROUTE => {
                     let coord = Arc::clone(&coord_for_menu);
                     tauri::async_runtime::spawn(async move {
-                        let _ = coord.run_auto_route(AiService::Antigravity, None).await;
+                        let _ = coord
+                            .run_auto_route_and_prepare(AiService::Antigravity, None, true)
+                            .await;
                     });
                 }
                 MENU_RECOVER => {

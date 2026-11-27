@@ -16,8 +16,8 @@ use agent_ai_proxy_net_engine::probe::ServiceProbeResult;
 use tauri::State;
 
 use crate::state::{
-    AppCoordinator, AppStateSnapshot, CustomAppInput, DpiProbeReportView, ProxyProfileView,
-    RouteStateSnapshot, SaveProfileInput, SidecarStatus,
+    ActionRouteResult, AppCoordinator, AppStateSnapshot, CustomAppInput, DpiProbeReportView,
+    ProxyProfileView, RouteStateSnapshot, SaveProfileInput, SidecarStatus,
 };
 
 type CmdResult<T> = std::result::Result<T, String>;
@@ -187,7 +187,7 @@ pub async fn set_block_updaters(
 }
 
 // =============================================================================
-// Connection & Routing — Tab 2 (14 commands)
+// Connection & Routing — Tab 2 (18 commands)
 // =============================================================================
 
 #[tauri::command]
@@ -230,6 +230,19 @@ pub async fn activate_profile(
 }
 
 #[tauri::command]
+pub async fn activate_and_verify_profile(
+    state: State<'_, Arc<AppCoordinator>>,
+    profile_id: String,
+    service: AiService,
+    auto_apply_launch: Option<bool>,
+) -> CmdResult<ActionRouteResult> {
+    state
+        .activate_and_verify_profile(&profile_id, service, auto_apply_launch.unwrap_or(true))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn run_auto_route(
     state: State<'_, Arc<AppCoordinator>>,
     service: AiService,
@@ -237,6 +250,23 @@ pub async fn run_auto_route(
 ) -> CmdResult<AutoRouteResult> {
     state
         .run_auto_route(service, public_pool_enabled)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn run_auto_route_and_prepare(
+    state: State<'_, Arc<AppCoordinator>>,
+    service: AiService,
+    public_pool_enabled: Option<bool>,
+    auto_apply_launch: Option<bool>,
+) -> CmdResult<ActionRouteResult> {
+    state
+        .run_auto_route_and_prepare(
+            service,
+            public_pool_enabled,
+            auto_apply_launch.unwrap_or(true),
+        )
         .await
         .map_err(map_err)
 }
@@ -262,11 +292,36 @@ pub async fn set_dpi_strategy(
 }
 
 #[tauri::command]
+pub async fn apply_strategy_and_scan(
+    state: State<'_, Arc<AppCoordinator>>,
+    strategy: DpiStrategy,
+    service: AiService,
+    auto_apply_launch: Option<bool>,
+) -> CmdResult<ActionRouteResult> {
+    state
+        .apply_strategy_and_scan(strategy, service, auto_apply_launch.unwrap_or(true))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn probe_dpi_strategies(
     state: State<'_, Arc<AppCoordinator>>,
     host: Option<String>,
 ) -> CmdResult<DpiProbeReportView> {
     state.probe_dpi_strategies(host).await.map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn probe_and_apply_dpi(
+    state: State<'_, Arc<AppCoordinator>>,
+    service: AiService,
+    auto_apply_launch: Option<bool>,
+) -> CmdResult<ActionRouteResult> {
+    state
+        .probe_and_apply_dpi(service, auto_apply_launch.unwrap_or(true))
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]

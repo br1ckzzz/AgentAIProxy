@@ -1,8 +1,11 @@
+use std::collections::HashSet;
 use std::mem::{offset_of, size_of};
 use std::path::Path;
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR,
+};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
     MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
@@ -10,6 +13,9 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     UDP_TABLE_OWNER_PID,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -244,4 +250,47 @@ fn query_process_exe_name(pid: u32) -> Option<String> {
     Path::new(&full_path)
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
+}
+
+/// Returns the set of lowercased running process executable filenames (e.g. `"antigravity.exe"`).
+#[allow(unsafe_code)]
+pub(crate) fn running_process_exe_names() -> HashSet<String> {
+    let mut out = HashSet::new();
+    // SAFETY: `CreateToolhelp32Snapshot` returns either `INVALID_HANDLE_VALUE` or a valid handle
+    // closed unconditionally below; `PROCESSENTRY32W` has `dwSize` set to its exact struct size.
+    let snap: HANDLE = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        return out;
+    }
+
+    // SAFETY: `PROCESSENTRY32W` is POD and zero-initialized with valid `dwSize`.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap_or(0);
+
+    // SAFETY: `snap` is a valid snapshot handle and `entry` is initialized.
+    if unsafe { Process32FirstW(snap, &raw mut entry) } != 0 {
+        loop {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            if end > 0 {
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
+                if !name.is_empty() {
+                    out.insert(name);
+                }
+            }
+            // SAFETY: `snap` remains open and `entry` is valid until `Process32NextW` returns 0.
+            if unsafe { Process32NextW(snap, &raw mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+
+    // SAFETY: `snap` is valid and non-null here and closed once before return.
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    out
 }

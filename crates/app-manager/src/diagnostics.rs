@@ -157,6 +157,28 @@ pub fn run_client_audit(
         .collect()
 }
 
+/// Returns display names of installed desktop apps whose executable is currently running
+/// (these apps ignore new `--proxy-server` / env changes until restarted).
+pub fn find_running_desktop_apps(apps: &[AppEntry]) -> Vec<String> {
+    let running = net_inspect::running_process_exe_names();
+    let mut seen_exes = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    for app in apps {
+        if !app.installed || app.is_cli {
+            continue;
+        }
+        if let Some(exe) = &app.exe_path
+            && let Some(file_name) = exe.file_name().and_then(|n| n.to_str())
+        {
+            let key = file_name.to_ascii_lowercase();
+            if running.contains(&key) && seen_exes.insert(key) {
+                found.push(format!("{} ({file_name})", app.display_name));
+            }
+        }
+    }
+    found
+}
+
 /// Scans Windows port 53 listeners, active VPN adapters, Fake-IP DNS servers, WinINET proxy
 /// loops, and Chromium browser DoH settings without modifying system or browser files.
 pub fn run_system_conflict_scan(bridge_port: u16) -> SystemConflictReport {

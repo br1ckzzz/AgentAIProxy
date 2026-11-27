@@ -736,6 +736,17 @@ async fn update_app_paths_persists_overrides_and_resets_cleanly() {
                 is_cli: false,
             })
             .unwrap();
+        let shim_err = coord
+            .setup_app_cmd(&custom_app.id)
+            .await
+            .expect_err("missing agent-ai-shim.exe must fail cleanly instead of writing broken shims");
+        assert!(shim_err.to_string().contains("agent-ai-shim.exe"));
+
+        // Stage a test agent-ai-shim.exe in isolated local/bin so setup & rollback can proceed
+        let test_shim = tmp.path().join("local").join("bin").join("agent-ai-shim.exe");
+        std::fs::create_dir_all(test_shim.parent().unwrap()).unwrap();
+        std::fs::write(&test_shim, b"MZ-test-shim").unwrap();
+
         coord.setup_app_cmd(&custom_app.id).await.unwrap();
         let locked_err = coord
             .update_app_paths(
@@ -770,6 +781,92 @@ async fn update_app_paths_persists_overrides_and_resets_cleanly() {
             act_err.to_string().contains("xray.exe"),
             "unexpected error: {act_err}"
         );
+
+        // Activate a clean working profile first so we can verify dead/failing profiles never corrupt it
+        let baseline = coord.activate_profile("smart-dns-only").await.unwrap();
+        assert_eq!(
+            baseline.active_profile_id.as_deref(),
+            Some("smart-dns-only")
+        );
+
+        // activate_and_verify_profile catches unreachable dead loopback proxy at TCP pre-check without mutating baseline
+        let dead_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead_tcp.local_addr().unwrap().port();
+        drop(dead_tcp);
+        let dead_proxy_id = coord
+            .import_uri(&format!("socks5://127.0.0.1:{dead_port}#DeadSocks"))
+            .await
+            .unwrap();
+        let act_verify = coord
+            .activate_and_verify_profile(
+                &dead_proxy_id,
+                agent_ai_proxy_core::AiService::Antigravity,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(!act_verify.probe.ok);
+        assert!(act_verify.launch_prep.is_none());
+        assert_eq!(act_verify.attempts.len(), 1);
+        assert!(!act_verify.attempts[0].rolled_back);
+        assert_eq!(
+            act_verify.route.active_profile_id.as_deref(),
+            Some("smart-dns-only")
+        );
+        assert!(
+            act_verify.summary_message.contains("не отвечает"),
+            "expected clear TCP failure message, got: {}",
+            act_verify.summary_message
+        );
+
+        // activate_and_verify_profile on a live loopback port where service verification fails rolls back cleanly
+        let live_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = live_tcp.local_addr().unwrap().port();
+        let live_proxy_id = coord
+            .import_uri(&format!("socks5://127.0.0.1:{live_port}#LivePortFailsProbe"))
+            .await
+            .unwrap();
+        let rollback_res = coord
+            .activate_and_verify_profile(
+                &live_proxy_id,
+                agent_ai_proxy_core::AiService::Antigravity,
+                true,
+            )
+            .await
+            .unwrap();
+        drop(live_tcp);
+        assert!(!rollback_res.probe.ok);
+        assert!(rollback_res.launch_prep.is_none());
+        assert!(rollback_res.attempts[0].rolled_back);
+        assert_eq!(
+            rollback_res.route.active_profile_id.as_deref(),
+            Some("smart-dns-only")
+        );
+        assert_eq!(rollback_res.route.target_label, "smart-dns");
+
+        // find_running_desktop_apps returns safely on empty list
+        assert!(agent_ai_proxy_app_manager::find_running_desktop_apps(&[]).is_empty());
+
+        // apply_strategy_and_scan persists chosen DPI strategy and prepares PAC when auto_apply_launch=true
+        let strat_res = coord
+            .apply_strategy_and_scan(
+                DpiStrategy::TlsRecordSplit,
+                agent_ai_proxy_core::AiService::Antigravity,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(strat_res.probe.ok);
+        assert_eq!(strat_res.route.dpi_strategy, DpiStrategy::TlsRecordSplit);
+        assert!(strat_res.launch_prep.is_some_and(|p| p.pac_enabled));
+
+        // probe_and_apply_dpi works cleanly in offline test mode
+        let probe_res = coord
+            .probe_and_apply_dpi(agent_ai_proxy_core::AiService::Antigravity, false)
+            .await
+            .unwrap();
+        assert!(probe_res.probe.ok);
+        assert!(probe_res.launch_prep.is_none());
 
         coord.shutdown().await;
     })

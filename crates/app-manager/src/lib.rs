@@ -23,8 +23,9 @@ use thiserror::Error;
 
 pub use configurator::{rollback_app, setup_app, verify_and_repair_app};
 pub use diagnostics::{
-    ClientAuditItem, DiagnosticsReport, SystemConflictReport, format_copyable_report,
-    run_client_audit, run_full_diagnostics, run_service_diagnostics, run_system_conflict_scan,
+    ClientAuditItem, DiagnosticsReport, SystemConflictReport, find_running_desktop_apps,
+    format_copyable_report, run_client_audit, run_full_diagnostics, run_service_diagnostics,
+    run_system_conflict_scan,
 };
 pub use extension::export_browser_extension;
 pub use launcher::{

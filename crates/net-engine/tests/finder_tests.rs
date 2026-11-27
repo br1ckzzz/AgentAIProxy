@@ -20,7 +20,7 @@ use agent_ai_proxy_net_engine::finder::{
 use agent_ai_proxy_net_engine::probe::{
     EndpointProbeDetail, ServiceEndpointSpec, ServiceProbeResult, contains_geo_block_marker,
     endpoint_specs_for_service, evaluate_probe_verdict, parse_cloudflare_trace, parse_ipinfo_json,
-    verify_service_endpoints_via_proxy,
+    probe_tcp_endpoint, verify_service_endpoints_via_proxy,
 };
 use agent_ai_proxy_net_engine::upstream::UpstreamTarget;
 use agent_ai_proxy_net_engine::xray_supervisor::XraySupervisor;
@@ -266,6 +266,7 @@ async fn autoroute_prioritizes_private_profile_over_public_pool_and_rolls_back_o
         dns_lookup: None,
         bridge: None,
         xray_slot: None,
+        prefer_dpi_first: false,
     };
 
     let res = AutoRouter::select_and_verify_with_probe(
@@ -328,6 +329,7 @@ async fn autoroute_prioritizes_private_profile_over_public_pool_and_rolls_back_o
         dns_lookup: None,
         bridge: None,
         xray_slot: None,
+        prefer_dpi_first: false,
     };
 
     let res_pool = AutoRouter::select_and_verify_with_probe(
@@ -414,6 +416,7 @@ async fn autoroute_prioritizes_private_profile_over_public_pool_and_rolls_back_o
         dns_lookup: None,
         bridge: Some(bridge.clone()),
         xray_slot: None,
+        prefer_dpi_first: false,
     };
 
     let err = AutoRouter::select_and_verify_with_probe(
@@ -494,6 +497,7 @@ async fn autoroute_redacts_secrets_and_never_exposes_credentials_in_result() {
         dns_lookup: None,
         bridge: None,
         xray_slot: None,
+        prefer_dpi_first: false,
     };
 
     let res = AutoRouter::select_and_verify_with_probe(
@@ -889,6 +893,7 @@ async fn autoroute_starts_xray_lazily_and_clears_xray_slot_on_non_xray_win() {
         dns_lookup: None,
         bridge: None,
         xray_slot: Some(xray_slot.clone()),
+        prefer_dpi_first: false,
     };
 
     let res = AutoRouter::select_and_verify_with_probe(
@@ -950,6 +955,7 @@ async fn autoroute_starts_xray_lazily_and_clears_xray_slot_on_non_xray_win() {
         dns_lookup: None,
         bridge: None,
         xray_slot: Some(xray_slot.clone()),
+        prefer_dpi_first: false,
     };
 
     let res_xray = AutoRouter::select_and_verify_with_probe(
@@ -1042,6 +1048,7 @@ async fn autoroute_smart_dns_tier_uses_configured_dns_lookup() {
         dns_lookup: Some(dns_lookup),
         bridge: None,
         xray_slot: None,
+        prefer_dpi_first: false,
     };
 
     // Real `select_and_verify` starts LocalProxyBridge with `req.dns_lookup` and probes `SmartDnsDpi`.
@@ -1157,4 +1164,468 @@ async fn tunnel_finder_evicts_dead_cached_tunnels_and_scan_fresh_fetches_sources
         2,
         "scan_fresh_with_verifier must bypass cache and fetch fresh sources"
     );
+}
+
+#[tokio::test]
+async fn verify_service_endpoints_races_cloudflare_and_ipinfo_concurrently() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/cf-hang") {
+                    // Hang longer than verify timeout to prove ipinfo resolves first concurrently.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    return;
+                }
+                let resp = if first_line.contains("/oauth-ok") {
+                    "HTTP/1.1 302 Found\r\nLocation: https://accounts.google.com/v3/signin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if first_line.contains("/ipinfo-de") {
+                    let body = r#"{"ip":"198.51.100.77","country":"DE"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let routing = Arc::new(RwLock::new(RoutingConfig::default()));
+    let bridge = LocalProxyBridge::start(
+        0,
+        None,
+        UpstreamTarget::Direct,
+        routing,
+        DpiStrategy::Off,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let base = format!("http://127.0.0.1:{srv_port}");
+    let specs = vec![ServiceEndpointSpec {
+        host: "accounts.google.com".to_string(),
+        url: format!("{base}/oauth-ok"),
+        method: reqwest::Method::GET,
+        body: None,
+        extra_headers: Vec::new(),
+        allow_2xx: false,
+        allowed_statuses: vec![400],
+        allowed_redirect_host: Some("accounts.google.com"),
+    }];
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        verify_service_endpoints_via_proxy(
+            bridge.bound_port(),
+            &specs,
+            &format!("{base}/cf-hang"),
+            &format!("{base}/ipinfo-de"),
+            &["RU".to_string()],
+            Duration::from_millis(900),
+            None,
+        ),
+    )
+    .await
+    .expect("concurrent geo check must not stall behind hung cf_url");
+
+    assert!(
+        res.ok,
+        "expected fast ipinfo fallback win, got {:?}",
+        res.failure
+    );
+    assert_eq!(res.exit_country.as_deref(), Some("DE"));
+    bridge.shutdown();
+}
+
+#[tokio::test]
+async fn autoroute_prefer_dpi_first_tests_direct_dpi_before_private_profiles() {
+    let profiles = vec![
+        ProxyProfile {
+            id: "private-socks".to_string(),
+            name: "Private Socks".to_string(),
+            kind: ProfileKind::Socks {
+                version: SocksVersion::V5,
+                host: "198.51.100.10".to_string(),
+                port: 1080,
+                secret_ref: None,
+            },
+            enabled: true,
+            last_latency_ms: Some(25),
+            last_country: Some("NL".to_string()),
+        },
+        ProxyProfile {
+            id: "direct".to_string(),
+            name: "Direct + DPI".to_string(),
+            kind: ProfileKind::Direct,
+            enabled: true,
+            last_latency_ms: None,
+            last_country: None,
+        },
+    ];
+
+    let order = Arc::new(Mutex::new(Vec::<RouteTier>::new()));
+    let order_clone = order.clone();
+    let req = AutoRouteRequest {
+        service: AiService::Codex,
+        current_profile_id: Some("private-socks".to_string()),
+        profiles,
+        dpi_strategy: DpiStrategy::TlsRecordSplit,
+        blocked_countries: vec!["RU".to_string()],
+        public_pool_enabled: false,
+        public_sources: Vec::new(),
+        cache_path: None,
+        cache_max_age_secs: 3600,
+        probe_timeout: Duration::from_secs(2),
+        xray_bin: None,
+        allow_unpinned_xray: false,
+        secrets: None,
+        routing: Arc::new(RwLock::new(RoutingConfig::default())),
+        dns_lookup: None,
+        bridge: None,
+        xray_slot: None,
+        prefer_dpi_first: true,
+    };
+
+    let res = AutoRouter::select_and_verify_with_probe(
+        req,
+        |_| {},
+        move |phase, tier, _label, _target, dpi| {
+            let order_clone = order_clone.clone();
+            async move {
+                if phase == ProbePhase::Candidate {
+                    order_clone.lock().unwrap().push(tier);
+                }
+                if tier == RouteTier::DirectDpi && dpi == DpiStrategy::TlsRecordSplit {
+                    ServiceProbeResult {
+                        ok: true,
+                        latency_ms: 42,
+                        exit_ip: Some("198.51.100.2".to_string()),
+                        exit_country: Some("NL".to_string()),
+                        details: vec![EndpointProbeDetail::ok("api.openai.com", 401, 42)],
+                        failure: None,
+                    }
+                } else {
+                    ServiceProbeResult {
+                        ok: false,
+                        latency_ms: 0,
+                        exit_ip: None,
+                        exit_country: None,
+                        details: Vec::new(),
+                        failure: Some("skip".to_string()),
+                    }
+                }
+            }
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.tier, RouteTier::DirectDpi);
+    assert_eq!(res.selected_profile_id.as_deref(), Some("direct"));
+    assert_eq!(*order.lock().unwrap(), vec![RouteTier::DirectDpi]);
+}
+
+#[tokio::test]
+async fn probe_tcp_endpoint_handles_ipv4_ipv6_brackets_and_invalid_inputs() {
+    let v4_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let v4_port = v4_listener.local_addr().unwrap().port();
+    let _accept_v4 = tokio::spawn(async move {
+        let _ = v4_listener.accept().await;
+    });
+
+    assert!(
+        probe_tcp_endpoint("127.0.0.1", v4_port, Duration::from_secs(2))
+            .await
+            .is_ok()
+    );
+    assert!(
+        probe_tcp_endpoint("", 443, Duration::from_millis(500))
+            .await
+            .is_err()
+    );
+    assert!(
+        probe_tcp_endpoint("127.0.0.1", 0, Duration::from_millis(500))
+            .await
+            .is_err()
+    );
+
+    if let Ok(v6_listener) = TcpListener::bind("[::1]:0").await {
+        let v6_port = v6_listener.local_addr().unwrap().port();
+        let _accept_v6 =
+            tokio::spawn(async move { while let Ok((_, _)) = v6_listener.accept().await {} });
+        assert!(
+            probe_tcp_endpoint("::1", v6_port, Duration::from_secs(2))
+                .await
+                .is_ok()
+        );
+        assert!(
+            probe_tcp_endpoint("[::1]", v6_port, Duration::from_secs(2))
+                .await
+                .is_ok()
+        );
+    }
+
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    assert!(
+        probe_tcp_endpoint("127.0.0.1", closed_port, Duration::from_secs(1))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn verify_service_endpoints_races_reverse_ipinfo_hang_and_cf_ok() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/ipinfo-hang") {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    return;
+                }
+                let resp = if first_line.contains("/cf-us") {
+                    let body = "fl=2\nip=198.51.100.44\nloc=US\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        .to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let routing = Arc::new(RwLock::new(RoutingConfig::default()));
+    let bridge = LocalProxyBridge::start(
+        0,
+        None,
+        UpstreamTarget::Direct,
+        routing,
+        DpiStrategy::Off,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let base = format!("http://127.0.0.1:{srv_port}");
+    let specs = vec![ServiceEndpointSpec {
+        host: "mock.service.local".to_string(),
+        url: format!("{base}/ok"),
+        method: reqwest::Method::GET,
+        body: None,
+        extra_headers: Vec::new(),
+        allow_2xx: true,
+        allowed_statuses: Vec::new(),
+        allowed_redirect_host: None,
+    }];
+    let started = std::time::Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        verify_service_endpoints_via_proxy(
+            bridge.bound_port(),
+            &specs,
+            &format!("{base}/cf-us"),
+            &format!("{base}/ipinfo-hang"),
+            &[],
+            Duration::from_millis(900),
+            None,
+        ),
+    )
+    .await
+    .expect("concurrent geo check must not stall behind hung ipinfo_url");
+
+    assert!(res.ok, "expected fast cf win, got {:?}", res.failure);
+    assert_eq!(res.exit_country.as_deref(), Some("US"));
+    assert_eq!(res.exit_ip.as_deref(), Some("198.51.100.44"));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "reverse geo race stalled for {:?}",
+        started.elapsed()
+    );
+    bridge.shutdown();
+}
+
+#[tokio::test]
+async fn autoroute_prefer_dpi_first_falls_back_through_smart_dns_and_outcome_rolls_back_bridge() {
+    let dir = tempfile::tempdir().unwrap();
+    let routing = Arc::new(RwLock::new(RoutingConfig::default()));
+    let initial_up = UpstreamTarget::Http {
+        host: "127.0.0.1".to_string(),
+        port: 19999,
+        auth: None,
+    };
+    let bridge = Arc::new(
+        LocalProxyBridge::start(
+            0,
+            None,
+            initial_up.clone(),
+            Arc::clone(&routing),
+            DpiStrategy::Off,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+
+    let make_req = || AutoRouteRequest {
+        service: AiService::Antigravity,
+        profiles: vec![
+            ProxyProfile {
+                id: "socks-custom".to_string(),
+                name: "Backup SOCKS".to_string(),
+                kind: ProfileKind::Socks {
+                    version: SocksVersion::V5,
+                    host: "127.0.0.1".to_string(),
+                    port: 10888,
+                    secret_ref: None,
+                },
+                enabled: true,
+                last_latency_ms: None,
+                last_country: None,
+            },
+            ProxyProfile {
+                id: "direct".to_string(),
+                name: "Direct".to_string(),
+                kind: ProfileKind::Direct,
+                enabled: true,
+                last_latency_ms: None,
+                last_country: None,
+            },
+            ProxyProfile {
+                id: "smart-dns-only".to_string(),
+                name: "Smart DNS".to_string(),
+                kind: ProfileKind::SmartDnsOnly,
+                enabled: true,
+                last_latency_ms: None,
+                last_country: None,
+            },
+        ],
+        current_profile_id: Some("direct".to_string()),
+        dpi_strategy: DpiStrategy::TlsRecordSplit,
+        public_pool_enabled: false,
+        public_sources: Vec::new(),
+        blocked_countries: Vec::new(),
+        cache_path: Some(dir.path().join("cache.json")),
+        cache_max_age_secs: 3600,
+        probe_timeout: Duration::from_secs(2),
+        xray_bin: None,
+        allow_unpinned_xray: false,
+        secrets: None,
+        routing: Arc::clone(&routing),
+        dns_lookup: None,
+        bridge: Some(Arc::clone(&bridge)),
+        xray_slot: None,
+        prefer_dpi_first: true,
+    };
+
+    // Case 1: DirectDpi & SmartDnsDpi fail Candidate -> falls back to PrivateProfile.
+    let tiers_seen = Arc::new(Mutex::new(Vec::new()));
+    let tiers_clone = Arc::clone(&tiers_seen);
+    let res = AutoRouter::select_and_verify_with_probe(
+        make_req(),
+        |_| {},
+        move |phase, tier, _label, _target, _dpi| {
+            let tiers_clone = Arc::clone(&tiers_clone);
+            async move {
+                if phase == ProbePhase::Candidate {
+                    tiers_clone.lock().unwrap().push(tier);
+                }
+                if tier == RouteTier::PrivateProfile {
+                    ServiceProbeResult {
+                        ok: true,
+                        latency_ms: 55,
+                        exit_ip: Some("203.0.113.10".to_string()),
+                        exit_country: Some("NL".to_string()),
+                        details: vec![EndpointProbeDetail::ok("api.openai.com", 401, 55)],
+                        failure: None,
+                    }
+                } else {
+                    ServiceProbeResult {
+                        ok: false,
+                        latency_ms: 0,
+                        exit_ip: None,
+                        exit_country: None,
+                        details: Vec::new(),
+                        failure: Some("blocked".to_string()),
+                    }
+                }
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.tier, RouteTier::PrivateProfile);
+    assert_eq!(
+        *tiers_seen.lock().unwrap(),
+        vec![
+            RouteTier::DirectDpi,
+            RouteTier::SmartDnsDpi,
+            RouteTier::PrivateProfile
+        ]
+    );
+
+    // Reset bridge to initial_up + Off, then Case 2: all candidates pass Candidate but fail PostStart -> rolls back bridge cleanly.
+    bridge.swap_upstream(initial_up.clone());
+    bridge.swap_dpi(DpiStrategy::Off);
+    let outcome = AutoRouter::select_and_verify_with_probe_outcome(
+        make_req(),
+        |_| {},
+        |phase, _tier, _label, _target, _dpi| async move {
+            match phase {
+                ProbePhase::Candidate => ServiceProbeResult {
+                    ok: true,
+                    latency_ms: 10,
+                    exit_ip: None,
+                    exit_country: None,
+                    details: Vec::new(),
+                    failure: None,
+                },
+                ProbePhase::PostStart => ServiceProbeResult {
+                    ok: false,
+                    latency_ms: 0,
+                    exit_ip: None,
+                    exit_country: None,
+                    details: Vec::new(),
+                    failure: Some("post-verify failed".to_string()),
+                },
+            }
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(!outcome.probe.ok);
+    assert!(outcome.rolled_back);
+    assert_eq!(outcome.target_label, "Direct");
+    assert_eq!(bridge.current_upstream(), initial_up);
+    assert_eq!(bridge.current_dpi(), DpiStrategy::Off);
+    bridge.shutdown();
 }
