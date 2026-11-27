@@ -1,4 +1,4 @@
-use std::mem::size_of;
+use std::mem::{offset_of, size_of};
 use std::path::Path;
 use std::ptr::null_mut;
 
@@ -81,6 +81,40 @@ where
 }
 
 #[allow(unsafe_code)]
+fn mib_table_rows<Row>(buf: &[u64], total_bytes: usize, table_offset: usize) -> &[Row] {
+    let valid_bytes = total_bytes.min(std::mem::size_of_val(buf));
+    if valid_bytes < size_of::<u32>() || size_of::<Row>() == 0 {
+        return &[];
+    }
+
+    let base = buf.as_ptr().cast::<u8>();
+    if !base.cast::<u32>().is_aligned() {
+        return &[];
+    }
+
+    // SAFETY: `buf` is a live, aligned buffer containing at least `size_of::<u32>()` initialized
+    // bytes populated by `GetExtended{Tcp,Udp}Table`, whose leading `u32` is `dwNumEntries`.
+    let dw_num_entries = unsafe { base.cast::<u32>().read() } as usize;
+    let max_rows = valid_bytes.saturating_sub(table_offset) / size_of::<Row>();
+    let count = dw_num_entries.min(max_rows);
+    if count == 0 {
+        return &[];
+    }
+
+    // SAFETY: `count > 0` implies `table_offset + count * size_of::<Row>() <= valid_bytes`, so
+    // `table_offset` lies strictly within `buf`'s allocation while preserving full provenance.
+    let rows_ptr = unsafe { base.add(table_offset) }.cast::<Row>();
+    if !rows_ptr.is_aligned() {
+        return &[];
+    }
+
+    // SAFETY: `rows_ptr` is non-null, aligned for `Row`, and derived from `buf`'s full allocation
+    // provenance without materializing a 1-row `&MIB_*TABLE_OWNER_PID` reference; `count <= max_rows`
+    // guarantees all `count` contiguous `Row` elements lie within `buf`'s initialized byte range.
+    unsafe { std::slice::from_raw_parts(rows_ptr, count) }
+}
+
+#[allow(unsafe_code)]
 fn find_udp_v4_port_pid(target_port: u16) -> Option<u32> {
     let (buf, total_bytes) = query_table_bytes(size_of::<MIB_UDPTABLE_OWNER_PID>(), |ptr, sz| {
         // SAFETY: `ptr` is either null (size probe) or points to a buffer of `*sz` bytes.
@@ -96,15 +130,11 @@ fn find_udp_v4_port_pid(target_port: u16) -> Option<u32> {
         }
     })?;
 
-    // SAFETY: `buf` holds a valid `MIB_UDPTABLE_OWNER_PID` header followed by `dwNumEntries` rows.
-    let table = unsafe { &*(buf.as_ptr().cast::<MIB_UDPTABLE_OWNER_PID>()) };
-    let max_rows =
-        (total_bytes.saturating_sub(size_of::<u32>())) / size_of::<MIB_UDPROW_OWNER_PID>();
-    let count = (table.dwNumEntries as usize).min(max_rows);
-    let rows_ptr = (&raw const table.table).cast::<MIB_UDPROW_OWNER_PID>();
-    // SAFETY: `count <= max_rows`, so every element lies within `buf`.
-    let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
-
+    let rows = mib_table_rows::<MIB_UDPROW_OWNER_PID>(
+        &buf,
+        total_bytes,
+        offset_of!(MIB_UDPTABLE_OWNER_PID, table),
+    );
     rows.iter()
         .find(|r| port_from_be_dword(r.dwLocalPort) == target_port)
         .map(|r| r.dwOwningPid)
@@ -126,15 +156,11 @@ fn find_udp_v6_port_pid(target_port: u16) -> Option<u32> {
         }
     })?;
 
-    // SAFETY: `buf` holds a valid `MIB_UDP6TABLE_OWNER_PID` header followed by `dwNumEntries` rows.
-    let table = unsafe { &*(buf.as_ptr().cast::<MIB_UDP6TABLE_OWNER_PID>()) };
-    let max_rows =
-        (total_bytes.saturating_sub(size_of::<u32>())) / size_of::<MIB_UDP6ROW_OWNER_PID>();
-    let count = (table.dwNumEntries as usize).min(max_rows);
-    let rows_ptr = (&raw const table.table).cast::<MIB_UDP6ROW_OWNER_PID>();
-    // SAFETY: `count <= max_rows`, so every element lies within `buf`.
-    let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
-
+    let rows = mib_table_rows::<MIB_UDP6ROW_OWNER_PID>(
+        &buf,
+        total_bytes,
+        offset_of!(MIB_UDP6TABLE_OWNER_PID, table),
+    );
     rows.iter()
         .find(|r| port_from_be_dword(r.dwLocalPort) == target_port)
         .map(|r| r.dwOwningPid)
@@ -156,15 +182,11 @@ fn find_tcp_v4_listener_pid(target_port: u16) -> Option<u32> {
         }
     })?;
 
-    // SAFETY: `buf` holds a valid `MIB_TCPTABLE_OWNER_PID` header followed by `dwNumEntries` rows.
-    let table = unsafe { &*(buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>()) };
-    let max_rows =
-        (total_bytes.saturating_sub(size_of::<u32>())) / size_of::<MIB_TCPROW_OWNER_PID>();
-    let count = (table.dwNumEntries as usize).min(max_rows);
-    let rows_ptr = (&raw const table.table).cast::<MIB_TCPROW_OWNER_PID>();
-    // SAFETY: `count <= max_rows`, so every element lies within `buf`.
-    let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
-
+    let rows = mib_table_rows::<MIB_TCPROW_OWNER_PID>(
+        &buf,
+        total_bytes,
+        offset_of!(MIB_TCPTABLE_OWNER_PID, table),
+    );
     rows.iter()
         .find(|r| port_from_be_dword(r.dwLocalPort) == target_port)
         .map(|r| r.dwOwningPid)
@@ -186,15 +208,11 @@ fn find_tcp_v6_listener_pid(target_port: u16) -> Option<u32> {
         }
     })?;
 
-    // SAFETY: `buf` holds a valid `MIB_TCP6TABLE_OWNER_PID` header followed by `dwNumEntries` rows.
-    let table = unsafe { &*(buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>()) };
-    let max_rows =
-        (total_bytes.saturating_sub(size_of::<u32>())) / size_of::<MIB_TCP6ROW_OWNER_PID>();
-    let count = (table.dwNumEntries as usize).min(max_rows);
-    let rows_ptr = (&raw const table.table).cast::<MIB_TCP6ROW_OWNER_PID>();
-    // SAFETY: `count <= max_rows`, so every element lies within `buf`.
-    let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
-
+    let rows = mib_table_rows::<MIB_TCP6ROW_OWNER_PID>(
+        &buf,
+        total_bytes,
+        offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
+    );
     rows.iter()
         .find(|r| port_from_be_dword(r.dwLocalPort) == target_port)
         .map(|r| r.dwOwningPid)

@@ -365,9 +365,20 @@ fn extract_loopback_ports(raw: &str) -> Vec<u16> {
         if trimmed.is_empty() {
             continue;
         }
-        let target = trimmed.split_once('=').map_or(trimmed, |(_, rhs)| rhs);
+        let target = if let Some((lhs, rhs)) = trimmed.split_once('=')
+            && !lhs.contains("://")
+            && !lhs.contains('/')
+            && !lhs.contains('?')
+        {
+            rhs
+        } else {
+            trimmed
+        };
         let without_scheme = target.split_once("://").map_or(target, |(_, rhs)| rhs);
-        let host_port = without_scheme.split('/').next().unwrap_or(without_scheme);
+        let host_port = without_scheme
+            .split(['/', '?'])
+            .next()
+            .unwrap_or(without_scheme);
         if let Some((host, port_str)) = host_port.rsplit_once(':') {
             let h = host.trim().trim_matches(|c| c == '[' || c == ']');
             if (h == "127.0.0.1" || h.eq_ignore_ascii_case("localhost") || h == "::1")

@@ -15,6 +15,9 @@ const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 const USER_AGENT: &str = "AgentAIProxy";
 const GITHUB_API_VERSION: &str = "2022-11-28";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const ASSET_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_REDIRECT_HOPS: usize = 10;
 const MAX_CHECKSUMS_BYTES: usize = 1024 * 1024;
 const MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
 
@@ -187,8 +190,8 @@ pub fn lookup_checksum(checksums_text: &str, asset_name: &str) -> Option<String>
         return None;
     }
 
-    for raw_line in checksums_text.lines() {
-        let line = raw_line.trim();
+    for raw_line in checksums_text.trim_start_matches('\u{feff}').lines() {
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -260,16 +263,19 @@ pub async fn check_github_release_with_base(
         error: None,
     };
 
-    if let Err(err) = validate_repo_slug(repo) {
-        status.error = Some(err.to_string());
-        return status;
-    }
+    let repo_slug = match validate_repo_slug(repo) {
+        Ok(slug) => slug,
+        Err(err) => {
+            status.error = Some(err.to_string());
+            return status;
+        }
+    };
 
     let base = base_url.trim_end_matches('/');
     let endpoint = if include_prerelease {
-        format!("{base}/repos/{repo}/releases?per_page=10")
+        format!("{base}/repos/{repo_slug}/releases?per_page=10")
     } else {
-        format!("{base}/repos/{repo}/releases/latest")
+        format!("{base}/repos/{repo_slug}/releases/latest")
     };
 
     if let Err(err) = validate_http_url(&endpoint) {
@@ -287,9 +293,14 @@ pub async fn check_github_release_with_base(
 
     let mut req = client
         .get(&endpoint)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", GITHUB_API_VERSION);
-    if let Some(token) = sanitize_pat(pat) {
+        .timeout(REQUEST_TIMEOUT)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json");
+    if is_github_api_host(&endpoint) {
+        req = req.header("X-GitHub-Api-Version", GITHUB_API_VERSION);
+    }
+    if let Some(token) = sanitize_pat(pat)
+        && is_github_auth_host(&endpoint)
+    {
         req = req.bearer_auth(token);
     }
 
@@ -372,8 +383,14 @@ pub async fn download_and_verify_release(
 
     let mut sums_req = client
         .get(checksums_url)
+        .timeout(REQUEST_TIMEOUT)
         .header(reqwest::header::ACCEPT, "application/octet-stream");
-    if let Some(t) = token {
+    if is_github_api_host(checksums_url) {
+        sums_req = sums_req.header("X-GitHub-Api-Version", GITHUB_API_VERSION);
+    }
+    if let Some(t) = token
+        && is_github_auth_host(checksums_url)
+    {
         sums_req = sums_req.bearer_auth(t);
     }
     let sums_resp = sums_req.send().await.map_err(|e| {
@@ -400,8 +417,14 @@ pub async fn download_and_verify_release(
 
     let mut asset_req = client
         .get(asset_url)
+        .timeout(ASSET_DOWNLOAD_TIMEOUT)
         .header(reqwest::header::ACCEPT, "application/octet-stream");
-    if let Some(t) = token {
+    if is_github_api_host(asset_url) {
+        asset_req = asset_req.header("X-GitHub-Api-Version", GITHUB_API_VERSION);
+    }
+    if let Some(t) = token
+        && is_github_auth_host(asset_url)
+    {
         asset_req = asset_req.bearer_auth(t);
     }
     let asset_resp = asset_req
@@ -514,10 +537,23 @@ fn score_release_asset(name: &str) -> u8 {
 }
 
 fn build_updater_client() -> Result<reqwest::Client> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+            return attempt.error(AppManagerError::Http(format!(
+                "too many redirects (limit {MAX_REDIRECT_HOPS})"
+            )));
+        }
+        if let Err(err) = validate_http_url(attempt.url().as_str()) {
+            return attempt.error(err);
+        }
+        attempt.follow()
+    });
+
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
-        .timeout(REQUEST_TIMEOUT)
         .connect_timeout(REQUEST_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .redirect(redirect_policy)
         .build()
         .map_err(|e| AppManagerError::Http(format!("failed to construct HTTP client: {e}")))
 }
@@ -565,7 +601,7 @@ async fn stream_response_to_file(
     Ok(())
 }
 
-fn validate_repo_slug(repo: &str) -> Result<()> {
+fn validate_repo_slug(repo: &str) -> Result<&str> {
     let trimmed = repo.trim();
     let Some((owner, name)) = trimmed.split_once('/') else {
         return Err(AppManagerError::InvalidInput(
@@ -577,7 +613,7 @@ fn validate_repo_slug(repo: &str) -> Result<()> {
             "invalid GitHub repository; expected `owner/name`".to_string(),
         ));
     }
-    Ok(())
+    Ok(trimmed)
 }
 
 fn is_valid_slug_part(part: &str) -> bool {
@@ -622,8 +658,47 @@ fn validate_http_url(raw: &str) -> Result<()> {
     }
 }
 
+/// Returns `true` only when `raw_url` targets a trusted GitHub HTTPS host
+/// (`api.github.com` or `github.com`) or a local loopback host for tests.
+pub fn is_github_auth_host(raw_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => {
+            host.eq_ignore_ascii_case("api.github.com")
+                || host.eq_ignore_ascii_case("github.com")
+                || is_loopback_host(Some(host))
+        }
+        "http" => is_loopback_host(Some(host)),
+        _ => false,
+    }
+}
+
+fn is_github_api_host(raw_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => host.eq_ignore_ascii_case("api.github.com") || is_loopback_host(Some(host)),
+        "http" => is_loopback_host(Some(host)),
+        _ => false,
+    }
+}
+
 fn is_loopback_host(host: Option<&str>) -> bool {
-    matches!(host, Some("127.0.0.1" | "localhost" | "[::1]" | "::1"))
+    match host {
+        Some(h) => {
+            h == "127.0.0.1" || h.eq_ignore_ascii_case("localhost") || h == "[::1]" || h == "::1"
+        }
+        None => false,
+    }
 }
 
 fn sanitize_pat(pat: Option<&str>) -> Option<&str> {

@@ -78,6 +78,51 @@ fn sha256sums_parser_matches_target_asset_and_rejects_mismatch() {
     );
     assert!(updater::lookup_checksum(sums, "other.zip").is_none());
     assert!(updater::lookup_checksum("not_a_hash  other.zip\n", "other.zip").is_none());
+
+    let bom_sums = "\u{feff}deadbeef00000000000000000000000000000000000000000000000000000000  AgentAIProxy-v0.2.0-windows-x64.zip\r\n";
+    assert_eq!(
+        updater::lookup_checksum(bom_sums, "AgentAIProxy-v0.2.0-windows-x64.zip").as_deref(),
+        Some("deadbeef00000000000000000000000000000000000000000000000000000000")
+    );
+}
+
+#[test]
+fn github_auth_host_allows_only_trusted_https_github_and_loopback() {
+    assert!(updater::is_github_auth_host(
+        "https://api.github.com/repos/br1ckzzz/AgentAIProxy/releases/latest"
+    ));
+    assert!(updater::is_github_auth_host(
+        "https://API.GITHUB.COM/repos/br1ckzzz/AgentAIProxy/releases/assets/1"
+    ));
+    assert!(updater::is_github_auth_host(
+        "https://github.com/br1ckzzz/AgentAIProxy/releases/download/v0.2.0/app.zip"
+    ));
+    assert!(updater::is_github_auth_host(
+        "http://127.0.0.1:18080/dl/asset.zip"
+    ));
+    assert!(updater::is_github_auth_host(
+        "http://localhost:8080/dl/asset.zip"
+    ));
+    assert!(updater::is_github_auth_host(
+        "http://[::1]:8080/dl/asset.zip"
+    ));
+
+    assert!(!updater::is_github_auth_host(
+        "https://objects.githubusercontent.com/github-production-release-asset/foo.zip"
+    ));
+    assert!(!updater::is_github_auth_host(
+        "https://s3.amazonaws.com/bucket/asset.zip?X-Amz-Signature=deadbeef"
+    ));
+    assert!(!updater::is_github_auth_host(
+        "http://api.github.com/repos/br1ckzzz/AgentAIProxy/releases/latest"
+    ));
+    assert!(!updater::is_github_auth_host(
+        "http://github.com/br1ckzzz/AgentAIProxy"
+    ));
+    assert!(!updater::is_github_auth_host(
+        "https://evil-github.com/repos/a/b"
+    ));
+    assert!(!updater::is_github_auth_host("ftp://127.0.0.1/asset.zip"));
 }
 
 #[test]
@@ -145,6 +190,36 @@ fn conflict_detectors_identify_vpn_fake_ip_doh_and_proxy_loops() {
         Some("http://127.0.0.1:18080/proxy.pac"),
         18080,
         |_| false,
+    ));
+    // PAC URL with query parameter containing '=' must still parse host:port
+    assert!(!diagnostics::detect_wininet_proxy_loop(
+        Some(0),
+        None,
+        Some("http://127.0.0.1:18080/proxy.pac?t=12345"),
+        18080,
+        |p| p == 18080,
+    ));
+    assert!(diagnostics::detect_wininet_proxy_loop(
+        Some(0),
+        None,
+        Some("http://127.0.0.1:18080/proxy.pac?t=12345"),
+        18080,
+        |_| false,
+    ));
+    // WinINET proto=host:port pairs alongside PAC query params
+    assert!(!diagnostics::detect_wininet_proxy_loop(
+        Some(1),
+        Some("http=127.0.0.1:7890;https=127.0.0.1:7890"),
+        Some("http://127.0.0.1:18080/proxy.pac?t=12345"),
+        18080,
+        |p| p == 7890 || p == 18080,
+    ));
+    assert!(diagnostics::detect_wininet_proxy_loop(
+        Some(1),
+        Some("http=127.0.0.1:7890;https=127.0.0.1:7890"),
+        Some("http://127.0.0.1:18080/proxy.pac?t=12345"),
+        18080,
+        |p| p == 18080,
     ));
 
     let local_state = r#"{
@@ -515,6 +590,201 @@ async fn download_and_verify_release_rejects_checksum_mismatch() {
         assert!(
             !target_path.exists(),
             "tampered file must not remain at target path"
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[derive(Clone)]
+struct RedirectMockResponse {
+    status: u16,
+    content_type: &'static str,
+    location: Option<String>,
+    body: Vec<u8>,
+}
+
+async fn spawn_redirect_mock_server(
+    routes: Vec<(String, RedirectMockResponse)>,
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let recorded_requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded_clone = recorded_requests.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let routes = routes.clone();
+            let recorded = recorded_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16384 {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let req_text = String::from_utf8_lossy(&buf).into_owned();
+                if let Ok(mut guard) = recorded.lock() {
+                    guard.push(req_text.clone());
+                }
+                let path = req_text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let resp = routes
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .map(|(_, r)| r.clone())
+                    .unwrap_or(RedirectMockResponse {
+                        status: 404,
+                        content_type: "text/plain",
+                        location: None,
+                        body: b"not found".to_vec(),
+                    });
+
+                let reason = match resp.status {
+                    200 => "OK",
+                    302 => "Found",
+                    404 => "Not Found",
+                    _ => "Error",
+                };
+                let mut head = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
+                    resp.status,
+                    reason,
+                    resp.content_type,
+                    resp.body.len()
+                );
+                if let Some(loc) = &resp.location {
+                    head.push_str(&format!("Location: {loc}\r\n"));
+                }
+                head.push_str("Connection: close\r\n\r\n");
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&resp.body).await;
+            });
+        }
+    });
+
+    (format!("http://{addr}"), recorded_requests)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asset_redirect_strips_authorization_on_cross_origin_and_blocks_insecure_downgrade() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let payload = b"redirected-release-zip-bytes".to_vec();
+        let digest = hex_sha256(&payload);
+        let sums = format!("{digest}  AgentAIProxy-v0.2.0-windows-x64.zip\n");
+        let secret_pat = "ghp_redirect_secret_token_12345";
+
+        // Server B (port B): acts as object-storage redirect target
+        let (server_b_base, server_b_reqs) = spawn_redirect_mock_server(vec![(
+            "/objects/release.zip".to_string(),
+            RedirectMockResponse {
+                status: 200,
+                content_type: "application/octet-stream",
+                location: None,
+                body: payload.clone(),
+            },
+        )])
+        .await;
+
+        // Server A (port A): acts as GitHub API endpoint returning 302 to Server B,
+        // plus a route that tries to downgrade redirect to non-loopback http://
+        let (server_a_base, server_a_reqs) = spawn_redirect_mock_server(vec![
+            (
+                "/dl/SHA256SUMS.txt".to_string(),
+                RedirectMockResponse {
+                    status: 200,
+                    content_type: "text/plain",
+                    location: None,
+                    body: sums.into_bytes(),
+                },
+            ),
+            (
+                "/dl/asset.zip".to_string(),
+                RedirectMockResponse {
+                    status: 302,
+                    content_type: "text/plain",
+                    location: Some(format!("{server_b_base}/objects/release.zip")),
+                    body: Vec::new(),
+                },
+            ),
+            (
+                "/dl/downgrade.zip".to_string(),
+                RedirectMockResponse {
+                    status: 302,
+                    content_type: "text/plain",
+                    location: Some("http://example.com/downgrade.zip".to_string()),
+                    body: Vec::new(),
+                },
+            ),
+        ])
+        .await;
+
+        let dir = TempDir::new().unwrap();
+        let downloaded = updater::download_and_verify_release(
+            &format!("{server_a_base}/dl/asset.zip"),
+            &format!("{server_a_base}/dl/SHA256SUMS.txt"),
+            "AgentAIProxy-v0.2.0-windows-x64.zip",
+            dir.path(),
+            Some(secret_pat),
+        )
+        .await
+        .expect("redirected release download should succeed");
+        assert_eq!(std::fs::read(&downloaded).unwrap(), payload);
+
+        // Server A must receive Authorization: Bearer <pat>
+        let reqs_a = server_a_reqs.lock().unwrap().clone();
+        let asset_req_a = reqs_a
+            .iter()
+            .find(|r| r.starts_with("GET /dl/asset.zip "))
+            .expect("server A should have received /dl/asset.zip");
+        assert!(
+            asset_req_a
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {secret_pat}")),
+            "server A did not receive Bearer auth: {asset_req_a}"
+        );
+
+        // Server B (different origin/port) must NOT receive any Authorization header
+        let reqs_b = server_b_reqs.lock().unwrap().clone();
+        assert_eq!(reqs_b.len(), 1, "server B should receive exactly 1 request");
+        let lower_b = reqs_b[0].to_ascii_lowercase();
+        assert!(
+            !lower_b.contains("authorization:"),
+            "server B must NOT receive Authorization header on redirect: {}",
+            reqs_b[0]
+        );
+        assert!(
+            !reqs_b[0].contains(secret_pat),
+            "server B must NOT receive PAT token"
+        );
+
+        // Redirect to non-loopback http:// must be rejected by redirect policy
+        let dir2 = TempDir::new().unwrap();
+        let downgrade_err = updater::download_and_verify_release(
+            &format!("{server_a_base}/dl/downgrade.zip"),
+            &format!("{server_a_base}/dl/SHA256SUMS.txt"),
+            "AgentAIProxy-v0.2.0-windows-x64.zip",
+            dir2.path(),
+            Some(secret_pat),
+        )
+        .await
+        .expect_err("non-loopback http redirect must be rejected");
+        assert!(
+            downgrade_err.to_string().contains("insecure HTTP")
+                || downgrade_err.to_string().contains("asset fetch failed"),
+            "unexpected downgrade error: {downgrade_err}"
         );
     })
     .await
