@@ -1102,7 +1102,7 @@ impl AppCoordinator {
             .user_agent("AgentAIProxy")
             .https_only(true)
             .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(15))
             .timeout(SIDECAR_DOWNLOAD_TIMEOUT);
 
         if via_bridge {
@@ -1118,6 +1118,9 @@ impl AppCoordinator {
                     })?
                     .headers(headers);
             builder = builder.proxy(proxy);
+        } else {
+            // Prevent env/system HTTP_PROXY from hijacking direct attempts without the sidecar header.
+            builder = builder.no_proxy();
         }
 
         builder
@@ -1181,45 +1184,11 @@ impl AppCoordinator {
             ),
         );
 
-        let direct_client = self.build_sidecar_http_client(false)?;
-        let direct_err = match direct_client.get(artifact.archive_url).send().await {
-            Ok(r) if r.status().is_success() => Ok(r),
-            Ok(r) => Err(format!("HTTP {}", r.status().as_u16())),
-            Err(e) => Err(redact_secrets(&e.to_string())),
-        };
-
-        let mut resp = match direct_err {
-            Ok(r) => r,
-            Err(direct_reason) => {
-                // Retry via active local bridge when direct ISP path fails or returns an ISP block status
-                // (only when an actual non-direct upstream proxy/Xray tunnel is active).
-                let has_proxy_upstream = !matches!(
-                    self.bridge.current_upstream(),
-                    UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. }
-                );
-                if has_proxy_upstream {
-                    let proxied_client = self.build_sidecar_http_client(true)?;
-                    match proxied_client.get(artifact.archive_url).send().await {
-                        Ok(r) if r.status().is_success() => r,
-                        Ok(r) => {
-                            return Err(DesktopError::Http(format!(
-                                "download failed directly ({direct_reason}) and via active tunnel (HTTP {})",
-                                r.status().as_u16()
-                            )));
-                        }
-                        Err(bridge_err) => {
-                            return Err(DesktopError::Http(redact_secrets(&format!(
-                                "download failed directly ({direct_reason}) and via active tunnel ({bridge_err})"
-                            ))));
-                        }
-                    }
-                } else {
-                    return Err(DesktopError::Http(format!(
-                        "download failed: {direct_reason}"
-                    )));
-                }
-            }
-        };
+        let has_proxy_upstream = !matches!(
+            self.bridge.current_upstream(),
+            UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. }
+        );
+        let transports = sidecar_transport_order(has_proxy_upstream);
 
         let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
         let zip_tmp = bin_dir.join(format!(
@@ -1233,62 +1202,75 @@ impl AppCoordinator {
             std::process::id()
         ));
 
-        let write_res: Result<()> = async {
-            let mut file = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&zip_tmp)
-                .await?;
-            let mut total = 0usize;
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| DesktopError::Http(redact_secrets(&format!("read error: {e}"))))?
-            {
-                total = total.saturating_add(chunk.len());
-                if total > MAX_SIDECAR_ARCHIVE_BYTES {
-                    return Err(DesktopError::Archive(format!(
-                        "sidecar archive exceeded {} bytes limit",
-                        MAX_SIDECAR_ARCHIVE_BYTES
-                    )));
+        let mut errors: Vec<(&'static str, String)> = Vec::with_capacity(transports.len());
+        let mut downloaded = false;
+        for (idx, &via_bridge) in transports.iter().enumerate() {
+            let label = if via_bridge {
+                "active tunnel"
+            } else {
+                "direct"
+            };
+            let client = match self.build_sidecar_http_client(via_bridge) {
+                Ok(c) => c,
+                Err(err) => {
+                    errors.push((label, err.to_string()));
+                    continue;
                 }
-                file.write_all(&chunk).await?;
+            };
+            match download_archive_attempt(
+                &client,
+                artifact.archive_url,
+                &zip_tmp,
+                artifact.archive_sha256,
+            )
+            .await
+            {
+                Ok(()) => {
+                    downloaded = true;
+                    break;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    errors.push((label, msg.clone()));
+                    if idx + 1 < transports.len() {
+                        let next_label = if transports[idx + 1] {
+                            "active tunnel"
+                        } else {
+                            "direct"
+                        };
+                        self.logger.push(
+                            LogLevel::Warn,
+                            "Sidecars",
+                            format!(
+                                "Sidecar {} download via {} failed ({}); retrying via {}",
+                                artifact.id, label, msg, next_label
+                            ),
+                        );
+                    }
+                }
             }
-            file.sync_all().await?;
-            Ok(())
         }
-        .await;
 
-        if let Err(err) = write_res {
-            let _ = tokio::fs::remove_file(&zip_tmp).await;
-            return Err(err);
-        }
-
-        let zip_for_hash = zip_tmp.clone();
-        let archive_expected = artifact.archive_sha256;
-        let archive_res = tokio::task::spawn_blocking(move || {
-            verify_file_sha256(&zip_for_hash, archive_expected)
-        })
-        .await;
-        let archive_ok = match archive_res {
-            Ok(Ok(ok)) => ok,
-            Ok(Err(e)) => {
-                let _ = tokio::fs::remove_file(&zip_tmp).await;
-                return Err(e.into());
-            }
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&zip_tmp).await;
-                return Err(DesktopError::Archive(format!(
-                    "archive hash verification task failed: {e}"
-                )));
-            }
-        };
-        if !archive_ok {
-            let _ = tokio::fs::remove_file(&zip_tmp).await;
-            return Err(DesktopError::Archive(format!(
-                "SHA-256 verification failed for downloaded {} archive",
-                artifact.id
-            )));
+        if !downloaded {
+            let summary = if has_proxy_upstream {
+                errors
+                    .iter()
+                    .map(|(label, msg)| format!("via {label} ({msg})"))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            } else {
+                let first = errors
+                    .first()
+                    .map(|(_, msg)| msg.as_str())
+                    .unwrap_or("unknown error");
+                format!(
+                    "{first} (ISP/TSPU may throttle direct downloads from {} — activate a proxy/VLESS profile and retry)",
+                    artifact.archive_url
+                )
+            };
+            return Err(DesktopError::Http(redact_secrets(&format!(
+                "download failed: {summary}"
+            ))));
         }
 
         let zip_for_extract = zip_tmp.clone();
@@ -5455,4 +5437,185 @@ fn parse_subscription_uris(body: &str) -> Vec<String> {
         .filter(|line| !line.is_empty() && !line.starts_with('#') && line.contains("://"))
         .map(str::to_string)
         .collect()
+}
+
+fn sidecar_transport_order(has_proxy_upstream: bool) -> &'static [bool] {
+    if has_proxy_upstream {
+        // When a tunnel/VLESS profile is active, prefer it first so ISP/TSPU throttling (e.g. 16 KB drop on wintun.net) is bypassed.
+        &[true, false]
+    } else {
+        &[false]
+    }
+}
+
+async fn download_archive_attempt(
+    client: &reqwest::Client,
+    url: &str,
+    zip_tmp: &Path,
+    expected_archive_sha256: &str,
+) -> Result<()> {
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| DesktopError::Http(redact_secrets(&e.to_string())))?;
+
+    if !resp.status().is_success() {
+        return Err(DesktopError::Http(format!(
+            "HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+
+    let write_res: Result<()> = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(zip_tmp)
+            .await?;
+        let mut total = 0usize;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| DesktopError::Http(redact_secrets(&format!("read error: {e}"))))?
+        {
+            total = total.saturating_add(chunk.len());
+            if total > MAX_SIDECAR_ARCHIVE_BYTES {
+                return Err(DesktopError::Archive(format!(
+                    "sidecar archive exceeded {} bytes limit",
+                    MAX_SIDECAR_ARCHIVE_BYTES
+                )));
+            }
+            file.write_all(&chunk).await?;
+        }
+        file.sync_all().await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = write_res {
+        let _ = tokio::fs::remove_file(zip_tmp).await;
+        return Err(err);
+    }
+
+    let zip_for_hash = zip_tmp.to_path_buf();
+    let expected = expected_archive_sha256.to_string();
+    let archive_res =
+        tokio::task::spawn_blocking(move || verify_file_sha256(&zip_for_hash, &expected)).await;
+    let archive_ok = match archive_res {
+        Ok(Ok(ok)) => ok,
+        Ok(Err(e)) => {
+            let _ = tokio::fs::remove_file(zip_tmp).await;
+            return Err(e.into());
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(zip_tmp).await;
+            return Err(DesktopError::Archive(format!(
+                "archive hash verification task failed: {e}"
+            )));
+        }
+    };
+    if !archive_ok {
+        let _ = tokio::fs::remove_file(zip_tmp).await;
+        return Err(DesktopError::Archive(
+            "SHA-256 verification failed for downloaded archive".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_ai_proxy_core::sidecars::file_sha256_hex;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn sidecar_transport_order_prefers_active_tunnel_before_direct() {
+        assert_eq!(sidecar_transport_order(true), &[true, false]);
+        assert_eq!(sidecar_transport_order(false), &[false]);
+    }
+
+    #[tokio::test]
+    async fn download_archive_attempt_rejects_mid_body_truncation_and_cleans_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .read_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        // 1. Server sends HTTP 200 with Content-Length: 65536, streams 16 KB, then drops connection.
+        let truncated_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let truncated_addr = truncated_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = truncated_listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let header =
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(header).await;
+                let partial = vec![b'X'; 16 * 1024];
+                let _ = sock.write_all(&partial).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let truncated_tmp = dir.path().join("truncated.zip.part");
+        let err = download_archive_attempt(
+            &client,
+            &format!("http://{truncated_addr}/wintun.zip"),
+            &truncated_tmp,
+            "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51",
+        )
+        .await
+        .expect_err("mid-body truncation after HTTP 200 must fail");
+        assert!(
+            !err.to_string().is_empty(),
+            "error message should describe failed body read"
+        );
+        assert!(
+            !truncated_tmp.exists(),
+            "truncated partial archive should be cleaned up on failure"
+        );
+
+        // 2. Server sends complete body matching expected SHA-256.
+        let full_payload = b"agent-ai-proxy-valid-sidecar-payload".to_vec();
+        let ref_file = dir.path().join("expected.bin");
+        std::fs::write(&ref_file, &full_payload).unwrap();
+        let expected_sha = file_sha256_hex(&ref_file).unwrap();
+
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let payload_len = full_payload.len();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = ok_listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {payload_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&full_payload).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let ok_tmp = dir.path().join("ok.zip.part");
+        download_archive_attempt(
+            &client,
+            &format!("http://{ok_addr}/wintun.zip"),
+            &ok_tmp,
+            &expected_sha,
+        )
+        .await
+        .expect("complete response with matching SHA-256 should succeed");
+        assert_eq!(
+            std::fs::read(&ok_tmp).unwrap(),
+            b"agent-ai-proxy-valid-sidecar-payload"
+        );
+    }
 }

@@ -16,12 +16,16 @@
 
 .PARAMETER VerifyOnly
     Verify existing binaries in OutDir against pinned SHA-256 hashes without network access.
+
+.PARAMETER ProxyUrl
+    Optional local AgentAIProxy HTTP bridge fallback URL (with X-AgentAIProxy-Sidecar: 1) used if direct download fails or stalls.
 #>
 [CmdletBinding()]
 param(
     [string]$OutDir = (Join-Path $env:LOCALAPPDATA "AgentAIProxy\bin"),
     [switch]$Force,
-    [switch]$VerifyOnly
+    [switch]$VerifyOnly,
+    [string]$ProxyUrl = "http://127.0.0.1:18080"
 )
 
 Set-StrictMode -Version Latest
@@ -222,12 +226,28 @@ foreach ($item in $PinnedSidecars) {
             Uri        = $item.ArchiveUrl
             OutFile    = $zipPath
             Headers    = @{ "User-Agent" = "AgentAIProxy" }
-            TimeoutSec = 45
+            TimeoutSec = 30
         }
         if ($PSVersionTable.PSVersion.Major -lt 6) {
             $iwrParams["UseBasicParsing"] = $true
         }
-        Invoke-WebRequest @iwrParams
+        try {
+            Invoke-WebRequest @iwrParams
+        }
+        catch {
+            $directErr = $_.Exception.Message
+            $curlCmd = Get-Command "curl.exe" -ErrorAction SilentlyContinue
+            if (-not [string]::IsNullOrWhiteSpace($ProxyUrl) -and $null -ne $curlCmd) {
+                Write-Host ("[FALLBACK] Direct download failed ({0}); retrying via local bridge {1}" -f $directErr, $ProxyUrl)
+                & $curlCmd.Source --proxy $ProxyUrl --proxy-header "X-AgentAIProxy-Sidecar: 1" -fL --max-time 60 -o $zipPath $item.ArchiveUrl
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Both direct download ($directErr) and bridge fallback ($ProxyUrl) failed (curl exit $LASTEXITCODE)."
+                }
+            }
+            else {
+                throw
+            }
+        }
 
         $archiveHash = Get-Sha256Lower -Path $zipPath
         if ($archiveHash -ne $item.ArchiveSha256) {
