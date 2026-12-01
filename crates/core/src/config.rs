@@ -86,6 +86,20 @@ pub struct ProxyProfile {
     pub enabled: bool,
     pub last_latency_ms: Option<u32>,
     pub last_country: Option<String>,
+    #[serde(default)]
+    pub subscription_id: Option<String>,
+}
+
+/// Persisted remote subscription feed metadata; the raw URL is encrypted in DPAPI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSubscription {
+    pub id: String,
+    pub name: String,
+    pub url_secret_ref: String,
+    pub enabled: bool,
+    pub last_updated_unix: Option<u64>,
+    pub last_node_count: usize,
+    pub last_error: Option<String>,
 }
 
 /// Transport protocol for a DNS resolver entry.
@@ -171,6 +185,9 @@ pub struct AppConfig {
     pub theme: ThemeMode,
     pub check_prereleases: bool,
     pub github_pat_secret_ref: Option<String>,
+    pub preferred_bridge_port: Option<u16>,
+    pub preferred_socks_port: Option<u16>,
+    pub subscriptions: Vec<ProfileSubscription>,
 }
 
 impl Default for AppConfig {
@@ -191,6 +208,9 @@ impl Default for AppConfig {
             theme: ThemeMode::System,
             check_prereleases: false,
             github_pat_secret_ref: None,
+            preferred_bridge_port: None,
+            preferred_socks_port: None,
+            subscriptions: Vec::new(),
         }
     }
 }
@@ -335,6 +355,7 @@ fn default_profiles() -> Vec<ProxyProfile> {
             enabled: true,
             last_latency_ms: None,
             last_country: None,
+            subscription_id: None,
         },
         ProxyProfile {
             id: "smart-dns-only".to_string(),
@@ -343,6 +364,7 @@ fn default_profiles() -> Vec<ProxyProfile> {
             enabled: true,
             last_latency_ms: None,
             last_country: None,
+            subscription_id: None,
         },
         ProxyProfile {
             id: "direct".to_string(),
@@ -351,6 +373,7 @@ fn default_profiles() -> Vec<ProxyProfile> {
             enabled: true,
             last_latency_ms: None,
             last_country: None,
+            subscription_id: None,
         },
     ]
 }

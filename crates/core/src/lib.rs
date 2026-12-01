@@ -50,8 +50,8 @@ pub type Result<T> = std::result::Result<T, CoreError>;
 
 pub use config::{
     AppConfig, CONFIG_FILE_NAME, CONFIG_VERSION, ConfigStore, DnsProtocol, DnsRoutingScope,
-    DnsServerConfig, DpiStrategy, ProfileKind, ProxyProfile, SocksVersion, ThemeMode, XrayProtocol,
-    XraySummary,
+    DnsServerConfig, DpiStrategy, ProfileKind, ProfileSubscription, ProxyProfile, SocksVersion,
+    ThemeMode, XrayProtocol, XraySummary,
 };
 pub use dpapi::SecretStore;
 pub use job_object::KillOnDropJob;

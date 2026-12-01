@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches tauri.conf.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tagVer = "${{ github.ref_name }}".TrimStart('v')
+          $confVer = (Get-Content -LiteralPath crates/desktop/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ($tagVer -ne $confVer) {
+            throw "Tag version ($tagVer) does not match crates/desktop/tauri.conf.json ($confVer)"
+          }
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies & run frontend checks
+        working-directory: ui
+        run: |
+          npm ci
+          npm run typecheck
+          npm test -- --run
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Build portable archive and SHA256SUMS
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/AgentAIProxy-v*-windows-x64.zip
+            dist/SHA256SUMS.txt

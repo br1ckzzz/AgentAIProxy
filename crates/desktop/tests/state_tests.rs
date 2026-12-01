@@ -868,6 +868,112 @@ async fn update_app_paths_persists_overrides_and_resets_cleanly() {
         assert!(probe_res.probe.ok);
         assert!(probe_res.launch_prep.is_none());
 
+        // save_bridge_ports validates port bounds / distinctness and persists valid preferred ports
+        assert!(coord.save_bridge_ports(Some(80), Some(18081)).await.is_err());
+        assert!(coord.save_bridge_ports(Some(19000), Some(19000)).await.is_err());
+        let saved_ports = coord
+            .save_bridge_ports(Some(19080), Some(19081))
+            .await
+            .unwrap();
+        assert_eq!(saved_ports.preferred_bridge_port, Some(19080));
+        assert_eq!(saved_ports.preferred_socks_port, Some(19081));
+
+        // set_app_launch_options persists chromium_flag_only without losing custom exe_path overrides
+        let custom_opt_exe = tmp.path().join("CodexFlag").join("ChatGPT.exe");
+        std::fs::create_dir_all(custom_opt_exe.parent().unwrap()).unwrap();
+        std::fs::write(&custom_opt_exe, b"exe").unwrap();
+        let flag_app = coord
+            .update_app_paths(
+                "google-antigravity",
+                Some(custom_opt_exe.to_string_lossy().into_owned()),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!flag_app.chromium_flag_only);
+        let toggled_app = coord
+            .set_app_launch_options("google-antigravity", true)
+            .await
+            .unwrap();
+        assert!(toggled_app.chromium_flag_only);
+        assert_eq!(
+            toggled_app.exe_path.as_deref(),
+            Some(custom_opt_exe.as_path())
+        );
+
+        // ping_all_profiles measures live loopback latency and reports dead loopback ports cleanly
+        let ping_live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ping_live_port = ping_live.local_addr().unwrap().port();
+        let ping_live_id = coord
+            .import_uri(&format!("socks5://127.0.0.1:{ping_live_port}#PingLive"))
+            .await
+            .unwrap();
+        let _accept_once = tokio::spawn(async move {
+            let _ = ping_live.accept().await;
+        });
+        let pings = coord.ping_all_profiles().await.unwrap();
+        let live_res = pings
+            .iter()
+            .find(|r| r.profile_id == ping_live_id)
+            .expect("live loopback profile should be in ping results");
+        assert!(live_res.ok && live_res.latency_ms.is_some());
+        let dead_res = pings
+            .iter()
+            .find(|r| r.profile_id == dead_proxy_id)
+            .expect("dead loopback profile should be in ping results");
+        assert!(!dead_res.ok && dead_res.latency_ms.is_none());
+
+        // Subscription CRUD + refresh against local mock base64 HTTP feed
+        let payload = "socks5://127.0.0.1:10891#SubNode1\nsocks5://127.0.0.1:10892#SubNode2\n";
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(payload.as_bytes());
+        let sub_srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sub_port = sub_srv.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = sub_srv.accept().await {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{encoded}",
+                        encoded.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+        let sub_res = coord
+            .add_subscription("TestSub", &format!("http://127.0.0.1:{sub_port}/sub"))
+            .await
+            .unwrap();
+        assert_eq!(sub_res.imported_count, 2);
+        assert_eq!(coord.list_subscriptions().len(), 1);
+        assert!(
+            coord
+                .list_profiles()
+                .iter()
+                .any(|p| p.name == "SubNode1" || p.name == "SubNode2")
+        );
+        let refreshed = coord
+            .refresh_subscription(&sub_res.subscription.id)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.imported_count, 2);
+        assert!(
+            coord
+                .delete_subscription(&sub_res.subscription.id, true)
+                .await
+                .unwrap()
+        );
+        assert!(coord.list_subscriptions().is_empty());
+
+        // Live traffic events getter/clear
+        let _ = coord.get_traffic_events();
+        assert!(coord.clear_traffic_events());
+        assert!(coord.get_traffic_events().is_empty());
+
         coord.shutdown().await;
     })
     .await

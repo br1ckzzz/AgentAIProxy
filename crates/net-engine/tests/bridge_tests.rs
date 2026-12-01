@@ -873,3 +873,131 @@ async fn connect_sidecar_header_routes_pinned_github_hosts_via_proxy_only() {
 
     bridge.shutdown();
 }
+
+#[tokio::test]
+async fn bridge_start_with_fallback_keeps_http_port_when_socks_port_is_occupied() {
+    let probe_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let free_http = probe_http.local_addr().unwrap().port();
+    drop(probe_http);
+
+    let occupied_socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let occupied_socks = occupied_socks_listener.local_addr().unwrap().port();
+
+    let routing = Arc::new(RwLock::new(RoutingConfig::default()));
+    let bridge = LocalProxyBridge::start_with_fallback(
+        free_http,
+        Some(occupied_socks),
+        UpstreamTarget::Direct,
+        routing,
+        DpiStrategy::Off,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(bridge.bound_port(), free_http);
+    let actual_socks = bridge.socks_port().expect("SOCKS5 listener expected");
+    assert_ne!(actual_socks, occupied_socks);
+    assert_ne!(actual_socks, free_http);
+
+    bridge.shutdown();
+    drop(occupied_socks_listener);
+}
+
+#[tokio::test]
+async fn bridge_records_live_traffic_events_and_serves_valid_pac() {
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = echo_listener.accept().await {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = sock.read(&mut buf).await
+                && n > 0
+            {
+                let _ = sock.write_all(&buf[..n]).await;
+            }
+        }
+    });
+
+    let cfg = RoutingConfig {
+        block_updater_domains: true,
+        ..RoutingConfig::default()
+    };
+    let routing = Arc::new(RwLock::new(cfg));
+    let bridge = LocalProxyBridge::start(
+        0,
+        None,
+        UpstreamTarget::Direct,
+        routing,
+        DpiStrategy::Off,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let port = bridge.bound_port();
+    let mut rx = bridge.subscribe_traffic();
+
+    // Verify /proxy.pac HTTP 200 content
+    let mut pac_sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    pac_sock
+        .write_all(b"GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut pac_resp = String::new();
+    pac_sock.read_to_string(&mut pac_resp).await.unwrap();
+    assert!(pac_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(pac_resp.contains("FindProxyForURL"));
+    assert!(pac_resp.contains(r#"[1,"ru"]"#));
+    assert!(pac_resp.contains("openai.com"));
+
+    // 1. Blocked updater target
+    let mut upd = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    upd.write_all(
+        b"CONNECT update.code.visualstudio.com:443 HTTP/1.1\r\nHost: update.code.visualstudio.com:443\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut upd_resp = String::new();
+    upd.read_to_string(&mut upd_resp).await.unwrap();
+    assert!(upd_resp.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // 2. Direct loopback CONNECT
+    let mut direct = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    direct
+        .write_all(
+            format!(
+                "CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        direct.read_exact(&mut b).await.unwrap();
+        head.push(b[0]);
+    }
+    assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"));
+    drop(direct);
+
+    let events = bridge.recent_traffic();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].host, "update.code.visualstudio.com");
+    assert!(!events[0].ok);
+    assert_eq!(events[1].host, "127.0.0.1");
+    assert_eq!(events[1].port, echo_port);
+    assert!(events[1].ok);
+
+    let ev1 = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev1.host, "update.code.visualstudio.com");
+
+    bridge.clear_traffic();
+    assert!(bridge.recent_traffic().is_empty());
+    bridge.shutdown();
+}

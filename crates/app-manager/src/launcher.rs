@@ -57,19 +57,24 @@ pub fn build_launch_spec(
     let proxy_url = format!("http://127.0.0.1:{bridge_port}");
     let no_proxy = "localhost,127.0.0.1,::1".to_string();
 
+    let use_chromium_flag = uses_chromium_proxy_flag(app);
+    let skip_env_proxy = app.chromium_flag_only && use_chromium_flag;
+
     let mut env = BTreeMap::new();
-    env.insert("HTTP_PROXY".to_string(), proxy_url.clone());
-    env.insert("HTTPS_PROXY".to_string(), proxy_url.clone());
-    env.insert("ALL_PROXY".to_string(), proxy_url.clone());
-    env.insert("http_proxy".to_string(), proxy_url.clone());
-    env.insert("https_proxy".to_string(), proxy_url.clone());
-    env.insert("all_proxy".to_string(), proxy_url.clone());
-    env.insert("NO_PROXY".to_string(), no_proxy.clone());
-    env.insert("no_proxy".to_string(), no_proxy);
-    env.insert("NODE_USE_ENV_PROXY".to_string(), "1".to_string());
+    if !skip_env_proxy {
+        env.insert("HTTP_PROXY".to_string(), proxy_url.clone());
+        env.insert("HTTPS_PROXY".to_string(), proxy_url.clone());
+        env.insert("ALL_PROXY".to_string(), proxy_url.clone());
+        env.insert("http_proxy".to_string(), proxy_url.clone());
+        env.insert("https_proxy".to_string(), proxy_url.clone());
+        env.insert("all_proxy".to_string(), proxy_url.clone());
+        env.insert("NO_PROXY".to_string(), no_proxy.clone());
+        env.insert("no_proxy".to_string(), no_proxy);
+        env.insert("NODE_USE_ENV_PROXY".to_string(), "1".to_string());
+    }
 
     let mut target_args = Vec::new();
-    if uses_chromium_proxy_flag(app) {
+    if use_chromium_flag {
         target_args.push(format!("--proxy-server={proxy_url}"));
     }
     target_args.extend(extra_args.iter().cloned());

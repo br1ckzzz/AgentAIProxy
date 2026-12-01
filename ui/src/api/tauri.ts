@@ -14,6 +14,7 @@ import type {
   DpiProbeReportView,
   DpiStrategy,
   LogEntry,
+  ProfilePingResult,
   ProxyProfileView,
   RecoveryReport,
   RollbackReport,
@@ -25,8 +26,11 @@ import type {
   SetupReport,
   SidecarKind,
   SidecarStatus,
+  SubscriptionRefreshResult,
+  SubscriptionView,
   SystemConflictReport,
   ThemeMode,
+  TrafficEvent,
   UpdateStatus,
   VerifiedTunnel,
   VerifyReport,
@@ -51,7 +55,7 @@ async function callBackend<T>(cmd: string, args?: Record<string, unknown>, fallb
 // =============================================================================
 
 const PREVIEW_STATE: AppStateSnapshot = {
-  version: "0.1.0",
+  version: "0.3.0",
   theme: "dark",
   check_prereleases: false,
   github_pat_configured: false,
@@ -117,6 +121,8 @@ const PREVIEW_STATE: AppStateSnapshot = {
     },
   ],
   latest_update: null,
+  preferred_bridge_port: null,
+  preferred_socks_port: null,
 };
 
 const PREVIEW_APPS: AppEntry[] = [
@@ -131,6 +137,7 @@ const PREVIEW_APPS: AppEntry[] = [
     installed: true,
     configured: false,
     custom: false,
+    chromium_flag_only: false,
   },
   {
     id: "cursor",
@@ -143,6 +150,7 @@ const PREVIEW_APPS: AppEntry[] = [
     installed: true,
     configured: true,
     custom: false,
+    chromium_flag_only: false,
   },
   {
     id: "claude-code",
@@ -155,6 +163,7 @@ const PREVIEW_APPS: AppEntry[] = [
     installed: true,
     configured: false,
     custom: false,
+    chromium_flag_only: false,
   },
 ];
 
@@ -230,8 +239,8 @@ export const setTheme = (theme: ThemeMode): Promise<ThemeMode> =>
 
 export const checkUpdates = (includePrereleases?: boolean): Promise<UpdateStatus> =>
   callBackend("check_updates", { includePrereleases }, () => ({
-    current_version: "0.1.0",
-    latest_version: "0.1.0",
+    current_version: "0.3.0",
+    latest_version: "0.3.0",
     update_available: false,
     release_url: "https://github.com/br1ckzzz/AgentAIProxy/releases",
     asset_url: null,
@@ -302,6 +311,15 @@ export const verifyRepairApp = (appId: string, repair?: boolean): Promise<Verify
 
 export const setBlockUpdaters = (enabled: boolean): Promise<boolean> =>
   callBackend("set_block_updaters", { enabled }, () => enabled);
+
+export const setAppLaunchOptions = (
+  appId: string,
+  chromiumFlagOnly: boolean,
+): Promise<AppEntry> =>
+  callBackend("set_app_launch_options", { appId, chromiumFlagOnly }, () => {
+    const found = PREVIEW_APPS.find((a) => a.id === appId) ?? PREVIEW_APPS[0];
+    return { ...found, chromium_flag_only: chromiumFlagOnly };
+  });
 
 // =============================================================================
 // Connection & Routing — Tab 2 (14 commands)
@@ -433,6 +451,39 @@ export const saveRoutingRules = (params: {
 }): Promise<RoutingConfig> =>
   callBackend("save_routing_rules", params, () => params.routing);
 
+export const saveBridgePorts = (
+  bridgePort: number | null,
+  socksPort: number | null,
+): Promise<AppStateSnapshot> =>
+  callBackend("save_bridge_ports", { bridgePort, socksPort }, () => ({
+    ...PREVIEW_STATE,
+    preferred_bridge_port: bridgePort,
+    preferred_socks_port: socksPort,
+  }));
+
+export const listSubscriptions = (): Promise<SubscriptionView[]> =>
+  callBackend("list_subscriptions", undefined, () => []);
+
+export const addSubscription = (
+  name: string,
+  url: string,
+): Promise<SubscriptionRefreshResult> =>
+  callBackend("add_subscription", { name, url });
+
+export const refreshSubscription = (
+  subscriptionId: string,
+): Promise<SubscriptionRefreshResult> =>
+  callBackend("refresh_subscription", { subscriptionId });
+
+export const deleteSubscription = (
+  subscriptionId: string,
+  removeProfiles = true,
+): Promise<boolean> =>
+  callBackend("delete_subscription", { subscriptionId, removeProfiles }, () => true);
+
+export const pingAllProfiles = (): Promise<ProfilePingResult[]> =>
+  callBackend("ping_all_profiles", undefined, () => []);
+
 // =============================================================================
 // DNS — Tab 3 (10 commands)
 // =============================================================================
@@ -492,6 +543,12 @@ export const clearLogs = (): Promise<void> => callBackend("clear_logs", undefine
 export const exportRedactedLogs = (destPath?: string): Promise<string> =>
   callBackend("export_redacted_logs", { destPath });
 
+export const getTrafficEvents = (): Promise<TrafficEvent[]> =>
+  callBackend("get_traffic_events", undefined, () => []);
+
+export const clearTrafficEvents = (): Promise<boolean> =>
+  callBackend("clear_traffic_events", undefined, () => true);
+
 // =============================================================================
 // Diagnostics — Tab 5 (3 commands)
 // =============================================================================
@@ -535,3 +592,6 @@ export const onRouteStateChanged = (
 
 export const onUpdateStatus = (handler: (status: UpdateStatus) => void): Promise<UnlistenFn> =>
   safeListen<UpdateStatus>("update-status", handler);
+
+export const onTrafficEvent = (handler: (ev: TrafficEvent) => void): Promise<UnlistenFn> =>
+  safeListen<TrafficEvent>("traffic-event", handler);

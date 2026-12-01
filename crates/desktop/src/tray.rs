@@ -1,23 +1,105 @@
 use std::sync::Arc;
 
 use agent_ai_proxy_core::AiService;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 
-use crate::state::AppCoordinator;
+use crate::state::{AppCoordinator, ProxyProfileView, RouteStateSnapshot};
 
 const TRAY_ID: &str = "agent-ai-proxy-tray";
+const MENU_STATUS: &str = "tray_status_header";
 const MENU_SHOW: &str = "tray_show_window";
 const MENU_AUTOROUTE: &str = "tray_auto_route";
 const MENU_RECOVER: &str = "tray_recover_internet";
 const MENU_EXIT: &str = "tray_exit";
+const PROFILE_ID_PREFIX: &str = "tray_profile:";
+const MAX_TRAY_PROFILES: usize = 12;
 
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 
-/// Configures the Windows system tray icon and context menu for `AgentAIProxy`.
-pub fn setup_tray(app: &AppHandle, coordinator: Arc<AppCoordinator>) -> tauri::Result<()> {
+/// Builds a concise single-line tooltip summarizing active route, exit country/latency, and modes.
+pub fn format_tray_tooltip(route: &RouteStateSnapshot) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    let mut meta = Vec::new();
+    if let Some(country) = route.exit_country.as_deref().filter(|s| !s.is_empty()) {
+        meta.push(country.to_string());
+    }
+    if let Some(ms) = route.last_latency_ms {
+        meta.push(format!("{ms} мс"));
+    }
+    let meta_str = if meta.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", meta.join(", "))
+    };
+    let mut modes = Vec::new();
+    if route.windows_pac_enabled {
+        modes.push("PAC");
+    }
+    if route.split_wintun_enabled {
+        modes.push("Wintun");
+    }
+    let mode_str = if modes.is_empty() {
+        format!("127.0.0.1:{}", route.bridge_port)
+    } else {
+        modes.join("+")
+    };
+    let full = format!(
+        "AgentAIProxy {version} · {}{meta_str} · {mode_str}",
+        route.active_profile_name
+    );
+    full.chars().take(124).collect()
+}
+
+/// Builds the tray context menu with live route summary and quick profile switcher.
+pub fn build_tray_menu(
+    app: &AppHandle,
+    route: &RouteStateSnapshot,
+    profiles: &[ProxyProfileView],
+) -> tauri::Result<Menu<tauri::Wry>> {
+    let status_label = format!(
+        "Маршрут: {}{}",
+        route.active_profile_name,
+        route
+            .last_latency_ms
+            .map(|ms| format!(" ({ms} мс)"))
+            .unwrap_or_default()
+    );
+    let status_item = MenuItem::with_id(app, MENU_STATUS, status_label, false, None::<&str>)?;
     let show_item = MenuItem::with_id(app, MENU_SHOW, "Показать окно", true, None::<&str>)?;
+
+    let mut profile_items: Vec<MenuItem<tauri::Wry>> = Vec::new();
+    for p in profiles
+        .iter()
+        .filter(|p| p.enabled)
+        .take(MAX_TRAY_PROFILES)
+    {
+        let label = if p.active {
+            format!("✓ {}", p.name)
+        } else {
+            p.name.clone()
+        };
+        let item = MenuItem::with_id(
+            app,
+            format!("{PROFILE_ID_PREFIX}{}", p.id),
+            label,
+            true,
+            None::<&str>,
+        )?;
+        profile_items.push(item);
+    }
+    let profile_refs: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = profile_items
+        .iter()
+        .map(|i| i as &dyn tauri::menu::IsMenuItem<tauri::Wry>)
+        .collect();
+    let quick_submenu = Submenu::with_items(
+        app,
+        "Быстрый профиль",
+        !profile_refs.is_empty(),
+        &profile_refs,
+    )?;
+
     let autoroute_item = MenuItem::with_id(
         app,
         MENU_AUTOROUTE,
@@ -32,24 +114,63 @@ pub fn setup_tray(app: &AppHandle, coordinator: Arc<AppCoordinator>) -> tauri::R
         true,
         None::<&str>,
     )?;
-    let sep = PredefinedMenuItem::separator(app)?;
+    let sep_top = PredefinedMenuItem::separator(app)?;
+    let sep_bottom = PredefinedMenuItem::separator(app)?;
     let exit_item = MenuItem::with_id(app, MENU_EXIT, "Выход", true, None::<&str>)?;
 
-    let menu = Menu::with_items(
+    Menu::with_items(
         app,
-        &[&show_item, &autoroute_item, &recover_item, &sep, &exit_item],
-    )?;
+        &[
+            &status_item,
+            &sep_top,
+            &show_item,
+            &quick_submenu,
+            &autoroute_item,
+            &recover_item,
+            &sep_bottom,
+            &exit_item,
+        ],
+    )
+}
+
+/// Refreshes the system tray tooltip and context menu after route or profile changes.
+pub fn refresh_tray(app: &AppHandle, route: &RouteStateSnapshot, profiles: &[ProxyProfileView]) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    let _ = tray.set_tooltip(Some(format_tray_tooltip(route)));
+    if let Ok(menu) = build_tray_menu(app, route, profiles) {
+        let _ = tray.set_menu(Some(menu));
+    }
+}
+
+/// Configures the Windows system tray icon and context menu for `AgentAIProxy`.
+pub fn setup_tray(app: &AppHandle, coordinator: Arc<AppCoordinator>) -> tauri::Result<()> {
+    let route = coordinator.route_state_snapshot();
+    let profiles = coordinator.list_profiles();
+    let menu = build_tray_menu(app, &route, &profiles)?;
+    let tooltip = format_tray_tooltip(&route);
 
     let icon = tauri::image::Image::from_bytes(TRAY_ICON_PNG)?;
     let coord_for_menu = Arc::clone(&coordinator);
 
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
-        .tooltip("AgentAIProxy")
+        .tooltip(tooltip)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(move |app_handle, event| {
             let id = event.id().as_ref();
+            if let Some(profile_id) = id.strip_prefix(PROFILE_ID_PREFIX) {
+                let coord = Arc::clone(&coord_for_menu);
+                let pid = profile_id.to_string();
+                tauri::async_runtime::spawn(async move {
+                    let _ = coord
+                        .activate_and_verify_profile(&pid, AiService::Antigravity, true)
+                        .await;
+                });
+                return;
+            }
             match id {
                 MENU_SHOW => {
                     show_main_window(app_handle);
@@ -100,5 +221,37 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_tray_tooltip;
+    use crate::state::RouteStateSnapshot;
+    use agent_ai_proxy_core::DpiStrategy;
+
+    #[test]
+    fn tray_tooltip_includes_version_profile_and_flags() {
+        let snap = RouteStateSnapshot {
+            active_profile_id: Some("se-vless".to_string()),
+            active_profile_name: "SE VLESS".to_string(),
+            target_label: "xray://se.example:443".to_string(),
+            bridge_port: 18080,
+            socks_port: Some(18081),
+            dpi_strategy: DpiStrategy::AutoCombo,
+            exit_ip: None,
+            exit_country: Some("SE".to_string()),
+            last_latency_ms: Some(42),
+            windows_pac_enabled: true,
+            split_wintun_enabled: false,
+            windows_proxy_env_enabled: false,
+            system_nrpt_enabled: false,
+            public_pool_enabled: true,
+        };
+        let tip = format_tray_tooltip(&snap);
+        assert!(tip.contains(env!("CARGO_PKG_VERSION")));
+        assert!(tip.contains("SE VLESS"));
+        assert!(tip.contains("SE, 42 мс"));
+        assert!(tip.contains("PAC"));
     }
 }

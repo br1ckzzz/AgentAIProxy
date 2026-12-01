@@ -159,6 +159,45 @@ export interface AppStateSnapshot {
   wintun_allowed_exes: string[] | null;
   sidecars: SidecarStatus[];
   latest_update: UpdateStatus | null;
+  preferred_bridge_port: number | null;
+  preferred_socks_port: number | null;
+}
+
+export interface SubscriptionView {
+  id: string;
+  name: string;
+  url_preview: string;
+  enabled: boolean;
+  last_updated_unix: number | null;
+  last_node_count: number;
+  last_error: string | null;
+}
+
+export interface SubscriptionRefreshResult {
+  subscription: SubscriptionView;
+  imported_count: number;
+  skipped_count: number;
+}
+
+export interface ProfilePingResult {
+  profile_id: string;
+  ok: boolean;
+  latency_ms: number | null;
+  detail: string;
+}
+
+export type RouteAction = "direct" | "proxy" | "smart_dns" | "block_updater";
+
+export interface TrafficEvent {
+  id: number;
+  timestamp_ms: number;
+  protocol: string;
+  host: string;
+  port: number;
+  action: RouteAction;
+  ok: boolean;
+  latency_ms: number;
+  detail: string | null;
 }
 
 export interface SaveProfileInput {
@@ -193,6 +232,7 @@ export interface AppEntry {
   installed: boolean;
   configured: boolean;
   custom: boolean;
+  chromium_flag_only: boolean;
 }
 
 export interface SetupReport {

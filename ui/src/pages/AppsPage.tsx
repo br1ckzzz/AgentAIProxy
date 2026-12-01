@@ -7,6 +7,7 @@ import {
   removeCustomApp,
   rollbackApp,
   runServiceDiagnostics,
+  setAppLaunchOptions,
   setBlockUpdaters,
   setupApp,
   updateAppPaths,
@@ -74,6 +75,20 @@ function inferServiceForApp(app: AppEntry, fallback: AiService): AiService {
     default:
       return fallback;
   }
+}
+
+function isChromiumDesktopApp(app: AppEntry): boolean {
+  if (app.is_cli) return false;
+  return (
+    app.family === "antigravity" ||
+    app.family === "vs_code" ||
+    app.family === "cursor" ||
+    app.family === "windsurf" ||
+    app.family === "vscodium" ||
+    app.family === "codex" ||
+    app.family === "claude" ||
+    app.family === "gemini"
+  );
 }
 
 export function AppsPage({
@@ -628,6 +643,49 @@ export function AppsPage({
                   />
                   <span>Блокировать обновления приложений через локальный мост</span>
                 </label>
+
+                {isChromiumDesktopApp(selectedApp) && (
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={selectedApp.chromium_flag_only}
+                      disabled={busyAction !== null}
+                      onChange={async (e) => {
+                        const next = e.target.checked;
+                        try {
+                          await setAppLaunchOptions(selectedApp.id, next);
+                          await onScanApps();
+                          onNotify(
+                            "info",
+                            next
+                              ? `Для «${selectedApp.display_name}» включён запуск только с --proxy-server (без HTTP_PROXY в терминале/песочнице).`
+                              : `Для «${selectedApp.display_name}» восстановлена передача как --proxy-server, так и HTTP_PROXY.`,
+                          );
+                        } catch (err) {
+                          onNotify("error", String(err));
+                        }
+                      }}
+                    />
+                    <span>
+                      Передавать прокси только Chromium-флагом <span className="mono">--proxy-server</span>{" "}
+                      (без <span className="mono">HTTP_PROXY</span> для дочернего git / песочницы)
+                    </span>
+                  </label>
+                )}
+
+                {selectedApp.family === "codex" && (
+                  <div className="inline-alert warn" style={{ fontSize: 12 }}>
+                    <strong>Подсказка для Codex (Windows Sandbox):</strong> в обычном режиме
+                    песочницы (<span className="mono">Workspace-write</span>) дочерние команды{" "}
+                    <span className="mono">git</span> не имеют доступа к{" "}
+                    <span className="mono">127.0.0.1</span> и пользовательским папкам. Для
+                    установки скиллов/пакетов переключите сессию Codex в режим{" "}
+                    <strong>Full access</strong> или включите галочку{" "}
+                    <span className="mono">--proxy-server</span> без{" "}
+                    <span className="mono">HTTP_PROXY</span> / режим{" "}
+                    <strong>Split-Tunnel Wintun</strong>.
+                  </div>
+                )}
 
                 <div className="field">
                   <label htmlFor="selected-app-exe">Исполняемый файл</label>

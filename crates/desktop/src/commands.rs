@@ -10,6 +10,7 @@ use agent_ai_proxy_core::{
     redact_secrets,
 };
 use agent_ai_proxy_dns_engine::DnsBenchRow;
+use agent_ai_proxy_net_engine::TrafficEvent;
 use agent_ai_proxy_net_engine::autoroute::AutoRouteResult;
 use agent_ai_proxy_net_engine::finder::VerifiedTunnel;
 use agent_ai_proxy_net_engine::probe::ServiceProbeResult;
@@ -17,7 +18,8 @@ use tauri::State;
 
 use crate::state::{
     ActionRouteResult, AppCoordinator, AppStateSnapshot, CustomAppInput, DpiProbeReportView,
-    ProxyProfileView, RouteStateSnapshot, SaveProfileInput, SidecarStatus,
+    ProfilePingResult, ProxyProfileView, RouteStateSnapshot, SaveProfileInput, SidecarStatus,
+    SubscriptionRefreshResult, SubscriptionView,
 };
 
 type CmdResult<T> = std::result::Result<T, String>;
@@ -184,6 +186,18 @@ pub async fn set_block_updaters(
     enabled: bool,
 ) -> CmdResult<bool> {
     state.set_block_updaters(enabled).await.map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn set_app_launch_options(
+    state: State<'_, Arc<AppCoordinator>>,
+    app_id: String,
+    chromium_flag_only: bool,
+) -> CmdResult<AppEntry> {
+    state
+        .set_app_launch_options(&app_id, chromium_flag_only)
+        .await
+        .map_err(map_err)
 }
 
 // =============================================================================
@@ -383,6 +397,64 @@ pub async fn save_routing_rules(
         .map_err(map_err)
 }
 
+#[tauri::command]
+pub async fn save_bridge_ports(
+    state: State<'_, Arc<AppCoordinator>>,
+    bridge_port: Option<u16>,
+    socks_port: Option<u16>,
+) -> CmdResult<AppStateSnapshot> {
+    state
+        .save_bridge_ports(bridge_port, socks_port)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn list_subscriptions(
+    state: State<'_, Arc<AppCoordinator>>,
+) -> CmdResult<Vec<SubscriptionView>> {
+    Ok(state.list_subscriptions())
+}
+
+#[tauri::command]
+pub async fn add_subscription(
+    state: State<'_, Arc<AppCoordinator>>,
+    name: String,
+    url: String,
+) -> CmdResult<SubscriptionRefreshResult> {
+    state.add_subscription(&name, &url).await.map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn refresh_subscription(
+    state: State<'_, Arc<AppCoordinator>>,
+    subscription_id: String,
+) -> CmdResult<SubscriptionRefreshResult> {
+    state
+        .refresh_subscription(&subscription_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn delete_subscription(
+    state: State<'_, Arc<AppCoordinator>>,
+    subscription_id: String,
+    remove_profiles: Option<bool>,
+) -> CmdResult<bool> {
+    state
+        .delete_subscription(&subscription_id, remove_profiles.unwrap_or(true))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn ping_all_profiles(
+    state: State<'_, Arc<AppCoordinator>>,
+) -> CmdResult<Vec<ProfilePingResult>> {
+    state.ping_all_profiles().await.map_err(map_err)
+}
+
 // =============================================================================
 // DNS — Tab 3 (10 commands)
 // =============================================================================
@@ -499,6 +571,18 @@ pub async fn export_redacted_logs(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     state.export_redacted_logs(dest).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn get_traffic_events(
+    state: State<'_, Arc<AppCoordinator>>,
+) -> CmdResult<Vec<TrafficEvent>> {
+    Ok(state.get_traffic_events())
+}
+
+#[tauri::command]
+pub async fn clear_traffic_events(state: State<'_, Arc<AppCoordinator>>) -> CmdResult<bool> {
+    Ok(state.clear_traffic_events())
 }
 
 // =============================================================================

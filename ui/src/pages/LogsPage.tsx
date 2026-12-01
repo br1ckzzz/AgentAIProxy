@@ -1,15 +1,37 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { clearLogs, exportRedactedLogs } from "../api/tauri";
-import type { LogEntry, LogLevel } from "../types/backend";
-import { filterLogs, formatTimestamp, redactPreviewText } from "../utils/uiHelpers";
+import { clearLogs, clearTrafficEvents, exportRedactedLogs } from "../api/tauri";
+import type { LogEntry, LogLevel, RouteAction, TrafficEvent } from "../types/backend";
+import { filterLogs, formatLatency, formatTimestamp, redactPreviewText } from "../utils/uiHelpers";
 
 interface LogsPageProps {
   logs: LogEntry[];
+  trafficEvents: TrafficEvent[];
   onClearLocalLogs: () => void;
+  onClearLocalTraffic: () => void;
   onNotify: (kind: "info" | "success" | "warn" | "error", text: string) => void;
 }
 
 const LEVELS: Array<LogLevel | "ALL"> = ["ALL", "ERROR", "WARN", "INFO", "DEBUG"];
+const TRAFFIC_ACTIONS: Array<RouteAction | "ALL"> = [
+  "ALL",
+  "proxy",
+  "direct",
+  "smart_dns",
+  "block_updater",
+];
+
+function formatRouteActionLabel(action: RouteAction): string {
+  switch (action) {
+    case "proxy":
+      return "Прокси";
+    case "direct":
+      return "Напрямую";
+    case "smart_dns":
+      return "Smart DNS";
+    case "block_updater":
+      return "Блок апдейтера";
+  }
+}
 
 const STANDARD_SUBSYSTEMS = [
   "Proxy",
@@ -25,13 +47,50 @@ const STANDARD_SUBSYSTEMS = [
   "Updater",
 ];
 
-export function LogsPage({ logs, onClearLocalLogs, onNotify }: LogsPageProps) {
+export function LogsPage({
+  logs,
+  trafficEvents,
+  onClearLocalLogs,
+  onClearLocalTraffic,
+  onNotify,
+}: LogsPageProps) {
+  const [viewMode, setViewMode] = useState<"logs" | "traffic">("logs");
   const [level, setLevel] = useState<LogLevel | "ALL">("ALL");
   const [subsystem, setSubsystem] = useState<string>("ALL");
   const [query, setQuery] = useState("");
+  const [trafficAction, setTrafficAction] = useState<RouteAction | "ALL">("ALL");
+  const [trafficQuery, setTrafficQuery] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
   const [busy, setBusy] = useState(false);
   const viewerRef = useRef<HTMLDivElement | null>(null);
+
+  const filteredTraffic = useMemo(() => {
+    const q = trafficQuery.trim().toLowerCase();
+    return [...trafficEvents]
+      .reverse()
+      .filter((ev) => {
+        if (trafficAction !== "ALL" && ev.action !== trafficAction) return false;
+        if (!q) return true;
+        return (
+          ev.host.toLowerCase().includes(q) ||
+          ev.protocol.toLowerCase().includes(q) ||
+          (ev.detail ?? "").toLowerCase().includes(q)
+        );
+      });
+  }, [trafficEvents, trafficAction, trafficQuery]);
+
+  const handleClearTraffic = async () => {
+    setBusy(true);
+    try {
+      await clearTrafficEvents();
+      onClearLocalTraffic();
+      onNotify("info", "История трафика очищена.");
+    } catch (err) {
+      onNotify("error", String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const subsystems = useMemo(() => {
     const set = new Set<string>(STANDARD_SUBSYSTEMS);
@@ -98,106 +157,228 @@ export function LogsPage({ logs, onClearLocalLogs, onNotify }: LogsPageProps) {
     <div className="page-fixed">
       <div className="card-header">
         <div>
-          <h2 className="card-title">Журнал событий</h2>
+          <h2 className="card-title">Журнал событий и трафик</h2>
           <p className="card-subtitle">
-            Показано {filtered.length} из {logs.length} записей. Все пароли, UUID, ключи REALITY и
-            токены автоматически скрываются.
+            {viewMode === "logs"
+              ? `Показано ${filtered.length} из ${logs.length} записей. Секреты автоматически скрываются.`
+              : `Последние подключения через локальный мост (${filteredTraffic.length} из ${trafficEvents.length}).`}
           </p>
         </div>
 
         <div className="toolbar-group">
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={filtered.length === 0}
-            onClick={() => void handleCopyRedacted()}
-          >
-            Копировать (без секретов)
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={busy}
-            onClick={() => void handleExport()}
-          >
-            Экспорт в файл
-          </button>
-          <button
-            type="button"
-            className="btn btn-danger btn-sm"
-            disabled={busy || logs.length === 0}
-            onClick={() => void handleClear()}
-          >
-            Очистить
-          </button>
+          <div className="segmented" role="group" aria-label="Режим просмотра">
+            <button
+              type="button"
+              className={`segmented-btn${viewMode === "logs" ? " active" : ""}`}
+              onClick={() => setViewMode("logs")}
+            >
+              Журнал ({logs.length})
+            </button>
+            <button
+              type="button"
+              className={`segmented-btn${viewMode === "traffic" ? " active" : ""}`}
+              onClick={() => setViewMode("traffic")}
+            >
+              Трафик ({trafficEvents.length})
+            </button>
+          </div>
+          {viewMode === "logs" ? (
+            <>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={filtered.length === 0}
+                onClick={() => void handleCopyRedacted()}
+              >
+                Копировать (без секретов)
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy}
+                onClick={() => void handleExport()}
+              >
+                Экспорт в файл
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                disabled={busy || logs.length === 0}
+                onClick={() => void handleClear()}
+              >
+                Очистить
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-danger btn-sm"
+              disabled={busy || trafficEvents.length === 0}
+              onClick={() => void handleClearTraffic()}
+            >
+              Очистить трафик
+            </button>
+          )}
         </div>
       </div>
 
-      <div className="toolbar">
-        <div className="toolbar-group">
-          <div className="segmented" role="group" aria-label="Уровень логирования">
-            {LEVELS.map((lvl) => (
-              <button
-                key={lvl}
-                type="button"
-                className={`segmented-btn${level === lvl ? " active" : ""}`}
-                onClick={() => setLevel(lvl)}
+      {viewMode === "logs" ? (
+        <>
+          <div className="toolbar">
+            <div className="toolbar-group">
+              <div className="segmented" role="group" aria-label="Уровень логирования">
+                {LEVELS.map((lvl) => (
+                  <button
+                    key={lvl}
+                    type="button"
+                    className={`segmented-btn${level === lvl ? " active" : ""}`}
+                    onClick={() => setLevel(lvl)}
+                  >
+                    {lvl === "ALL" ? "Все" : lvl}
+                  </button>
+                ))}
+              </div>
+
+              <select
+                aria-label="Подсистема"
+                className="select select-inline"
+                value={subsystem}
+                onChange={(e) => setSubsystem(e.target.value)}
               >
-                {lvl === "ALL" ? "Все" : lvl}
-              </button>
-            ))}
+                {subsystems.map((s) => (
+                  <option key={s} value={s}>
+                    {s === "ALL" ? "Все подсистемы" : s}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="toolbar-group">
+              <input
+                type="search"
+                className="input"
+                style={{ width: 220 }}
+                placeholder="Поиск по сообщениям…"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={autoScroll}
+                  onChange={(e) => setAutoScroll(e.target.checked)}
+                />
+                <span>Автопрокрутка</span>
+              </label>
+            </div>
           </div>
 
-          <select
-            aria-label="Подсистема"
-            className="select select-inline"
-            value={subsystem}
-            onChange={(e) => setSubsystem(e.target.value)}
-          >
-            {subsystems.map((s) => (
-              <option key={s} value={s}>
-                {s === "ALL" ? "Все подсистемы" : s}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="toolbar-group">
-          <input
-            type="search"
-            className="input"
-            style={{ width: 220 }}
-            placeholder="Поиск по сообщениям…"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={autoScroll}
-              onChange={(e) => setAutoScroll(e.target.checked)}
-            />
-            <span>Автопрокрутка</span>
-          </label>
-        </div>
-      </div>
-
-      <div ref={viewerRef} className="log-viewer" role="log" aria-live="polite">
-        {filtered.length === 0 ? (
-          <div className="empty-state">Нет записей, подходящих под выбранные фильтры.</div>
-        ) : (
-          filtered.map((entry) => (
-            <div key={entry.id} className="log-line">
-              <span style={{ color: "var(--muted)" }}>{formatTimestamp(entry.timestamp_ms)}</span>
-              <span className={`log-lvl-${entry.level}`}>{entry.level}</span>
-              <span style={{ color: "var(--text-secondary)", overflow: "hidden", textOverflow: "ellipsis" }}>
-                [{entry.subsystem}]
-              </span>
-              <span>{entry.message}</span>
+          <div ref={viewerRef} className="log-viewer" role="log" aria-live="polite">
+            {filtered.length === 0 ? (
+              <div className="empty-state">Нет записей, подходящих под выбранные фильтры.</div>
+            ) : (
+              filtered.map((entry) => (
+                <div key={entry.id} className="log-line">
+                  <span style={{ color: "var(--muted)" }}>{formatTimestamp(entry.timestamp_ms)}</span>
+                  <span className={`log-lvl-${entry.level}`}>{entry.level}</span>
+                  <span
+                    style={{
+                      color: "var(--text-secondary)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                    }}
+                  >
+                    [{entry.subsystem}]
+                  </span>
+                  <span>{entry.message}</span>
+                </div>
+              ))
+            )}
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="toolbar">
+            <div className="toolbar-group">
+              <div className="segmented" role="group" aria-label="Фильтр решений маршрута">
+                {TRAFFIC_ACTIONS.map((act) => (
+                  <button
+                    key={act}
+                    type="button"
+                    className={`segmented-btn${trafficAction === act ? " active" : ""}`}
+                    onClick={() => setTrafficAction(act)}
+                  >
+                    {act === "ALL" ? "Все" : formatRouteActionLabel(act)}
+                  </button>
+                ))}
+              </div>
             </div>
-          ))
-        )}
-      </div>
+            <div className="toolbar-group">
+              <input
+                type="search"
+                className="input"
+                style={{ width: 220 }}
+                placeholder="Фильтр по домену…"
+                value={trafficQuery}
+                onChange={(e) => setTrafficQuery(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="table-wrap" style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
+            {filteredTraffic.length === 0 ? (
+              <div className="empty-state">
+                Подключений через локальный мост пока нет (или не подходят под фильтр).
+              </div>
+            ) : (
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Время</th>
+                    <th>Протокол</th>
+                    <th>Хост:Порт</th>
+                    <th>Решение</th>
+                    <th>Задержка</th>
+                    <th>Статус</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredTraffic.map((ev) => (
+                    <tr key={ev.id}>
+                      <td className="mono">{formatTimestamp(ev.timestamp_ms)}</td>
+                      <td>
+                        <span className="pill">{ev.protocol}</span>
+                      </td>
+                      <td className="mono">
+                        {ev.host}:{ev.port}
+                      </td>
+                      <td>
+                        <span
+                          className={`pill ${
+                            ev.action === "proxy"
+                              ? "pill-accent"
+                              : ev.action === "block_updater"
+                                ? "pill-warn"
+                                : ""
+                          }`}
+                        >
+                          {formatRouteActionLabel(ev.action)}
+                        </span>
+                      </td>
+                      <td className="mono">{formatLatency(ev.latency_ms)}</td>
+                      <td>
+                        <span className={`pill ${ev.ok ? "pill-success" : "pill-danger"}`}>
+                          {ev.ok ? "OK" : ev.detail ?? "Ошибка"}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </>
+      )}
     </div>
   );
 }

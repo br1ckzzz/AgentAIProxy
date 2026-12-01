@@ -50,3 +50,5 @@ pub enum NetError {
 }
 
 pub type Result<T> = std::result::Result<T, NetError>;
+
+pub use bridge::TrafficEvent;

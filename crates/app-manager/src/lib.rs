@@ -108,6 +108,8 @@ pub struct AppEntry {
     pub installed: bool,
     pub configured: bool,
     pub custom: bool,
+    #[serde(default)]
+    pub chromium_flag_only: bool,
 }
 
 /// Summary of changes applied by `setup_app`.

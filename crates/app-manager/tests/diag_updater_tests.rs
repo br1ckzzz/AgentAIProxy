@@ -275,6 +275,7 @@ fn client_audit_reports_clean_and_drifted_apps() {
         installed: true,
         configured: true,
         custom: false,
+        chromium_flag_only: false,
     };
 
     setup_app_with_paths(&app, &shim_exe, 18080, &backup_dir, None, &[]).unwrap();

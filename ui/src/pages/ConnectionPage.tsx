@@ -1,12 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   activateAndVerifyProfile,
+  addSubscription,
   applyStrategyAndScan,
   deleteProfile,
+  deleteSubscription,
   downloadSidecar,
   exportBrowserExtension,
   importProfileUri,
+  listSubscriptions,
+  pingAllProfiles,
   probeAndApplyDpi,
+  refreshSubscription,
+  saveBridgePorts,
   saveProfile,
   saveRoutingRules,
   scanPublicTunnels,
@@ -21,9 +27,11 @@ import type {
   AutoRouteProgress,
   DpiProbeReportView,
   DpiStrategy,
+  ProfilePingResult,
   ProxyProfileView,
   ScanProgress,
   SidecarKind,
+  SubscriptionView,
   VerifiedTunnel,
 } from "../types/backend";
 import {
@@ -154,8 +162,20 @@ export function ConnectionPage({
   const [tunnels, setTunnels] = useState<VerifiedTunnel[]>([]);
   const [tunnelSort, setTunnelSort] = useState<"latency" | "country" | "protocol">("latency");
 
+  // Subscriptions & bulk TCP ping
+  const [subscriptions, setSubscriptions] = useState<SubscriptionView[]>([]);
+  const [subName, setSubName] = useState("");
+  const [subUrl, setSubUrl] = useState("");
+  const [pingResults, setPingResults] = useState<Record<string, ProfilePingResult>>({});
+
   // Collapsible Advanced settings
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [prefHttpPort, setPrefHttpPort] = useState(
+    String(state.preferred_bridge_port ?? 18080),
+  );
+  const [prefSocksPort, setPrefSocksPort] = useState(
+    String(state.preferred_socks_port ?? 18081),
+  );
   const [aiDomainsText, setAiDomainsText] = useState("");
   const [customProxyDomainsText, setCustomProxyDomainsText] = useState("");
   const [smartDnsDomainsText, setSmartDnsDomainsText] = useState("");
@@ -183,7 +203,143 @@ export function ConnectionPage({
     setBlockedCountriesText(state.blocked_countries.join(", "));
     setWintunExesText((state.wintun_allowed_exes ?? []).join("\n"));
     setPublicSourcesText(state.public_sources.join("\n"));
-  }, [state.routing, state.blocked_countries, state.wintun_allowed_exes, state.public_sources]);
+    setPrefHttpPort(String(state.preferred_bridge_port ?? 18080));
+    setPrefSocksPort(String(state.preferred_socks_port ?? 18081));
+  }, [
+    state.routing,
+    state.blocked_countries,
+    state.wintun_allowed_exes,
+    state.public_sources,
+    state.preferred_bridge_port,
+    state.preferred_socks_port,
+  ]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void listSubscriptions()
+      .then((list) => {
+        if (!cancelled) setSubscriptions(list);
+      })
+      .catch(() => {
+        // Ignore preview or transient hydration failures
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handlePingAllProfiles = async () => {
+    setBusyKey("ping_all");
+    try {
+      const results = await pingAllProfiles();
+      const map: Record<string, ProfilePingResult> = {};
+      let okCount = 0;
+      for (const r of results) {
+        map[r.profile_id] = r;
+        if (r.ok) okCount += 1;
+      }
+      setPingResults(map);
+      await onRefreshAll();
+      onNotify(
+        okCount > 0 ? "success" : "warn",
+        `Проверка узлов завершена: доступны ${okCount} из ${results.length}.`,
+      );
+    } catch (err) {
+      onNotify("error", `Ошибка проверки узлов: ${String(err)}`);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleAddSubscription = async () => {
+    const name = subName.trim();
+    const url = subUrl.trim();
+    if (!name || !url) {
+      onNotify("warn", "Укажите название и HTTPS-ссылку подписки.");
+      return;
+    }
+    setBusyKey("sub_add");
+    try {
+      const res = await addSubscription(name, url);
+      setSubName("");
+      setSubUrl("");
+      setSubscriptions(await listSubscriptions());
+      await onRefreshAll();
+      onNotify(
+        "success",
+        `Подписка «${res.subscription.name}» добавлена (импортировано узлов: ${res.imported_count}).`,
+      );
+    } catch (err) {
+      onNotify("error", `Ошибка подписки: ${String(err)}`);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRefreshSubscription = async (subId: string) => {
+    setBusyKey(`sub_ref_${subId}`);
+    try {
+      const res = await refreshSubscription(subId);
+      setSubscriptions(await listSubscriptions());
+      await onRefreshAll();
+      onNotify(
+        "success",
+        `Подписка «${res.subscription.name}» обновлена (узлов: ${res.imported_count}).`,
+      );
+    } catch (err) {
+      setSubscriptions(await listSubscriptions().catch(() => subscriptions));
+      onNotify("error", `Не удалось обновить подписку: ${String(err)}`);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDeleteSubscription = async (subId: string) => {
+    setBusyKey(`sub_del_${subId}`);
+    try {
+      await deleteSubscription(subId, true);
+      setSubscriptions(await listSubscriptions());
+      await onRefreshAll();
+      onNotify("info", "Подписка и связанные с ней узлы удалены.");
+    } catch (err) {
+      onNotify("error", String(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSaveBridgePorts = async () => {
+    const httpNum = Number(prefHttpPort.trim());
+    const socksNum = Number(prefSocksPort.trim());
+    if (
+      !Number.isInteger(httpNum) ||
+      httpNum < 1024 ||
+      httpNum > 65535 ||
+      !Number.isInteger(socksNum) ||
+      socksNum < 1024 ||
+      socksNum > 65535
+    ) {
+      onNotify("warn", "Укажите порты в диапазоне 1024–65535.");
+      return;
+    }
+    if (httpNum === socksNum) {
+      onNotify("warn", "Порты HTTP и SOCKS5 должны отличаться.");
+      return;
+    }
+    setBusyKey("save_ports");
+    try {
+      await saveBridgePorts(httpNum, socksNum);
+      await onRefreshAll();
+      onNotify(
+        "success",
+        `Порты ${httpNum} (HTTP) и ${socksNum} (SOCKS5) сохранены — применятся после перезапуска приложения.`,
+      );
+    } catch (err) {
+      onNotify("error", `Ошибка сохранения портов: ${String(err)}`);
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   const sortedTunnels = useMemo(() => {
     const copy = [...tunnels];
@@ -589,6 +745,14 @@ export function ConnectionPage({
             </p>
           </div>
           <div className="toolbar-group">
+            <button
+              type="button"
+              className="btn"
+              disabled={isBusy}
+              onClick={() => void handlePingAllProfiles()}
+            >
+              {busyKey === "ping_all" ? "Проверка узлов…" : "Проверить все узлы"}
+            </button>
             <button type="button" className="btn btn-primary" onClick={() => openNewEditor("vless")}>
               + Новый VLESS / Прокси
             </button>
@@ -624,6 +788,72 @@ export function ConnectionPage({
               {busyKey === "import" ? "Импорт…" : "Импортировать"}
             </button>
           </div>
+        </div>
+
+        <div className="field">
+          <label htmlFor="sub-url-input">Подписки по URL (автоимпорт и обновление)</label>
+          <div className="toolbar-group">
+            <input
+              aria-label="Название подписки"
+              className="input"
+              style={{ flex: "1 1 140px" }}
+              placeholder="Название (например, MyVPN)"
+              value={subName}
+              onChange={(e) => setSubName(e.target.value)}
+            />
+            <input
+              id="sub-url-input"
+              className="input mono"
+              style={{ flex: "2 1 260px" }}
+              placeholder="https://example.com/sub"
+              value={subUrl}
+              onChange={(e) => setSubUrl(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={isBusy || !subName.trim() || !subUrl.trim()}
+              onClick={() => void handleAddSubscription()}
+            >
+              {busyKey === "sub_add" ? "Загрузка…" : "Добавить и загрузить"}
+            </button>
+          </div>
+          {subscriptions.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+              {subscriptions.map((sub) => (
+                <div key={sub.id} className="switch-card" style={{ padding: "8px 12px" }}>
+                  <div className="switch-card-info">
+                    <span className="switch-card-title">
+                      {sub.name}{" "}
+                      <span className="pill">Узлов: {sub.last_node_count}</span>
+                      {sub.last_error && (
+                        <span className="pill pill-danger">Ошибка: {sub.last_error}</span>
+                      )}
+                    </span>
+                    <span className="switch-card-desc mono">{sub.url_preview}</span>
+                  </div>
+                  <div className="toolbar-group">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={isBusy}
+                      onClick={() => void handleRefreshSubscription(sub.id)}
+                    >
+                      {busyKey === `sub_ref_${sub.id}` ? "Обновление…" : "Обновить"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      disabled={isBusy}
+                      onClick={() => void handleDeleteSubscription(sub.id)}
+                    >
+                      Удалить
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {hasXrayProfile && !xrayReady && (
@@ -665,6 +895,13 @@ export function ConnectionPage({
                   )}
                   {p.last_latency_ms !== null && (
                     <span className="pill">{formatLatency(p.last_latency_ms)}</span>
+                  )}
+                  {pingResults[p.id] && (
+                    <span
+                      className={`pill ${pingResults[p.id].ok ? "pill-success" : "pill-danger"}`}
+                    >
+                      {pingResults[p.id].ok ? `TCP: ${pingResults[p.id].detail}` : "TCP: недоступен"}
+                    </span>
                   )}
                 </div>
                 {p.host && (
@@ -1327,6 +1564,52 @@ export function ConnectionPage({
                   onChange={(e) => setWintunExesText(e.target.value)}
                 />
               </div>
+            </div>
+
+            <div className="switch-card">
+              <div className="switch-card-info" style={{ flex: 1 }}>
+                <span className="switch-card-title">
+                  Локальные порты моста (текущий HTTP: {state.route.bridge_port})
+                </span>
+                <span className="switch-card-desc">
+                  По умолчанию HTTP 18080 и SOCKS5 18081 (+9 запасных при занятости). Новые порты
+                  вступят в силу после перезапуска AgentAIProxy.
+                </span>
+                <div className="toolbar-group" style={{ marginTop: 8 }}>
+                  <label className="field" style={{ maxWidth: 140 }}>
+                    <span>HTTP / PAC</span>
+                    <input
+                      aria-label="HTTP порт моста"
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      className="input mono"
+                      value={prefHttpPort}
+                      onChange={(e) => setPrefHttpPort(e.target.value)}
+                    />
+                  </label>
+                  <label className="field" style={{ maxWidth: 140 }}>
+                    <span>SOCKS5</span>
+                    <input
+                      aria-label="SOCKS5 порт моста"
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      className="input mono"
+                      value={prefSocksPort}
+                      onChange={(e) => setPrefSocksPort(e.target.value)}
+                    />
+                  </label>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={isBusy}
+                onClick={() => void handleSaveBridgePorts()}
+              >
+                {busyKey === "save_ports" ? "Сохранение…" : "Сохранить порты"}
+              </button>
             </div>
 
             <div className="field">

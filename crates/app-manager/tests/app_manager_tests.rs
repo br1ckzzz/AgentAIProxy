@@ -22,6 +22,7 @@ fn fake_vscode_app(settings_path: &std::path::Path) -> AppEntry {
         installed: true,
         configured: false,
         custom: false,
+        chromium_flag_only: false,
     }
 }
 
@@ -37,6 +38,7 @@ fn fake_jetbrains_app(proxy_xml: &std::path::Path) -> AppEntry {
         installed: true,
         configured: false,
         custom: false,
+        chromium_flag_only: false,
     }
 }
 
@@ -284,6 +286,7 @@ fn scanner_discovers_jetbrains_cli_and_custom_apps_and_parses_appx_manifest() {
         installed: false,
         configured: false,
         custom: false,
+        chromium_flag_only: false,
     };
 
     let roots = ScanRoots {
@@ -342,6 +345,7 @@ fn launcher_builds_proxy_env_chromium_flag_and_cmd_wrapper() {
         installed: true,
         configured: false,
         custom: false,
+        chromium_flag_only: false,
     };
     assert!(uses_chromium_proxy_flag(&desktop_app));
     let spec = build_launch_spec(&desktop_app, 18080, &["--new-window".into()]).unwrap();
@@ -380,6 +384,7 @@ fn launcher_builds_proxy_env_chromium_flag_and_cmd_wrapper() {
         installed: true,
         configured: false,
         custom: false,
+        chromium_flag_only: false,
     };
     assert!(!uses_chromium_proxy_flag(&cli_app));
     let cli_spec = build_launch_spec(&cli_app, 18080, &["--help".into()]).unwrap();
@@ -405,6 +410,7 @@ fn cli_shim_setup_and_rollback_creates_and_removes_agent_git_shim() {
         installed: true,
         configured: false,
         custom: false,
+        chromium_flag_only: false,
     };
 
     let report = setup_app_with_paths(
@@ -486,6 +492,7 @@ fn recovery_rejects_traversal_app_id_in_dry_run_and_execute() {
         installed: true,
         configured: true,
         custom: true,
+        chromium_flag_only: false,
     };
 
     let dry = recover_internet(RecoveryOptions {
@@ -633,6 +640,7 @@ fn scanner_distinguishes_google_antigravity_antigravity_ide_and_manager_and_appl
                 config_path: Some(custom_cursor_cfg.clone()),
                 clear_exe: false,
                 clear_config: false,
+                chromium_flag_only: None,
             },
             AppPathOverride {
                 id: "antigravity-ide".to_string(),
@@ -640,6 +648,7 @@ fn scanner_distinguishes_google_antigravity_antigravity_ide_and_manager_and_appl
                 config_path: None,
                 clear_exe: false,
                 clear_config: true,
+                chromium_flag_only: None,
             },
         ],
     );
@@ -664,6 +673,47 @@ fn scanner_distinguishes_google_antigravity_antigravity_ide_and_manager_and_appl
         ide_cleared.config_path, None,
         "clear_config must clear auto-detected config_path"
     );
+}
+
+#[test]
+fn launcher_chromium_flag_only_omits_proxy_env_and_override_applies() {
+    let codex_desktop = AppEntry {
+        id: "codex-desktop".to_string(),
+        display_name: "Codex Desktop".to_string(),
+        family: AppFamily::Codex,
+        exe_path: Some(PathBuf::from(r"C:\Apps\Codex\ChatGPT.exe")),
+        config_path: None,
+        is_cli: false,
+        is_msix: true,
+        installed: true,
+        configured: false,
+        custom: false,
+        chromium_flag_only: false,
+    };
+
+    let overridden = agent_ai_proxy_app_manager::apply_app_overrides(
+        vec![codex_desktop],
+        &[agent_ai_proxy_app_manager::AppPathOverride {
+            id: "codex-desktop".to_string(),
+            exe_path: None,
+            config_path: None,
+            clear_exe: false,
+            clear_config: false,
+            chromium_flag_only: Some(true),
+        }],
+    );
+    assert!(overridden[0].chromium_flag_only);
+
+    let spec = build_launch_spec(&overridden[0], 18080, &[]).unwrap();
+    assert_eq!(
+        spec.args,
+        vec!["--proxy-server=http://127.0.0.1:18080".to_string()]
+    );
+    assert!(!spec.env.contains_key("HTTP_PROXY"));
+    assert!(!spec.env.contains_key("HTTPS_PROXY"));
+    assert!(!spec.env.contains_key("http_proxy"));
+    assert!(!spec.env.contains_key("https_proxy"));
+    assert!(!spec.env.contains_key("NODE_USE_ENV_PROXY"));
 }
 
 #[allow(dead_code)]

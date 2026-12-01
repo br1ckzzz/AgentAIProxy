@@ -112,6 +112,7 @@ fn main() -> ExitCode {
             commands::rollback_app,
             commands::verify_repair_app,
             commands::set_block_updaters,
+            commands::set_app_launch_options,
             // Connection & Routing (Tab 2)
             commands::list_profiles,
             commands::import_profile_uri,
@@ -131,6 +132,12 @@ fn main() -> ExitCode {
             commands::toggle_windows_proxy_env,
             commands::export_browser_extension,
             commands::save_routing_rules,
+            commands::save_bridge_ports,
+            commands::list_subscriptions,
+            commands::add_subscription,
+            commands::refresh_subscription,
+            commands::delete_subscription,
+            commands::ping_all_profiles,
             // DNS (Tab 3)
             commands::list_dns_servers,
             commands::save_custom_dns,
@@ -146,6 +153,8 @@ fn main() -> ExitCode {
             commands::get_logs,
             commands::clear_logs,
             commands::export_redacted_logs,
+            commands::get_traffic_events,
+            commands::clear_traffic_events,
             // Diagnostics (Tab 5)
             commands::run_service_diagnostics,
             commands::run_client_audit,

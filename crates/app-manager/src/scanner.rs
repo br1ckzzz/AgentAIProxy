@@ -69,6 +69,8 @@ pub struct AppPathOverride {
     pub clear_exe: bool,
     #[serde(default)]
     pub clear_config: bool,
+    #[serde(default)]
+    pub chromium_flag_only: Option<bool>,
 }
 
 /// Loads user-defined applications from `custom-apps.json`, returning empty on missing/corrupt data.
@@ -110,6 +112,9 @@ pub fn apply_app_overrides(
             }
             entry.installed = entry.exe_path.as_ref().is_some_and(|p| p.is_file())
                 || entry.config_path.as_ref().is_some_and(|p| p.is_file());
+            if let Some(flag_only) = ov.chromium_flag_only {
+                entry.chromium_flag_only = flag_only;
+            }
         }
     }
     entries
@@ -248,6 +253,7 @@ fn scan_google_antigravity(roots: &ScanRoots) -> AppEntry {
         installed,
         configured,
         custom: false,
+        chromium_flag_only: false,
     }
 }
 
@@ -293,6 +299,7 @@ fn scan_antigravity_ide(roots: &ScanRoots) -> AppEntry {
         installed,
         configured,
         custom: false,
+        chromium_flag_only: false,
     }
 }
 
@@ -333,6 +340,7 @@ fn scan_antigravity_manager(roots: &ScanRoots) -> AppEntry {
         installed,
         configured,
         custom: false,
+        chromium_flag_only: false,
     }
 }
 
@@ -364,6 +372,7 @@ fn scan_cursor(roots: &ScanRoots) -> AppEntry {
         installed,
         configured,
         custom: false,
+        chromium_flag_only: false,
     }
 }
 
@@ -398,6 +407,7 @@ fn scan_vscode(roots: &ScanRoots) -> AppEntry {
         installed,
         configured,
         custom: false,
+        chromium_flag_only: false,
     }
 }
 
@@ -428,6 +438,7 @@ fn scan_windsurf(roots: &ScanRoots) -> AppEntry {
         installed,
         configured,
         custom: false,
+        chromium_flag_only: false,
     }
 }
 
@@ -458,6 +469,7 @@ fn scan_vscodium(roots: &ScanRoots) -> AppEntry {
         installed,
         configured,
         custom: false,
+        chromium_flag_only: false,
     }
 }
 
@@ -523,6 +535,7 @@ fn scan_codex_desktop(roots: &ScanRoots, query_msix: bool) -> AppEntry {
         installed,
         configured,
         custom: false,
+        chromium_flag_only: false,
     }
 }
 
@@ -558,6 +571,7 @@ fn scan_claude_desktop(roots: &ScanRoots) -> AppEntry {
         installed,
         configured,
         custom: false,
+        chromium_flag_only: false,
     }
 }
 
@@ -585,6 +599,7 @@ fn scan_gemini_desktop(roots: &ScanRoots) -> AppEntry {
         installed,
         configured,
         custom: false,
+        chromium_flag_only: false,
     }
 }
 
@@ -610,6 +625,7 @@ fn scan_codex_cli(roots: &ScanRoots) -> AppEntry {
         installed,
         configured,
         custom: false,
+        chromium_flag_only: false,
     }
 }
 
@@ -639,6 +655,7 @@ fn scan_claude_code(roots: &ScanRoots) -> AppEntry {
         installed,
         configured,
         custom: false,
+        chromium_flag_only: false,
     }
 }
 
@@ -664,6 +681,7 @@ fn scan_gemini_cli(roots: &ScanRoots) -> AppEntry {
         installed,
         configured,
         custom: false,
+        chromium_flag_only: false,
     }
 }
 
@@ -691,6 +709,7 @@ fn scan_opencode(roots: &ScanRoots) -> AppEntry {
         installed,
         configured,
         custom: false,
+        chromium_flag_only: false,
     }
 }
 
@@ -728,6 +747,7 @@ fn scan_git(roots: &ScanRoots) -> AppEntry {
         installed,
         configured,
         custom: false,
+        chromium_flag_only: false,
     }
 }
 
@@ -831,6 +851,7 @@ pub fn parse_jetbrains_product_info(
         installed: true,
         configured,
         custom: false,
+        chromium_flag_only: false,
     })
 }
 

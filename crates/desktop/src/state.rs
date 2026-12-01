@@ -28,14 +28,15 @@ use agent_ai_proxy_app_manager::{
 };
 use agent_ai_proxy_core::{
     AiService, AppConfig, AppPaths, ConfigStore, DnsRoutingScope, DnsServerConfig, DpiStrategy,
-    LogEntry, LogLevel, LogRingBuffer, ProfileKind, ProxyProfile, RoutingConfig, SecretStore,
-    SidecarKind, SocksVersion, ThemeMode, XrayProtocol, pinned_artifacts, redact_secrets,
-    verify_file_sha256,
+    LogEntry, LogLevel, LogRingBuffer, ProfileKind, ProfileSubscription, ProxyProfile,
+    RoutingConfig, SecretStore, SidecarKind, SocksVersion, ThemeMode, XrayProtocol,
+    pinned_artifacts, redact_secrets, verify_file_sha256,
 };
 use agent_ai_proxy_dns_engine::{
     DnsBenchRow, DomainDnsRouter, parse_mobileconfig, run_dns_benchmark, windows_dns,
 };
 use agent_ai_proxy_elevated_helper::{ElevatedClient, HelperRequest, HelperResponse};
+use agent_ai_proxy_net_engine::TrafficEvent;
 use agent_ai_proxy_net_engine::autoroute::{
     AutoRouteAttempt, AutoRouteProgress, AutoRouteRequest, AutoRouteResult, AutoRouter, RouteTier,
 };
@@ -54,16 +55,21 @@ use agent_ai_proxy_net_engine::probe::{
 use agent_ai_proxy_net_engine::upstream::{ProxyCredentials, UpstreamTarget};
 use agent_ai_proxy_net_engine::xray_supervisor::XraySupervisor;
 use agent_ai_proxy_net_engine::xray_uri::parse_share_uri;
+use base64::Engine as _;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
+use tokio::task::JoinSet;
 
 use crate::{DesktopError, Result};
 
 const DEFAULT_BRIDGE_PORT: u16 = 18080;
-const DEFAULT_SOCKS_PORT: u16 = 10808;
+const DEFAULT_SOCKS_PORT: u16 = 18081;
+const MAX_SUBSCRIPTION_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SUBSCRIPTION_NODES: usize = 200;
+const SUBSCRIPTION_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const LOG_RING_CAPACITY: usize = 2000;
 const AUTO_ROUTE_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const DPI_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -82,6 +88,7 @@ pub const EVENT_TUNNEL_SCAN_PROGRESS: &str = "tunnel-scan-progress";
 pub const EVENT_DNS_BENCH_PROGRESS: &str = "dns-bench-progress";
 pub const EVENT_ROUTE_STATE_CHANGED: &str = "route-state-changed";
 pub const EVENT_UPDATE_STATUS: &str = "update-status";
+pub const EVENT_TRAFFIC_EVENT: &str = "traffic-event";
 
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -209,6 +216,37 @@ pub struct AppStateSnapshot {
     pub wintun_allowed_exes: Option<Vec<String>>,
     pub sidecars: Vec<SidecarStatus>,
     pub latest_update: Option<UpdateStatus>,
+    pub preferred_bridge_port: Option<u16>,
+    pub preferred_socks_port: Option<u16>,
+}
+
+/// Secret-free subscription metadata returned to the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionView {
+    pub id: String,
+    pub name: String,
+    pub url_preview: String,
+    pub enabled: bool,
+    pub last_updated_unix: Option<u64>,
+    pub last_node_count: usize,
+    pub last_error: Option<String>,
+}
+
+/// Result of adding or refreshing a remote proxy subscription.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionRefreshResult {
+    pub subscription: SubscriptionView,
+    pub imported_count: usize,
+    pub skipped_count: usize,
+}
+
+/// Result of a parallel TCP reachability check for a saved profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfilePingResult {
+    pub profile_id: String,
+    pub ok: bool,
+    pub latency_ms: Option<u32>,
+    pub detail: String,
 }
 
 /// Input payload for creating or updating a proxy profile from the UI.
@@ -442,31 +480,18 @@ impl AppCoordinator {
             )
             .await?
         } else {
-            match LocalProxyBridge::start(
-                DEFAULT_BRIDGE_PORT,
-                Some(DEFAULT_SOCKS_PORT),
-                initial_upstream.clone(),
+            let pref_http = cfg.preferred_bridge_port.unwrap_or(DEFAULT_BRIDGE_PORT);
+            let pref_socks = cfg.preferred_socks_port.unwrap_or(DEFAULT_SOCKS_PORT);
+            LocalProxyBridge::start_with_fallback(
+                pref_http,
+                Some(pref_socks),
+                initial_upstream,
                 Arc::clone(&routing),
-                initial_dpi.clone(),
+                initial_dpi,
                 Some(Arc::clone(&dns_lookup)),
                 Some(Arc::clone(&logger)),
             )
-            .await
-            {
-                Ok(b) => b,
-                Err(_) => {
-                    LocalProxyBridge::start(
-                        0,
-                        Some(0),
-                        initial_upstream,
-                        Arc::clone(&routing),
-                        initial_dpi,
-                        Some(Arc::clone(&dns_lookup)),
-                        Some(Arc::clone(&logger)),
-                    )
-                    .await?
-                }
-            }
+            .await?
         };
 
         let (windows_pac_enabled, windows_proxy_env_enabled) = if is_test {
@@ -509,17 +534,43 @@ impl AppCoordinator {
         };
 
         if let Some(handle) = coord.current_app_handle() {
-            coord.spawn_log_forwarder(handle, log_stop_rx);
+            coord.spawn_log_forwarder(handle.clone(), log_stop_rx.clone());
+            coord.spawn_traffic_forwarder(handle, log_stop_rx);
         }
 
         Ok(coord)
     }
 
-    /// Attaches a Tauri `AppHandle` after builder setup and starts forwarding live log events.
+    /// Attaches a Tauri `AppHandle` after builder setup and starts forwarding live log & traffic events.
     pub fn attach_app_handle(&self, handle: AppHandle) {
         *self.app_handle.write().unwrap_or_else(|p| p.into_inner()) = Some(handle.clone());
         let rx = self.log_forward_stop.subscribe();
-        self.spawn_log_forwarder(handle, rx);
+        self.spawn_log_forwarder(handle.clone(), rx.clone());
+        self.spawn_traffic_forwarder(handle, rx);
+    }
+
+    fn spawn_traffic_forwarder(&self, handle: AppHandle, mut stop_rx: watch::Receiver<bool>) {
+        let mut traffic_rx = self.bridge.subscribe_traffic();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    ev = traffic_rx.recv() => {
+                        match ev {
+                            Ok(item) => {
+                                let _ = handle.emit(EVENT_TRAFFIC_EVENT, &item);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
     }
 
     fn spawn_log_forwarder(&self, handle: AppHandle, mut stop_rx: watch::Receiver<bool>) {
@@ -577,6 +628,9 @@ impl AppCoordinator {
     fn emit_route_state(&self) {
         let snap = self.route_state_snapshot();
         self.emit_event(EVENT_ROUTE_STATE_CHANGED, &snap);
+        if let Some(handle) = self.current_app_handle() {
+            crate::tray::refresh_tray(&handle, &snap, &self.list_profiles());
+        }
     }
 
     fn persist_config(&self, cfg: &AppConfig) -> Result<()> {
@@ -676,7 +730,55 @@ impl AppCoordinator {
             wintun_allowed_exes: cfg.wintun_allowed_exes,
             sidecars,
             latest_update,
+            preferred_bridge_port: cfg.preferred_bridge_port,
+            preferred_socks_port: cfg.preferred_socks_port,
         }
+    }
+
+    pub async fn save_bridge_ports(
+        &self,
+        bridge_port: Option<u16>,
+        socks_port: Option<u16>,
+    ) -> Result<AppStateSnapshot> {
+        if let Some(p) = bridge_port
+            && p < 1024
+        {
+            return Err(DesktopError::InvalidInput(
+                "HTTP bridge port must be between 1024 and 65535".to_string(),
+            ));
+        }
+        if let Some(p) = socks_port
+            && p < 1024
+        {
+            return Err(DesktopError::InvalidInput(
+                "SOCKS5 bridge port must be between 1024 and 65535".to_string(),
+            ));
+        }
+        let eff_http = bridge_port.unwrap_or(DEFAULT_BRIDGE_PORT);
+        let eff_socks = socks_port.unwrap_or(DEFAULT_SOCKS_PORT);
+        if eff_http == eff_socks {
+            return Err(DesktopError::InvalidInput(format!(
+                "HTTP and SOCKS5 bridge ports must differ (both resolved to {eff_http})"
+            )));
+        }
+
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.preferred_bridge_port = bridge_port;
+            cfg.preferred_socks_port = socks_port;
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        self.logger.push(
+            LogLevel::Info,
+            "Routing",
+            format!(
+                "Saved preferred bridge ports HTTP={} SOCKS5={} (takes effect on restart)",
+                bridge_port.map_or_else(|| "auto (18080)".to_string(), |p| p.to_string()),
+                socks_port.map_or_else(|| "auto (18081)".to_string(), |p| p.to_string())
+            ),
+        );
+        Ok(self.get_app_state().await)
     }
 
     /// Test-only helper to seed cached authoritative release metadata without network calls.
@@ -1548,12 +1650,18 @@ impl AppCoordinator {
             return self.resolve_app_entry(&clean_id).await;
         }
 
+        let existing_flag_only = overrides
+            .iter()
+            .find(|o| o.id.eq_ignore_ascii_case(&clean_id))
+            .and_then(|o| o.chromium_flag_only);
+
         let new_override = AppPathOverride {
             id: current.id.clone(),
             clear_exe: exe.is_none(),
             clear_config: cfg.is_none(),
             exe_path: exe,
             config_path: cfg,
+            chromium_flag_only: existing_flag_only,
         };
         if let Some(slot) = overrides
             .iter_mut()
@@ -1615,6 +1723,7 @@ impl AppCoordinator {
                 .join("manifest.json")
                 .is_file(),
             custom: true,
+            chromium_flag_only: false,
         };
 
         let mut list = self.list_custom_apps();
@@ -1775,6 +1884,42 @@ impl AppCoordinator {
         Ok(enabled)
     }
 
+    pub async fn set_app_launch_options(
+        &self,
+        app_id: &str,
+        chromium_flag_only: bool,
+    ) -> Result<AppEntry> {
+        let clean_id = validate_app_id(app_id)?;
+        let current = self.resolve_app_entry(clean_id).await?;
+        let mut overrides = self.list_app_overrides();
+        if let Some(slot) = overrides
+            .iter_mut()
+            .find(|o| o.id.eq_ignore_ascii_case(clean_id))
+        {
+            slot.chromium_flag_only = Some(chromium_flag_only);
+        } else {
+            overrides.push(AppPathOverride {
+                id: current.id.clone(),
+                exe_path: None,
+                config_path: None,
+                clear_exe: false,
+                clear_config: false,
+                chromium_flag_only: Some(chromium_flag_only),
+            });
+        }
+        self.save_app_overrides(&overrides)?;
+        let updated = self.resolve_app_entry(clean_id).await?;
+        self.logger.push(
+            LogLevel::Info,
+            "Apps",
+            format!(
+                "Set launch option chromium_flag_only={chromium_flag_only} for `{}`",
+                updated.display_name
+            ),
+        );
+        Ok(updated)
+    }
+
     // -------------------------------------------------------------------------
     // Connection & Routing (Tab 2)
     // -------------------------------------------------------------------------
@@ -1795,6 +1940,28 @@ impl AppCoordinator {
 
     pub async fn import_uri(&self, uri: &str) -> Result<String> {
         let trimmed = uri.trim();
+        let profile = self.build_profile_from_uri(trimmed, None)?;
+        let id = profile.id.clone();
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.profiles.push(profile);
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        self.emit_route_state();
+        self.logger.push(
+            LogLevel::Info,
+            "Profiles",
+            format!("Imported profile `{id}` ({})", redact_secrets(trimmed)),
+        );
+        Ok(id)
+    }
+
+    fn build_profile_from_uri(
+        &self,
+        trimmed: &str,
+        subscription_id: Option<&str>,
+    ) -> Result<ProxyProfile> {
         if trimmed.is_empty() {
             return Err(DesktopError::InvalidInput(
                 "profile URI must not be empty".to_string(),
@@ -1802,6 +1969,7 @@ impl AppCoordinator {
         }
 
         let lower = trimmed.to_ascii_lowercase();
+        let sub_id = subscription_id.map(str::to_string);
         let profile = if lower.starts_with("vless://")
             || lower.starts_with("vmess://")
             || lower.starts_with("trojan://")
@@ -1832,6 +2000,7 @@ impl AppCoordinator {
                 enabled: true,
                 last_latency_ms: None,
                 last_country: None,
+                subscription_id: sub_id,
             }
         } else {
             let (without_frag, remark) = match trimmed.split_once('#') {
@@ -1919,22 +2088,11 @@ impl AppCoordinator {
                 enabled: true,
                 last_latency_ms: None,
                 last_country: None,
+                subscription_id: sub_id,
             }
         };
 
-        let id = profile.id.clone();
-        let updated = {
-            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
-            cfg.profiles.push(profile);
-            cfg.clone()
-        };
-        self.persist_config(&updated)?;
-        self.logger.push(
-            LogLevel::Info,
-            "Profiles",
-            format!("Imported profile `{id}` ({})", redact_secrets(trimmed)),
-        );
-        Ok(id)
+        Ok(profile)
     }
 
     pub async fn save_profile(&self, input: SaveProfileInput) -> Result<ProxyProfileView> {
@@ -2083,6 +2241,9 @@ impl AppCoordinator {
             last_country: existing_profile
                 .as_ref()
                 .and_then(|p| p.last_country.clone()),
+            subscription_id: existing_profile
+                .as_ref()
+                .and_then(|p| p.subscription_id.clone()),
         };
 
         let updated_cfg = {
@@ -2095,6 +2256,7 @@ impl AppCoordinator {
             cfg.clone()
         };
         self.persist_config(&updated_cfg)?;
+        self.emit_route_state();
         let is_active = self
             .flags
             .read()
@@ -2157,8 +2319,428 @@ impl AppCoordinator {
                 flags.exit_country = None;
             }
             self.emit_route_state();
+        } else {
+            self.emit_route_state();
         }
         Ok(true)
+    }
+
+    pub fn list_subscriptions(&self) -> Vec<SubscriptionView> {
+        let cfg = self.snapshot_config();
+        cfg.subscriptions
+            .iter()
+            .map(|sub| self.subscription_to_view(sub))
+            .collect()
+    }
+
+    fn subscription_to_view(&self, sub: &ProfileSubscription) -> SubscriptionView {
+        let url_preview = self
+            .secrets
+            .get(&sub.url_secret_ref)
+            .ok()
+            .flatten()
+            .map(|raw| redact_secrets(&raw))
+            .unwrap_or_else(|| "[encrypted]".to_string());
+        SubscriptionView {
+            id: sub.id.clone(),
+            name: sub.name.clone(),
+            url_preview,
+            enabled: sub.enabled,
+            last_updated_unix: sub.last_updated_unix,
+            last_node_count: sub.last_node_count,
+            last_error: sub.last_error.clone(),
+        }
+    }
+
+    fn validate_subscription_url(&self, raw: &str) -> Result<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "subscription URL must not be empty".to_string(),
+            ));
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let allowed_test_http = self.is_test
+            && (lower.starts_with("http://127.0.0.1:")
+                || lower.starts_with("http://127.0.0.1/")
+                || lower.starts_with("http://localhost:")
+                || lower.starts_with("http://localhost/"));
+        if !lower.starts_with("https://") && !allowed_test_http {
+            return Err(DesktopError::InvalidInput(
+                "subscription URL must use https://".to_string(),
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    pub async fn add_subscription(
+        &self,
+        name: &str,
+        url: &str,
+    ) -> Result<SubscriptionRefreshResult> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "subscription name must not be empty".to_string(),
+            ));
+        }
+        let validated_url = self.validate_subscription_url(url)?;
+        let id = generate_profile_id("sub", clean_name);
+        let url_secret_ref = format!("sub:{id}:url");
+        self.secrets.put(&url_secret_ref, &validated_url)?;
+
+        let sub = ProfileSubscription {
+            id: id.clone(),
+            name: clean_name.to_string(),
+            url_secret_ref,
+            enabled: true,
+            last_updated_unix: None,
+            last_node_count: 0,
+            last_error: None,
+        };
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.subscriptions.push(sub);
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+
+        match self.refresh_subscription(&id).await {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                // Clean up freshly created subscription if initial fetch failed before importing anything.
+                let _ = self.delete_subscription(&id, true).await;
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn refresh_subscription(
+        &self,
+        subscription_id: &str,
+    ) -> Result<SubscriptionRefreshResult> {
+        let sub_id = subscription_id.trim();
+        let sub = self
+            .snapshot_config()
+            .subscriptions
+            .into_iter()
+            .find(|s| s.id == sub_id)
+            .ok_or_else(|| DesktopError::NotFound(format!("subscription `{sub_id}` not found")))?;
+
+        let raw_url = self
+            .secrets
+            .get(&sub.url_secret_ref)?
+            .ok_or_else(|| DesktopError::NotFound("subscription URL secret missing".to_string()))?;
+        let validated_url = self.validate_subscription_url(&raw_url)?;
+        let now_unix = unix_millis_u64() / 1000;
+
+        let body = match self.fetch_subscription_body(&validated_url).await {
+            Ok(text) => text,
+            Err(err) => {
+                let redacted = redact_secrets(&err.to_string());
+                let updated = {
+                    let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+                    if let Some(slot) = cfg.subscriptions.iter_mut().find(|s| s.id == sub_id) {
+                        slot.last_updated_unix = Some(now_unix);
+                        slot.last_error = Some(redacted.clone());
+                    }
+                    cfg.clone()
+                };
+                let _ = self.persist_config(&updated);
+                return Err(err);
+            }
+        };
+
+        let lines = parse_subscription_uris(&body);
+        let mut new_profiles = Vec::new();
+        let mut skipped_count = 0usize;
+        for line in lines {
+            if new_profiles.len() >= MAX_SUBSCRIPTION_NODES {
+                skipped_count += 1;
+                continue;
+            }
+            match self.build_profile_from_uri(&line, Some(sub_id)) {
+                Ok(p) => new_profiles.push(p),
+                Err(_) => skipped_count += 1,
+            }
+        }
+
+        if new_profiles.is_empty() {
+            let msg = "subscription returned zero supported proxy URIs".to_string();
+            let updated = {
+                let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+                if let Some(slot) = cfg.subscriptions.iter_mut().find(|s| s.id == sub_id) {
+                    slot.last_updated_unix = Some(now_unix);
+                    slot.last_error = Some(msg.clone());
+                }
+                cfg.clone()
+            };
+            let _ = self.persist_config(&updated);
+            return Err(DesktopError::InvalidInput(msg));
+        }
+
+        let imported_count = new_profiles.len();
+        let mut removed_profiles = Vec::new();
+        let (updated_sub, updated_cfg, reset_active_to_direct) = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            let mut kept = Vec::with_capacity(cfg.profiles.len());
+            for p in cfg.profiles.drain(..) {
+                if p.subscription_id.as_deref() == Some(sub_id) {
+                    removed_profiles.push(p);
+                } else {
+                    kept.push(p);
+                }
+            }
+            cfg.profiles = kept;
+            cfg.profiles.extend(new_profiles);
+
+            let reset_active = cfg.active_profile_id.as_deref().is_some_and(|aid| {
+                !matches!(aid, "public-pool" | "smart-dns-only" | "direct")
+                    && removed_profiles.iter().any(|r| r.id == aid)
+            });
+            if reset_active {
+                cfg.active_profile_id = Some("direct".to_string());
+            }
+
+            let mut sub_out = None;
+            if let Some(slot) = cfg.subscriptions.iter_mut().find(|s| s.id == sub_id) {
+                slot.last_updated_unix = Some(now_unix);
+                slot.last_node_count = imported_count;
+                slot.last_error = None;
+                sub_out = Some(slot.clone());
+            }
+            (sub_out.unwrap_or(sub), cfg.clone(), reset_active)
+        };
+
+        for old in &removed_profiles {
+            if let Some(sref) = profile_secret_ref(&old.kind) {
+                let _ = self.secrets.delete(sref);
+            }
+        }
+        self.persist_config(&updated_cfg)?;
+
+        if reset_active_to_direct {
+            self.stop_xray_sidecar().await;
+            self.bridge.swap_upstream(UpstreamTarget::Direct);
+            self.bridge.swap_dpi(updated_cfg.dpi_strategy.clone());
+            {
+                let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+                flags.effective_active_profile_id = fallback_direct_id(&updated_cfg);
+                flags.target_label = "direct".to_string();
+                flags.exit_ip = None;
+                flags.exit_country = None;
+                flags.last_latency_ms = None;
+            }
+        }
+        self.emit_route_state();
+        self.logger.push(
+            LogLevel::Info,
+            "Profiles",
+            format!(
+                "Refreshed subscription `{}` ({imported_count} nodes imported, {skipped_count} skipped)",
+                updated_sub.name
+            ),
+        );
+
+        Ok(SubscriptionRefreshResult {
+            subscription: self.subscription_to_view(&updated_sub),
+            imported_count,
+            skipped_count,
+        })
+    }
+
+    pub async fn delete_subscription(
+        &self,
+        subscription_id: &str,
+        remove_profiles: bool,
+    ) -> Result<bool> {
+        let sub_id = subscription_id.trim();
+        let mut removed_profiles = Vec::new();
+        let (removed_sub, updated_cfg, reset_active_to_direct) = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            let Some(pos) = cfg.subscriptions.iter().position(|s| s.id == sub_id) else {
+                return Ok(false);
+            };
+            let sub = cfg.subscriptions.remove(pos);
+            let mut reset_active = false;
+            if remove_profiles {
+                let prev_active_id = cfg.active_profile_id.clone();
+                let mut kept = Vec::with_capacity(cfg.profiles.len());
+                for p in cfg.profiles.drain(..) {
+                    if p.subscription_id.as_deref() == Some(sub_id) {
+                        if prev_active_id.as_deref() == Some(p.id.as_str()) {
+                            reset_active = true;
+                        }
+                        removed_profiles.push(p);
+                    } else {
+                        kept.push(p);
+                    }
+                }
+                cfg.profiles = kept;
+                if reset_active {
+                    cfg.active_profile_id = Some("direct".to_string());
+                }
+            } else {
+                for p in &mut cfg.profiles {
+                    if p.subscription_id.as_deref() == Some(sub_id) {
+                        p.subscription_id = None;
+                    }
+                }
+            }
+            (sub, cfg.clone(), reset_active)
+        };
+
+        let _ = self.secrets.delete(&removed_sub.url_secret_ref);
+        for old in &removed_profiles {
+            if let Some(sref) = profile_secret_ref(&old.kind) {
+                let _ = self.secrets.delete(sref);
+            }
+        }
+        self.persist_config(&updated_cfg)?;
+
+        if reset_active_to_direct {
+            self.stop_xray_sidecar().await;
+            self.bridge.swap_upstream(UpstreamTarget::Direct);
+            self.bridge.swap_dpi(updated_cfg.dpi_strategy.clone());
+            {
+                let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+                flags.effective_active_profile_id = fallback_direct_id(&updated_cfg);
+                flags.target_label = "direct".to_string();
+                flags.exit_ip = None;
+                flags.exit_country = None;
+                flags.last_latency_ms = None;
+            }
+        }
+        self.emit_route_state();
+        Ok(true)
+    }
+
+    async fn fetch_subscription_body(&self, url: &str) -> Result<String> {
+        let build_client =
+            |proxy_port: Option<u16>| -> std::result::Result<reqwest::Client, reqwest::Error> {
+                let mut builder = reqwest::Client::builder()
+                    .timeout(SUBSCRIPTION_FETCH_TIMEOUT)
+                    .redirect(reqwest::redirect::Policy::limited(5))
+                    .user_agent("AgentAIProxy/0.3.0");
+                if let Some(port) = proxy_port
+                    && let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
+                {
+                    builder = builder.proxy(proxy);
+                }
+                builder.build()
+            };
+
+        let direct_client = build_client(None)
+            .map_err(|e| DesktopError::InvalidInput(format!("HTTP client init failed: {e}")))?;
+        let resp = match direct_client.get(url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            direct_res => {
+                if self.is_test {
+                    match direct_res {
+                        Ok(r) => {
+                            return Err(DesktopError::InvalidInput(format!(
+                                "subscription HTTP {}",
+                                r.status()
+                            )));
+                        }
+                        Err(e) => {
+                            return Err(DesktopError::InvalidInput(format!(
+                                "subscription fetch failed: {e}"
+                            )));
+                        }
+                    }
+                }
+                let proxied = build_client(Some(self.bridge.bound_port()))
+                    .map_err(|e| DesktopError::InvalidInput(format!("proxy client error: {e}")))?;
+                let r2 = proxied.get(url).send().await.map_err(|e| {
+                    DesktopError::InvalidInput(format!("subscription fetch failed: {e}"))
+                })?;
+                if !r2.status().is_success() {
+                    return Err(DesktopError::InvalidInput(format!(
+                        "subscription HTTP {}",
+                        r2.status()
+                    )));
+                }
+                r2
+            }
+        };
+
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| DesktopError::InvalidInput(format!("failed reading subscription: {e}")))?;
+        if bytes.len() > MAX_SUBSCRIPTION_BYTES {
+            return Err(DesktopError::InvalidInput(format!(
+                "subscription exceeds {} bytes limit",
+                MAX_SUBSCRIPTION_BYTES
+            )));
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    pub async fn ping_all_profiles(&self) -> Result<Vec<ProfilePingResult>> {
+        let cfg = self.snapshot_config();
+        let targets: Vec<(String, String, u16)> = cfg
+            .profiles
+            .iter()
+            .filter(|p| p.enabled)
+            .filter_map(|p| {
+                profile_remote_endpoint(&p.kind).map(|(host, port)| (p.id.clone(), host, port))
+            })
+            .collect();
+
+        let sem = Arc::new(Semaphore::new(12));
+        let mut join_set = JoinSet::new();
+        let is_test = self.is_test;
+
+        for (id, host, port) in targets {
+            let permit_sem = Arc::clone(&sem);
+            join_set.spawn(async move {
+                let _permit = permit_sem.acquire_owned().await;
+                if is_test && !is_loopback_host(&host) {
+                    return ProfilePingResult {
+                        profile_id: id,
+                        ok: false,
+                        latency_ms: None,
+                        detail: "Offline test mode".to_string(),
+                    };
+                }
+                match probe_tcp_endpoint(&host, port, Duration::from_millis(2500)).await {
+                    Ok(ms) => ProfilePingResult {
+                        profile_id: id,
+                        ok: true,
+                        latency_ms: Some(ms),
+                        detail: format!("{ms} мс"),
+                    },
+                    Err(err) => ProfilePingResult {
+                        profile_id: id,
+                        ok: false,
+                        latency_ms: None,
+                        detail: err,
+                    },
+                }
+            });
+        }
+
+        let mut results = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(item) = joined {
+                results.push(item);
+            }
+        }
+
+        let updated_cfg = {
+            let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
+            for item in &results {
+                if let Some(p) = c.profiles.iter_mut().find(|p| p.id == item.profile_id) {
+                    p.last_latency_ms = item.latency_ms;
+                }
+            }
+            c.clone()
+        };
+        self.persist_config(&updated_cfg)?;
+        self.emit_route_state();
+        Ok(results)
     }
 
     pub async fn activate_profile(&self, profile_id: &str) -> Result<RouteStateSnapshot> {
@@ -3589,6 +4171,15 @@ impl AppCoordinator {
         self.logger.clear();
     }
 
+    pub fn get_traffic_events(&self) -> Vec<TrafficEvent> {
+        self.bridge.recent_traffic()
+    }
+
+    pub fn clear_traffic_events(&self) -> bool {
+        self.bridge.clear_traffic();
+        true
+    }
+
     pub fn export_redacted_logs(&self, dest_path: Option<PathBuf>) -> Result<String> {
         let entries = self.logger.snapshot();
         let mut text = String::new();
@@ -4827,4 +5418,41 @@ fn unix_millis_u64() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+fn parse_subscription_uris(body: &str) -> Vec<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let has_scheme = trimmed.lines().any(|line| {
+        let l = line.trim().to_ascii_lowercase();
+        l.starts_with("vless://")
+            || l.starts_with("vmess://")
+            || l.starts_with("trojan://")
+            || l.starts_with("ss://")
+            || l.starts_with("socks")
+            || l.starts_with("http://")
+            || l.starts_with("https://")
+    });
+    let decoded = if has_scheme {
+        None
+    } else {
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        let unpadded = compact
+            .replace('-', "+")
+            .replace('_', "/")
+            .trim_end_matches('=')
+            .to_string();
+        base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(unpadded)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+    };
+    let text = decoded.as_deref().unwrap_or(trimmed);
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && line.contains("://"))
+        .map(str::to_string)
+        .collect()
 }

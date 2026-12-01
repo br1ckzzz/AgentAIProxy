@@ -1,14 +1,18 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agent_ai_proxy_core::{DpiStrategy, LogLevel, LogRingBuffer, RouteAction, RoutingConfig};
+use agent_ai_proxy_core::{
+    DpiStrategy, LogLevel, LogRingBuffer, RouteAction, RoutingConfig, redact_secrets,
+};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 use crate::pac::generate_pac;
 use crate::upstream::{BoxedStream, PrefixedStream, UpstreamTarget, dial_upstream};
@@ -17,6 +21,22 @@ use crate::{NetError, Result};
 const MAX_HTTP_REQ_HEADER_BYTES: usize = 64 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_TRAFFIC_RING: usize = 200;
+const TRAFFIC_BROADCAST_CAP: usize = 256;
+
+/// Live connection routing event recorded by `LocalProxyBridge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficEvent {
+    pub id: u64,
+    pub timestamp_ms: u64,
+    pub protocol: String,
+    pub host: String,
+    pub port: u16,
+    pub action: RouteAction,
+    pub ok: bool,
+    pub latency_ms: u32,
+    pub detail: Option<String>,
+}
 
 /// Optional async domain resolver (used for Smart DNS routing).
 pub trait AsyncDomainLookup: Send + Sync {
@@ -35,6 +55,9 @@ struct BridgeState {
     dns_lookup: Option<Arc<dyn AsyncDomainLookup>>,
     logger: Option<Arc<LogRingBuffer>>,
     active: AtomicUsize,
+    traffic: Mutex<VecDeque<TrafficEvent>>,
+    traffic_tx: broadcast::Sender<TrafficEvent>,
+    traffic_seq: AtomicU64,
 }
 
 impl BridgeState {
@@ -42,6 +65,44 @@ impl BridgeState {
         if let Some(logger) = &self.logger {
             logger.push(level, "Proxy", message);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_traffic(
+        &self,
+        protocol: &str,
+        host: &str,
+        port: u16,
+        action: RouteAction,
+        ok: bool,
+        latency_ms: u32,
+        detail: Option<String>,
+    ) {
+        let id = self.traffic_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let event = TrafficEvent {
+            id,
+            timestamp_ms,
+            protocol: protocol.to_string(),
+            host: host.to_string(),
+            port,
+            action,
+            ok,
+            latency_ms,
+            detail: detail.map(|d| redact_secrets(&d)),
+        };
+
+        {
+            let mut ring = self.traffic.lock().unwrap_or_else(|p| p.into_inner());
+            if ring.len() >= MAX_TRAFFIC_RING {
+                let _ = ring.pop_front();
+            }
+            ring.push_back(event.clone());
+        }
+        let _ = self.traffic_tx.send(event);
     }
 
     fn current_upstream(&self) -> UpstreamTarget {
@@ -104,16 +165,66 @@ impl LocalProxyBridge {
         // Strictly bind to 127.0.0.1 ONLY; never 0.0.0.0.
         let http_listener =
             TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, bind_port))).await?;
-        let bound_port = http_listener.local_addr()?.port();
 
         let socks_listener = match socks_port {
             Some(sp) => Some(TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, sp))).await?),
             None => None,
         };
+        Self::start_from_listeners(
+            http_listener,
+            socks_listener,
+            upstream,
+            routing,
+            dpi,
+            dns_lookup,
+            logger,
+        )
+    }
+
+    /// Starts the local bridge trying `preferred_http` (+1..=+9 fallback ports) and independently
+    /// binding SOCKS5 (`preferred_socks` +1..=+9 fallback ports, skipping `bound_http_port`).
+    /// Falls back to an ephemeral port only if every port in the preferred window is busy.
+    pub async fn start_with_fallback(
+        preferred_http: u16,
+        preferred_socks: Option<u16>,
+        upstream: UpstreamTarget,
+        routing: Arc<RwLock<RoutingConfig>>,
+        dpi: DpiStrategy,
+        dns_lookup: Option<Arc<dyn AsyncDomainLookup>>,
+        logger: Option<Arc<LogRingBuffer>>,
+    ) -> Result<Self> {
+        let http_listener = bind_localhost_with_fallback(preferred_http, None).await?;
+        let bound_http = http_listener.local_addr()?.port();
+        let socks_listener = match preferred_socks {
+            Some(sp) => Some(bind_localhost_with_fallback(sp, Some(bound_http)).await?),
+            None => None,
+        };
+        Self::start_from_listeners(
+            http_listener,
+            socks_listener,
+            upstream,
+            routing,
+            dpi,
+            dns_lookup,
+            logger,
+        )
+    }
+
+    fn start_from_listeners(
+        http_listener: TcpListener,
+        socks_listener: Option<TcpListener>,
+        upstream: UpstreamTarget,
+        routing: Arc<RwLock<RoutingConfig>>,
+        dpi: DpiStrategy,
+        dns_lookup: Option<Arc<dyn AsyncDomainLookup>>,
+        logger: Option<Arc<LogRingBuffer>>,
+    ) -> Result<Self> {
+        let bound_port = http_listener.local_addr()?.port();
         let actual_socks_port = match &socks_listener {
             Some(l) => Some(l.local_addr()?.port()),
             None => None,
         };
+        let (traffic_tx, _) = broadcast::channel(TRAFFIC_BROADCAST_CAP);
 
         let state = Arc::new(BridgeState {
             bound_port,
@@ -124,6 +235,9 @@ impl LocalProxyBridge {
             dns_lookup,
             logger,
             active: AtomicUsize::new(0),
+            traffic: Mutex::new(VecDeque::with_capacity(MAX_TRAFFIC_RING)),
+            traffic_tx,
+            traffic_seq: AtomicU64::new(0),
         });
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -144,6 +258,28 @@ impl LocalProxyBridge {
         );
 
         Ok(Self { state, shutdown_tx })
+    }
+
+    pub fn recent_traffic(&self) -> Vec<TrafficEvent> {
+        self.state
+            .traffic
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn clear_traffic(&self) {
+        self.state
+            .traffic
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    pub fn subscribe_traffic(&self) -> broadcast::Receiver<TrafficEvent> {
+        self.state.traffic_tx.subscribe()
     }
 
     pub fn bound_port(&self) -> u16 {
@@ -313,16 +449,42 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
                 LogLevel::Info,
                 format!("Blocked updater host {dest_host}:{dest_port}"),
             );
+            state.record_traffic(
+                "CONNECT",
+                &dest_host,
+                dest_port,
+                action,
+                false,
+                0,
+                Some("Blocked updater".to_string()),
+            );
             send_http_error(&mut client, 403, "Forbidden").await;
             return Ok(());
         }
 
+        let dial_start = Instant::now();
         let mut upstream = match dial_for_action(state, action, &dest_host, dest_port).await {
-            Ok(s) => s,
+            Ok(s) => {
+                let elapsed = u32::try_from(dial_start.elapsed().as_millis()).unwrap_or(u32::MAX);
+                state.record_traffic(
+                    "CONNECT", &dest_host, dest_port, action, true, elapsed, None,
+                );
+                s
+            }
             Err(err) => {
+                let elapsed = u32::try_from(dial_start.elapsed().as_millis()).unwrap_or(u32::MAX);
                 state.log(
                     LogLevel::Warn,
                     format!("CONNECT dial failed for {dest_host}:{dest_port}: {err}"),
+                );
+                state.record_traffic(
+                    "CONNECT",
+                    &dest_host,
+                    dest_port,
+                    action,
+                    false,
+                    elapsed,
+                    Some(err.to_string()),
                 );
                 send_http_error(&mut client, 502, "Bad Gateway").await;
                 return Ok(());
@@ -353,16 +515,40 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
             LogLevel::Info,
             format!("Blocked updater HTTP request {dest_host}:{dest_port}"),
         );
+        state.record_traffic(
+            "HTTP",
+            &dest_host,
+            dest_port,
+            action,
+            false,
+            0,
+            Some("Blocked updater".to_string()),
+        );
         send_http_error(&mut client, 403, "Forbidden").await;
         return Ok(());
     }
 
+    let dial_start = Instant::now();
     let mut upstream = match dial_for_action(state, action, &dest_host, dest_port).await {
-        Ok(s) => s,
+        Ok(s) => {
+            let elapsed = u32::try_from(dial_start.elapsed().as_millis()).unwrap_or(u32::MAX);
+            state.record_traffic("HTTP", &dest_host, dest_port, action, true, elapsed, None);
+            s
+        }
         Err(err) => {
+            let elapsed = u32::try_from(dial_start.elapsed().as_millis()).unwrap_or(u32::MAX);
             state.log(
                 LogLevel::Warn,
                 format!("HTTP dial failed for {dest_host}:{dest_port}: {err}"),
+            );
+            state.record_traffic(
+                "HTTP",
+                &dest_host,
+                dest_port,
+                action,
+                false,
+                elapsed,
+                Some(err.to_string()),
             );
             send_http_error(&mut client, 502, "Bad Gateway").await;
             return Ok(());
@@ -465,18 +651,42 @@ async fn handle_socks5_client(mut client: TcpStream, state: &BridgeState) -> Res
             LogLevel::Info,
             format!("Blocked updater SOCKS5 target {dest_host}:{dest_port}"),
         );
+        state.record_traffic(
+            "SOCKS5",
+            &dest_host,
+            dest_port,
+            action,
+            false,
+            0,
+            Some("Blocked updater".to_string()),
+        );
         let _ = client
             .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await;
         return Ok(());
     }
 
+    let dial_start = Instant::now();
     let mut upstream = match dial_for_action(state, action, &dest_host, dest_port).await {
-        Ok(s) => s,
+        Ok(s) => {
+            let elapsed = u32::try_from(dial_start.elapsed().as_millis()).unwrap_or(u32::MAX);
+            state.record_traffic("SOCKS5", &dest_host, dest_port, action, true, elapsed, None);
+            s
+        }
         Err(err) => {
+            let elapsed = u32::try_from(dial_start.elapsed().as_millis()).unwrap_or(u32::MAX);
             state.log(
                 LogLevel::Warn,
                 format!("SOCKS5 dial failed for {dest_host}:{dest_port}: {err}"),
+            );
+            state.record_traffic(
+                "SOCKS5",
+                &dest_host,
+                dest_port,
+                action,
+                false,
+                elapsed,
+                Some(err.to_string()),
             );
             let _ = client
                 .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -728,4 +938,26 @@ fn is_pinned_sidecar_download_host(host: &str) -> bool {
             | "www.wintun.net"
             | "wintun.net"
     )
+}
+
+async fn bind_localhost_with_fallback(
+    preferred: u16,
+    skip_port: Option<u16>,
+) -> Result<TcpListener> {
+    if preferred > 0 {
+        for offset in 0u16..10 {
+            let Some(candidate) = preferred.checked_add(offset) else {
+                break;
+            };
+            if skip_port == Some(candidate) {
+                continue;
+            }
+            if let Ok(listener) =
+                TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, candidate))).await
+            {
+                return Ok(listener);
+            }
+        }
+    }
+    Ok(TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?)
 }

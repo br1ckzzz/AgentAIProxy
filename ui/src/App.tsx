@@ -4,12 +4,14 @@ import {
   downloadAndApplyUpdate,
   getAppState,
   getLogs,
+  getTrafficEvents,
   listDnsServers,
   listProfiles,
   onAutoRouteProgress,
   onDnsBenchProgress,
   onLogEntry,
   onRouteStateChanged,
+  onTrafficEvent,
   onTunnelScanProgress,
   onUpdateStatus,
   runAutoRouteAndPrepare,
@@ -37,6 +39,7 @@ import type {
   ScanProgress,
   TabId,
   ThemeMode,
+  TrafficEvent,
   UpdateStatus,
 } from "./types/backend";
 
@@ -58,6 +61,16 @@ interface ToastItem {
 }
 
 const MAX_UI_LOGS = 2000;
+const MAX_UI_TRAFFIC = 200;
+
+function mergeTrafficEvents(prev: TrafficEvent[], incoming: TrafficEvent[]): TrafficEvent[] {
+  if (incoming.length === 0) return prev;
+  const byId = new Map<number, TrafficEvent>();
+  for (const ev of prev) byId.set(ev.id, ev);
+  for (const ev of incoming) byId.set(ev.id, ev);
+  const merged = Array.from(byId.values()).sort((a, b) => a.id - b.id);
+  return merged.length > MAX_UI_TRAFFIC ? merged.slice(merged.length - MAX_UI_TRAFFIC) : merged;
+}
 
 function mergeLogEntries(prev: LogEntry[], incoming: LogEntry[]): LogEntry[] {
   if (incoming.length === 0) return prev;
@@ -89,6 +102,7 @@ export function App() {
   const [profiles, setProfiles] = useState<ProxyProfileView[]>([]);
   const [dnsServers, setDnsServers] = useState<DnsServerConfig[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [trafficEvents, setTrafficEvents] = useState<TrafficEvent[]>([]);
   const [selectedService, setSelectedService] = useState<AiService>("antigravity");
   const [autoApplyLaunch, setAutoApplyLaunch] = useState<boolean>(readAutoApplyPreference);
 
@@ -155,11 +169,12 @@ export function App() {
     let cancelled = false;
     void (async () => {
       try {
-        const [snap, profs, dns, initialLogs] = await Promise.all([
+        const [snap, profs, dns, initialLogs, initialTraffic] = await Promise.all([
           getAppState(),
           listProfiles(),
           listDnsServers(),
           getLogs(),
+          getTrafficEvents(),
         ]);
         if (cancelled) return;
         setState(snap);
@@ -168,6 +183,7 @@ export function App() {
         setProfiles(profs);
         setDnsServers(dns);
         setLogs((prev) => mergeLogEntries(prev, initialLogs));
+        setTrafficEvents((prev) => mergeTrafficEvents(prev, initialTraffic));
       } catch (err) {
         if (!cancelled) notify("error", `Ошибка загрузки состояния: ${String(err)}`);
       }
@@ -238,6 +254,11 @@ export function App() {
     subscribe(
       onUpdateStatus((upd) => {
         setUpdateStatus(upd);
+      }),
+    );
+    subscribe(
+      onTrafficEvent((ev) => {
+        setTrafficEvents((prev) => mergeTrafficEvents(prev, [ev]));
       }),
     );
 
@@ -459,7 +480,9 @@ export function App() {
         {activeTab === "logs" && (
           <LogsPage
             logs={logs}
+            trafficEvents={trafficEvents}
             onClearLocalLogs={() => setLogs([])}
+            onClearLocalTraffic={() => setTrafficEvents([])}
             onNotify={notify}
           />
         )}

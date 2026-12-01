@@ -212,6 +212,7 @@ async fn autoroute_prioritizes_private_profile_over_public_pool_and_rolls_back_o
             enabled: true,
             last_latency_ms: None,
             last_country: None,
+            subscription_id: None,
         },
         ProxyProfile {
             id: "private-socks".to_string(),
@@ -225,6 +226,7 @@ async fn autoroute_prioritizes_private_profile_over_public_pool_and_rolls_back_o
             enabled: true,
             last_latency_ms: Some(90),
             last_country: Some("NL".to_string()),
+            subscription_id: None,
         },
         ProxyProfile {
             id: "direct".to_string(),
@@ -233,6 +235,7 @@ async fn autoroute_prioritizes_private_profile_over_public_pool_and_rolls_back_o
             enabled: true,
             last_latency_ms: None,
             last_country: None,
+            subscription_id: None,
         },
         ProxyProfile {
             id: "smart-dns-only".to_string(),
@@ -241,6 +244,7 @@ async fn autoroute_prioritizes_private_profile_over_public_pool_and_rolls_back_o
             enabled: true,
             last_latency_ms: None,
             last_country: None,
+            subscription_id: None,
         },
     ];
 
@@ -477,6 +481,7 @@ async fn autoroute_redacts_secrets_and_never_exposes_credentials_in_result() {
         enabled: true,
         last_latency_ms: None,
         last_country: None,
+        subscription_id: None,
     }];
 
     let req = AutoRouteRequest {
@@ -859,6 +864,7 @@ async fn autoroute_starts_xray_lazily_and_clears_xray_slot_on_non_xray_win() {
             enabled: true,
             last_latency_ms: Some(20),
             last_country: Some("NL".to_string()),
+            subscription_id: None,
         },
         ProxyProfile {
             id: "broken-xray".to_string(),
@@ -871,6 +877,7 @@ async fn autoroute_starts_xray_lazily_and_clears_xray_slot_on_non_xray_win() {
             enabled: true,
             last_latency_ms: Some(100),
             last_country: None,
+            subscription_id: None,
         },
     ];
 
@@ -935,6 +942,7 @@ async fn autoroute_starts_xray_lazily_and_clears_xray_slot_on_non_xray_win() {
         enabled: true,
         last_latency_ms: Some(30),
         last_country: None,
+        subscription_id: None,
     }];
 
     let req_xray = AutoRouteRequest {
@@ -1019,6 +1027,7 @@ async fn autoroute_smart_dns_tier_uses_configured_dns_lookup() {
             enabled: false,
             last_latency_ms: None,
             last_country: None,
+            subscription_id: None,
         },
         ProxyProfile {
             id: "smart-dns-only".to_string(),
@@ -1027,6 +1036,7 @@ async fn autoroute_smart_dns_tier_uses_configured_dns_lookup() {
             enabled: true,
             last_latency_ms: None,
             last_country: None,
+            subscription_id: None,
         },
     ];
 
@@ -1265,6 +1275,7 @@ async fn autoroute_prefer_dpi_first_tests_direct_dpi_before_private_profiles() {
             enabled: true,
             last_latency_ms: Some(25),
             last_country: Some("NL".to_string()),
+            subscription_id: None,
         },
         ProxyProfile {
             id: "direct".to_string(),
@@ -1273,6 +1284,7 @@ async fn autoroute_prefer_dpi_first_tests_direct_dpi_before_private_profiles() {
             enabled: true,
             last_latency_ms: None,
             last_country: None,
+            subscription_id: None,
         },
     ];
 
@@ -1510,6 +1522,7 @@ async fn autoroute_prefer_dpi_first_falls_back_through_smart_dns_and_outcome_rol
                 enabled: true,
                 last_latency_ms: None,
                 last_country: None,
+                subscription_id: None,
             },
             ProxyProfile {
                 id: "direct".to_string(),
@@ -1518,6 +1531,7 @@ async fn autoroute_prefer_dpi_first_falls_back_through_smart_dns_and_outcome_rol
                 enabled: true,
                 last_latency_ms: None,
                 last_country: None,
+                subscription_id: None,
             },
             ProxyProfile {
                 id: "smart-dns-only".to_string(),
@@ -1526,6 +1540,7 @@ async fn autoroute_prefer_dpi_first_falls_back_through_smart_dns_and_outcome_rol
                 enabled: true,
                 last_latency_ms: None,
                 last_country: None,
+                subscription_id: None,
             },
         ],
         current_profile_id: Some("direct".to_string()),

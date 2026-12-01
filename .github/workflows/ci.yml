@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "feature/**"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Install UI dependencies & verify frontend
+        working-directory: ui
+        run: |
+          npm ci
+          npm run typecheck
+          npm test -- --run
+          npm run build
+
+      - name: Validate browser extension (MV3 + JS syntax)
+        shell: pwsh
+        run: |
+          $manifest = Get-Content -LiteralPath browser-extension/manifest.json -Raw | ConvertFrom-Json
+          if ($manifest.manifest_version -ne 3) { throw "Expected manifest_version 3" }
+          node --check browser-extension/background.js
+          node --check browser-extension/popup.js
+
+      - name: Build portable package & run offline CLI smoke check
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1 -SkipUiBuild
+          & .\target\release\AgentAIProxy.exe --recover --dry-run

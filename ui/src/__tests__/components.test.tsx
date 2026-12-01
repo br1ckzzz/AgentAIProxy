@@ -1,0 +1,297 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type {
+  AppEntry,
+  AppStateSnapshot,
+  LogEntry,
+  ProxyProfileView,
+  TrafficEvent,
+} from "../types/backend";
+
+const mockApi = vi.hoisted(() => ({
+  addCustomApp: vi.fn(),
+  launchApp: vi.fn(),
+  pickFile: vi.fn(),
+  recoverInternet: vi.fn(),
+  removeCustomApp: vi.fn(),
+  rollbackApp: vi.fn(),
+  runServiceDiagnostics: vi.fn(),
+  setAppLaunchOptions: vi.fn(),
+  setBlockUpdaters: vi.fn(),
+  setupApp: vi.fn(),
+  updateAppPaths: vi.fn(),
+  verifyRepairApp: vi.fn(),
+  activateAndVerifyProfile: vi.fn(),
+  addSubscription: vi.fn(),
+  applyStrategyAndScan: vi.fn(),
+  deleteProfile: vi.fn(),
+  deleteSubscription: vi.fn(),
+  downloadSidecar: vi.fn(),
+  exportBrowserExtension: vi.fn(),
+  importProfileUri: vi.fn(),
+  listSubscriptions: vi.fn(),
+  pingAllProfiles: vi.fn(),
+  probeAndApplyDpi: vi.fn(),
+  refreshSubscription: vi.fn(),
+  saveBridgePorts: vi.fn(),
+  saveProfile: vi.fn(),
+  saveRoutingRules: vi.fn(),
+  scanPublicTunnels: vi.fn(),
+  toggleSplitWintun: vi.fn(),
+  toggleWindowsPac: vi.fn(),
+  toggleWindowsProxyEnv: vi.fn(),
+  clearLogs: vi.fn(),
+  clearTrafficEvents: vi.fn(),
+  exportRedactedLogs: vi.fn(),
+}));
+
+vi.mock("../api/tauri", () => mockApi);
+
+import { AppsPage } from "../pages/AppsPage";
+import { ConnectionPage } from "../pages/ConnectionPage";
+import { LogsPage } from "../pages/LogsPage";
+
+const BASE_STATE: AppStateSnapshot = {
+  version: "0.3.0",
+  theme: "dark",
+  check_prereleases: false,
+  github_pat_configured: false,
+  route: {
+    active_profile_id: "direct",
+    active_profile_name: "Direct + DPI Desync",
+    target_label: "direct",
+    bridge_port: 18080,
+    socks_port: 18081,
+    dpi_strategy: { mode: "auto_combo" },
+    exit_ip: null,
+    exit_country: null,
+    last_latency_ms: null,
+    windows_pac_enabled: true,
+    split_wintun_enabled: false,
+    windows_proxy_env_enabled: false,
+    system_nrpt_enabled: false,
+    public_pool_enabled: true,
+  },
+  routing: {
+    ai_domains: [{ kind: "suffix", pattern: "openai.com" }],
+    custom_proxy_domains: [],
+    direct_bypass_domains: [{ kind: "suffix", pattern: ".ru" }],
+    smart_dns_domains: [],
+    updater_domains: [],
+    block_updater_domains: false,
+  },
+  active_dns_id: "comss",
+  public_sources: [],
+  blocked_countries: ["RU"],
+  wintun_allowed_exes: null,
+  sidecars: [],
+  latest_update: null,
+  preferred_bridge_port: 18080,
+  preferred_socks_port: 18081,
+};
+
+afterEach(() => {
+  cleanup();
+});
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  mockApi.listSubscriptions.mockResolvedValue([]);
+});
+
+describe("AppsPage component", () => {
+  it("renders Codex sandbox tip and toggles chromium-flag-only launch option", async () => {
+    const codexApp: AppEntry = {
+      id: "codex-desktop",
+      display_name: "Codex Desktop",
+      family: "codex",
+      exe_path: "C:\\Apps\\Codex\\ChatGPT.exe",
+      config_path: null,
+      is_cli: false,
+      is_msix: true,
+      installed: true,
+      configured: false,
+      custom: false,
+      chromium_flag_only: false,
+    };
+    mockApi.setAppLaunchOptions.mockResolvedValue({ ...codexApp, chromium_flag_only: true });
+    const onScanApps = vi.fn().mockResolvedValue(undefined);
+    const onNotify = vi.fn();
+
+    render(
+      <AppsPage
+        route={BASE_STATE.route}
+        blockUpdaters={false}
+        apps={[codexApp]}
+        scanningApps={false}
+        selectedService="codex"
+        onSelectService={vi.fn()}
+        autoRouting={false}
+        autoRouteProgress={null}
+        onRunAutoRoute={vi.fn()}
+        onTogglePublicPool={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onScanApps={onScanApps}
+        onRefreshState={vi.fn().mockResolvedValue(undefined)}
+        onNotify={onNotify}
+      />,
+    );
+
+    expect(screen.getByText(/Подсказка для Codex/i)).toBeTruthy();
+    const flagToggle = screen.getByLabelText(/Передавать прокси только Chromium-флагом/i);
+    fireEvent.click(flagToggle);
+
+    await waitFor(() => {
+      expect(mockApi.setAppLaunchOptions).toHaveBeenCalledWith("codex-desktop", true);
+      expect(onScanApps).toHaveBeenCalled();
+    });
+  });
+});
+
+describe("ConnectionPage component", () => {
+  it("runs bulk node ping, adds subscription, and saves preferred bridge ports", async () => {
+    const profiles: ProxyProfileView[] = [
+      {
+        id: "node-1",
+        name: "SE Node",
+        kind_label: "VLESS",
+        host: "se.example.com",
+        port: 443,
+        transport: "xhttp",
+        security: "reality",
+        sni: "se.example.com",
+        has_secret: true,
+        enabled: true,
+        active: false,
+        last_latency_ms: null,
+        last_country: null,
+      },
+    ];
+    mockApi.pingAllProfiles.mockResolvedValue([
+      { profile_id: "node-1", ok: true, latency_ms: 44, detail: "44 мс" },
+    ]);
+    mockApi.addSubscription.mockResolvedValue({
+      subscription: {
+        id: "sub-1",
+        name: "MyVPN",
+        url_preview: "https://example.com/sub",
+        enabled: true,
+        last_updated_unix: 1000,
+        last_node_count: 3,
+        last_error: null,
+      },
+      imported_count: 3,
+      skipped_count: 0,
+    });
+    mockApi.saveBridgePorts.mockResolvedValue({
+      ...BASE_STATE,
+      preferred_bridge_port: 19080,
+      preferred_socks_port: 19081,
+    });
+
+    const onRefreshAll = vi.fn().mockResolvedValue(undefined);
+    const onNotify = vi.fn();
+
+    render(
+      <ConnectionPage
+        state={BASE_STATE}
+        profiles={profiles}
+        selectedService="antigravity"
+        onSelectService={vi.fn()}
+        autoApplyLaunch={true}
+        onChangeAutoApplyLaunch={vi.fn()}
+        autoRouteProgress={null}
+        onClearAutoRouteProgress={vi.fn()}
+        tunnelScanProgress={null}
+        onRefreshApps={vi.fn().mockResolvedValue(undefined)}
+        onRefreshAll={onRefreshAll}
+        onNotify={onNotify}
+      />,
+    );
+
+    // 1. Bulk ping
+    fireEvent.click(screen.getByRole("button", { name: "Проверить все узлы" }));
+    await waitFor(() => {
+      expect(mockApi.pingAllProfiles).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("TCP: 44 мс")).toBeTruthy();
+    });
+
+    // 2. Add subscription
+    fireEvent.change(screen.getByLabelText("Название подписки"), { target: { value: "MyVPN" } });
+    fireEvent.change(screen.getByLabelText(/Подписки по URL/i), {
+      target: { value: "https://example.com/sub" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Добавить и загрузить" }));
+    await waitFor(() => {
+      expect(mockApi.addSubscription).toHaveBeenCalledWith("MyVPN", "https://example.com/sub");
+    });
+
+    // 3. Save custom ports in Advanced
+    fireEvent.click(screen.getByRole("button", { name: /Дополнительные настройки/i }));
+    fireEvent.change(screen.getByLabelText("HTTP порт моста"), { target: { value: "19080" } });
+    fireEvent.change(screen.getByLabelText("SOCKS5 порт моста"), { target: { value: "19081" } });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить порты" }));
+    await waitFor(() => {
+      expect(mockApi.saveBridgePorts).toHaveBeenCalledWith(19080, 19081);
+    });
+  });
+});
+
+describe("LogsPage component", () => {
+  it("switches to live traffic view, filters events, and clears traffic", async () => {
+    const logs: LogEntry[] = [];
+    const traffic: TrafficEvent[] = [
+      {
+        id: 1,
+        timestamp_ms: 1700000001000,
+        protocol: "CONNECT",
+        host: "chatgpt.com",
+        port: 443,
+        action: "proxy",
+        ok: true,
+        latency_ms: 35,
+        detail: null,
+      },
+      {
+        id: 2,
+        timestamp_ms: 1700000002000,
+        protocol: "CONNECT",
+        host: "ya.ru",
+        port: 443,
+        action: "direct",
+        ok: true,
+        latency_ms: 12,
+        detail: null,
+      },
+    ];
+    mockApi.clearTrafficEvents.mockResolvedValue(true);
+    const onClearLocalTraffic = vi.fn();
+
+    render(
+      <LogsPage
+        logs={logs}
+        trafficEvents={traffic}
+        onClearLocalLogs={vi.fn()}
+        onClearLocalTraffic={onClearLocalTraffic}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Трафик (2)" }));
+    expect(screen.getByText("chatgpt.com:443")).toBeTruthy();
+    expect(screen.getByText("ya.ru:443")).toBeTruthy();
+
+    fireEvent.change(screen.getByPlaceholderText("Фильтр по домену…"), {
+      target: { value: "chatgpt" },
+    });
+    expect(screen.getByText("chatgpt.com:443")).toBeTruthy();
+    expect(screen.queryByText("ya.ru:443")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Очистить трафик" }));
+    await waitFor(() => {
+      expect(mockApi.clearTrafficEvents).toHaveBeenCalledTimes(1);
+      expect(onClearLocalTraffic).toHaveBeenCalledTimes(1);
+    });
+  });
+});

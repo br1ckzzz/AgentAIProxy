@@ -493,6 +493,7 @@ mod tests {
             config_path: None,
             clear_exe: false,
             clear_config: false,
+            chromium_flag_only: None,
         }];
         std::fs::write(
             tmp.path().join("app-overrides.json"),
