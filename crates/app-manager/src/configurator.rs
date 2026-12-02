@@ -87,14 +87,20 @@ pub fn setup_app(
         Vec::new()
     };
 
-    setup_app_with_paths(
+    let report = setup_app_with_paths(
         app,
         shim_exe,
         bridge_port,
         backup_dir,
         shims_dir.as_deref(),
         &shortcut_dirs,
-    )
+    )?;
+    if app.is_cli
+        && let Some(dir) = shims_dir.as_deref()
+    {
+        ensure_shims_dir_in_user_path(dir)?;
+    }
+    Ok(report)
 }
 
 #[doc(hidden)]
@@ -295,6 +301,16 @@ pub fn rollback_app(app: &AppEntry, backup_dir: &Path) -> Result<RollbackReport>
 
     // Clean up manifest & backup artifacts now that rollback succeeded
     let _ = std::fs::remove_dir_all(&app_backup_dir);
+
+    if let Ok(real_shims_dir) = AppPaths::resolve().map(|p| p.shims_dir())
+        && manifest
+            .shims
+            .iter()
+            .any(|s| s.target_path.parent() == Some(real_shims_dir.as_path()))
+    {
+        let _ = remove_shims_dir_from_user_path_if_empty(&real_shims_dir);
+    }
+
     Ok(report)
 }
 
@@ -436,6 +452,17 @@ pub fn verify_and_repair_app(
                 }
             }
         }
+    }
+
+    if app.is_cli
+        && repair
+        && let Ok(real_shims_dir) = AppPaths::resolve().map(|p| p.shims_dir())
+        && manifest
+            .shims
+            .iter()
+            .any(|s| s.target_path.parent() == Some(real_shims_dir.as_path()))
+    {
+        ensure_shims_dir_in_user_path(&real_shims_dir)?;
     }
 
     if repaired {
@@ -1297,4 +1324,115 @@ pub(crate) fn run_powershell_with_env(script: &str, envs: &[(&str, &str)]) -> Re
     }
 
     Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+}
+
+fn normalize_path_segment(raw: &str) -> String {
+    raw.trim()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase()
+}
+
+/// Prepends `dir` cleanly to a Windows `PATH` list, deduplicating any existing case-insensitive occurrences.
+pub fn prepend_dir_to_path_value(current: &str, dir: &Path) -> String {
+    let dir_str = dir.to_string_lossy();
+    let dir_trimmed = dir_str.trim().trim_end_matches(['\\', '/']);
+    let norm_target = normalize_path_segment(dir_trimmed);
+    let mut entries = Vec::new();
+    if !dir_trimmed.is_empty() {
+        entries.push(dir_trimmed.to_string());
+    }
+    for part in current.split(';') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() || normalize_path_segment(trimmed) == norm_target {
+            continue;
+        }
+        entries.push(trimmed.to_string());
+    }
+    entries.join(";")
+}
+
+/// Removes any case-insensitive occurrences of `dir` from a Windows `PATH` list.
+pub fn remove_dir_from_path_value(current: &str, dir: &Path) -> String {
+    let norm_target = normalize_path_segment(&dir.to_string_lossy());
+    current
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && normalize_path_segment(part) != norm_target)
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn update_user_path_via_powershell(shims_dir: &Path, mode: &str) -> Result<()> {
+    let dir_str = shims_dir.to_string_lossy();
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$dir = $env:AGENT_AI_SHIMS_DIR
+$mode = $env:AGENT_AI_PATH_MODE
+$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+if ($null -eq $key) {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+}
+try {
+    $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+    try { $kind = $key.GetValueKind('Path') } catch {}
+    $raw = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $current = if ($null -eq $raw) { '' } else { [string]$raw }
+    $normTarget = $dir.Trim().TrimEnd('\', '/').ToLowerInvariant()
+    $entries = @()
+    foreach ($part in ($current -split ';')) {
+        $t = $part.Trim()
+        if ([string]::IsNullOrEmpty($t)) { continue }
+        if ($t.TrimEnd('\', '/').ToLowerInvariant() -eq $normTarget) { continue }
+        $entries += $t
+    }
+    if ($mode -eq 'prepend') {
+        $updatedList = @($dir.Trim().TrimEnd('\', '/')) + $entries
+    } else {
+        $updatedList = $entries
+    }
+    $updated = ($updatedList -join ';')
+    if ($updated -ceq $current) { exit 0 }
+    $key.SetValue('Path', $updated, $kind)
+} finally {
+    $key.Close()
+}
+try {
+    Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition '
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+' -ErrorAction Stop
+    $res = [UIntPtr]::Zero
+    [void][Win32.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 0x0002, 1000, [ref]$res)
+} catch {}
+"#;
+    run_powershell_with_env(
+        script,
+        &[
+            ("AGENT_AI_SHIMS_DIR", &dir_str),
+            ("AGENT_AI_PATH_MODE", mode),
+        ],
+    )?;
+    Ok(())
+}
+
+fn ensure_shims_dir_in_user_path(shims_dir: &Path) -> Result<()> {
+    update_user_path_via_powershell(shims_dir, "prepend")
+}
+
+fn remove_shims_dir_from_user_path_if_empty(shims_dir: &Path) -> Result<()> {
+    let has_remaining_shims = std::fs::read_dir(shims_dir).is_ok_and(|rd| {
+        rd.flatten().any(|entry| {
+            entry
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
+                })
+        })
+    });
+    if has_remaining_shims {
+        return Ok(());
+    }
+    update_user_path_via_powershell(shims_dir, "remove")
 }

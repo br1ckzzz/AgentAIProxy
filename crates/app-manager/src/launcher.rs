@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::{AppEntry, AppFamily, AppManagerError, Result};
+
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
 /// Concrete command, arguments, and environment prepared for launching an app via the local bridge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +99,12 @@ pub fn build_launch_spec(
         (exe.clone(), target_args)
     };
 
-    let working_dir = exe.parent().map(PathBuf::from);
+    // Preserve caller working directory for CLI shims; keep executable dir for GUI apps.
+    let working_dir = if app.is_cli {
+        None
+    } else {
+        exe.parent().map(PathBuf::from)
+    };
 
     Ok(LaunchSpec {
         program,
@@ -104,6 +112,28 @@ pub fn build_launch_spec(
         env,
         working_dir,
     })
+}
+
+/// Builds a quoted `cmd.exe /d /k` command string (`"call \"<exe>\" ..."`) so spaces
+/// in paths/args work and the console window stays open if an interactive CLI errors out.
+pub fn build_interactive_cli_console_command(exe: &Path, extra_args: &[String]) -> String {
+    let mut inner = format!("call \"{}\"", exe.to_string_lossy());
+    for arg in extra_args {
+        inner.push(' ');
+        if arg.is_empty()
+            || arg
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '"' | '&' | '|' | '<' | '>' | '^'))
+        {
+            let escaped = arg.replace('"', "\\\"");
+            inner.push('"');
+            inner.push_str(&escaped);
+            inner.push('"');
+        } else {
+            inner.push_str(arg);
+        }
+    }
+    format!("\"{inner}\"")
 }
 
 /// Spawns `app` configured to route through `127.0.0.1:<bridge_port>`, returning its PID.
@@ -123,6 +153,42 @@ pub fn launch_with_options(
     wait_for_exit: bool,
 ) -> Result<LaunchOutcome> {
     let spec = build_launch_spec(app, bridge_port, extra_args)?;
+
+    if !wait_for_exit && app.is_cli {
+        let exe = app.exe_path.as_ref().ok_or_else(|| {
+            AppManagerError::InvalidInput(format!("app `{}` has no executable path", app.id))
+        })?;
+        let comspec = std::env::var_os("ComSpec")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let mut cmd = Command::new(&comspec);
+        cmd.args(["/d", "/k"]);
+        cmd.raw_arg(build_interactive_cli_console_command(exe, extra_args));
+        for (k, v) in &spec.env {
+            cmd.env(k, v);
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+        {
+            cmd.current_dir(home);
+        }
+        cmd.creation_flags(CREATE_NEW_CONSOLE);
+        let child = cmd.spawn().map_err(|e| {
+            AppManagerError::Process(format!(
+                "failed to launch interactive console for `{}` via `{}`: {e}",
+                app.id,
+                comspec.display()
+            ))
+        })?;
+        return Ok(LaunchOutcome {
+            pid: child.id(),
+            exit_code: None,
+        });
+    }
+
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args);
     for (k, v) in &spec.env {

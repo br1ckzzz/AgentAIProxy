@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agent_ai_proxy_app_manager::configurator::setup_app_with_paths;
 use agent_ai_proxy_app_manager::scanner::{
@@ -714,6 +714,90 @@ fn launcher_chromium_flag_only_omits_proxy_env_and_override_applies() {
     assert!(!spec.env.contains_key("http_proxy"));
     assert!(!spec.env.contains_key("https_proxy"));
     assert!(!spec.env.contains_key("NODE_USE_ENV_PROXY"));
+}
+
+#[test]
+fn build_launch_spec_for_cli_preserves_caller_cwd_and_sets_proxy_env() {
+    let codex_cli = AppEntry {
+        id: "codex-cli".to_string(),
+        display_name: "Codex CLI".to_string(),
+        family: AppFamily::Codex,
+        exe_path: Some(PathBuf::from(r"C:\Users\dev\AppData\Roaming\npm\codex.cmd")),
+        config_path: None,
+        is_cli: true,
+        is_msix: false,
+        installed: true,
+        configured: true,
+        custom: false,
+        chromium_flag_only: false,
+    };
+
+    let spec = build_launch_spec(&codex_cli, 18080, &["--version".to_string()]).unwrap();
+    assert_eq!(
+        spec.working_dir, None,
+        "CLI launch must preserve caller CWD instead of locking to npm folder"
+    );
+    assert_eq!(
+        spec.env.get("HTTP_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:18080")
+    );
+    assert_eq!(
+        spec.env.get("HTTPS_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:18080")
+    );
+    assert_eq!(
+        spec.env.get("ALL_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:18080")
+    );
+    assert_eq!(
+        spec.env.get("NODE_USE_ENV_PROXY").map(String::as_str),
+        Some("1")
+    );
+    assert!(
+        !spec.args.iter().any(|a| a.starts_with("--proxy-server=")),
+        "CLI app must not receive Chromium --proxy-server flag"
+    );
+}
+
+#[test]
+fn build_interactive_cli_console_command_quotes_spaces_and_args() {
+    use agent_ai_proxy_app_manager::build_interactive_cli_console_command;
+
+    let cmd = build_interactive_cli_console_command(
+        Path::new(r"C:\Program Files\Codex CLI\codex.cmd"),
+        &["exec".to_string(), "hello world".to_string()],
+    );
+    assert_eq!(
+        cmd,
+        r#""call "C:\Program Files\Codex CLI\codex.cmd" exec "hello world"""#
+    );
+}
+
+#[test]
+fn user_path_prepend_and_remove_helpers_dedup_and_preserve_order() {
+    use agent_ai_proxy_app_manager::configurator::{
+        prepend_dir_to_path_value, remove_dir_from_path_value,
+    };
+
+    let shims = Path::new(r"C:\Users\dev\AppData\Local\AgentAIProxy\shims");
+    let current = r"C:\Windows\System32;C:\Users\dev\AppData\Roaming\npm;C:\users\dev\AppData\Local\AgentAIProxy\shims\";
+
+    let prepended = prepend_dir_to_path_value(current, shims);
+    assert_eq!(
+        prepended,
+        r"C:\Users\dev\AppData\Local\AgentAIProxy\shims;C:\Windows\System32;C:\Users\dev\AppData\Roaming\npm"
+    );
+    assert_eq!(
+        prepend_dir_to_path_value(&prepended, shims),
+        prepended,
+        "prepend helper must be idempotent"
+    );
+
+    let removed = remove_dir_from_path_value(&prepended, shims);
+    assert_eq!(
+        removed,
+        r"C:\Windows\System32;C:\Users\dev\AppData\Roaming\npm"
+    );
 }
 
 #[allow(dead_code)]

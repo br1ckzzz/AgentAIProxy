@@ -29,8 +29,8 @@ pub use diagnostics::{
 };
 pub use extension::export_browser_extension;
 pub use launcher::{
-    LaunchOutcome, LaunchSpec, build_launch_spec, launch_via_proxy, launch_with_options,
-    uses_chromium_proxy_flag,
+    LaunchOutcome, LaunchSpec, build_interactive_cli_console_command, build_launch_spec,
+    launch_via_proxy, launch_with_options, uses_chromium_proxy_flag,
 };
 pub use recovery::{RecoveryOptions, RecoveryReport, recover_internet};
 pub use scanner::{
