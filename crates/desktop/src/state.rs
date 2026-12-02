@@ -2663,7 +2663,7 @@ impl AppCoordinator {
                 let mut builder = reqwest::Client::builder()
                     .timeout(SUBSCRIPTION_FETCH_TIMEOUT)
                     .redirect(reqwest::redirect::Policy::limited(5))
-                    .user_agent("AgentAIProxy/0.3.0");
+                    .user_agent(concat!("AgentAIProxy/", env!("CARGO_PKG_VERSION")));
                 if let Some(port) = proxy_port
                     && let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
                 {
