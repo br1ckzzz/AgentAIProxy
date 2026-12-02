@@ -166,6 +166,40 @@ pub enum ThemeMode {
     Light,
 }
 
+/// Quota entry for a single Antigravity model bucket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AntigravityModelQuota {
+    pub model_id: String,
+    pub display_name: String,
+    pub remaining_percent: u8,
+    pub reset_time: Option<String>,
+}
+
+/// Cached quota summary for an Antigravity account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AntigravityQuotaSnapshot {
+    pub tier: Option<String>,
+    pub models: Vec<AntigravityModelQuota>,
+    pub fetched_at_ms: u64,
+    pub error: Option<String>,
+}
+
+/// Stored Antigravity account metadata (`config.v1.json`); OAuth tokens live strictly in DPAPI `SecretStore`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AntigravityAccount {
+    pub id: String,
+    pub email: String,
+    pub name: Option<String>,
+    pub project_id: Option<String>,
+    pub expiry_iso: Option<String>,
+    pub source: String,
+    pub last_used_ms: u64,
+    pub quota: Option<AntigravityQuotaSnapshot>,
+}
+
 /// Root persisted application configuration (`config.v1.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -188,6 +222,8 @@ pub struct AppConfig {
     pub preferred_bridge_port: Option<u16>,
     pub preferred_socks_port: Option<u16>,
     pub subscriptions: Vec<ProfileSubscription>,
+    pub antigravity_accounts: Vec<AntigravityAccount>,
+    pub active_antigravity_account_id: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -211,6 +247,8 @@ impl Default for AppConfig {
             preferred_bridge_port: None,
             preferred_socks_port: None,
             subscriptions: Vec::new(),
+            antigravity_accounts: Vec::new(),
+            active_antigravity_account_id: None,
         }
     }
 }

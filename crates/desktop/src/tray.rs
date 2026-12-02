@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use agent_ai_proxy_core::AiService;
+use agent_ai_proxy_core::{AiService, AntigravityAccount};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager};
@@ -14,7 +14,9 @@ const MENU_AUTOROUTE: &str = "tray_auto_route";
 const MENU_RECOVER: &str = "tray_recover_internet";
 const MENU_EXIT: &str = "tray_exit";
 const PROFILE_ID_PREFIX: &str = "tray_profile:";
+const ACCOUNT_ID_PREFIX: &str = "tray_ag_account:";
 const MAX_TRAY_PROFILES: usize = 12;
+const MAX_TRAY_ACCOUNTS: usize = 10;
 
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 
@@ -52,11 +54,13 @@ pub fn format_tray_tooltip(route: &RouteStateSnapshot) -> String {
     full.chars().take(124).collect()
 }
 
-/// Builds the tray context menu with live route summary and quick profile switcher.
+/// Builds the tray context menu with live route summary, quick profile switcher, and Antigravity account switcher.
 pub fn build_tray_menu(
     app: &AppHandle,
     route: &RouteStateSnapshot,
     profiles: &[ProxyProfileView],
+    accounts: &[AntigravityAccount],
+    active_account_id: Option<&str>,
 ) -> tauri::Result<Menu<tauri::Wry>> {
     let status_label = format!(
         "Маршрут: {}{}",
@@ -100,6 +104,39 @@ pub fn build_tray_menu(
         &profile_refs,
     )?;
 
+    let mut account_items: Vec<MenuItem<tauri::Wry>> = Vec::new();
+    for acc in accounts.iter().take(MAX_TRAY_ACCOUNTS) {
+        let is_active = active_account_id == Some(acc.id.as_str());
+        let min_pct = acc
+            .quota
+            .as_ref()
+            .and_then(|q| q.models.iter().map(|m| m.remaining_percent).min());
+        let quota_suffix = min_pct.map(|pct| format!(" ({pct}%)")).unwrap_or_default();
+        let label = if is_active {
+            format!("● {}{quota_suffix}", acc.email)
+        } else {
+            format!("{}{quota_suffix}", acc.email)
+        };
+        let item = MenuItem::with_id(
+            app,
+            format!("{ACCOUNT_ID_PREFIX}{}", acc.id),
+            label,
+            true,
+            None::<&str>,
+        )?;
+        account_items.push(item);
+    }
+    let account_refs: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = account_items
+        .iter()
+        .map(|i| i as &dyn tauri::menu::IsMenuItem<tauri::Wry>)
+        .collect();
+    let account_submenu = Submenu::with_items(
+        app,
+        "Аккаунт Antigravity",
+        !account_refs.is_empty(),
+        &account_refs,
+    )?;
+
     let autoroute_item = MenuItem::with_id(
         app,
         MENU_AUTOROUTE,
@@ -125,6 +162,7 @@ pub fn build_tray_menu(
             &sep_top,
             &show_item,
             &quick_submenu,
+            &account_submenu,
             &autoroute_item,
             &recover_item,
             &sep_bottom,
@@ -133,13 +171,19 @@ pub fn build_tray_menu(
     )
 }
 
-/// Refreshes the system tray tooltip and context menu after route or profile changes.
-pub fn refresh_tray(app: &AppHandle, route: &RouteStateSnapshot, profiles: &[ProxyProfileView]) {
+/// Refreshes the system tray tooltip and context menu after route, profile, or account changes.
+pub fn refresh_tray(
+    app: &AppHandle,
+    route: &RouteStateSnapshot,
+    profiles: &[ProxyProfileView],
+    accounts: &[AntigravityAccount],
+    active_account_id: Option<&str>,
+) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
     let _ = tray.set_tooltip(Some(format_tray_tooltip(route)));
-    if let Ok(menu) = build_tray_menu(app, route, profiles) {
+    if let Ok(menu) = build_tray_menu(app, route, profiles, accounts, active_account_id) {
         let _ = tray.set_menu(Some(menu));
     }
 }
@@ -148,7 +192,8 @@ pub fn refresh_tray(app: &AppHandle, route: &RouteStateSnapshot, profiles: &[Pro
 pub fn setup_tray(app: &AppHandle, coordinator: Arc<AppCoordinator>) -> tauri::Result<()> {
     let route = coordinator.route_state_snapshot();
     let profiles = coordinator.list_profiles();
-    let menu = build_tray_menu(app, &route, &profiles)?;
+    let snap = coordinator.antigravity_tray_snapshot();
+    let menu = build_tray_menu(app, &route, &profiles, &snap.0, snap.1.as_deref())?;
     let tooltip = format_tray_tooltip(&route);
 
     let icon = tauri::image::Image::from_bytes(TRAY_ICON_PNG)?;
@@ -168,6 +213,19 @@ pub fn setup_tray(app: &AppHandle, coordinator: Arc<AppCoordinator>) -> tauri::R
                     let _ = coord
                         .activate_and_verify_profile(&pid, AiService::Antigravity, true)
                         .await;
+                });
+                return;
+            }
+            if let Some(account_id) = id.strip_prefix(ACCOUNT_ID_PREFIX) {
+                let coord = Arc::clone(&coord_for_menu);
+                let aid = account_id.to_string();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = coord
+                        .switch_antigravity_account(&aid, "classic", true)
+                        .await
+                    {
+                        coord.push_log("Antigravity", &format!("Tray switch failed: {err}"));
+                    }
                 });
                 return;
             }

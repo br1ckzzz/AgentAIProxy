@@ -3,6 +3,7 @@
 //! Application scanner, console trampoline shim coordinator, reversible config/shortcut
 //! setup, selective Windows PAC, browser extension exporter, and offline recovery.
 
+pub mod antigravity;
 pub mod configurator;
 pub mod diagnostics;
 pub mod extension;

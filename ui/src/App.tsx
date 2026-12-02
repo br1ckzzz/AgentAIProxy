@@ -22,6 +22,7 @@ import {
   setTheme,
 } from "./api/tauri";
 import { Sidebar } from "./components/Sidebar";
+import { AccountsPage } from "./pages/AccountsPage";
 import { AppsPage } from "./pages/AppsPage";
 import { ConnectionPage } from "./pages/ConnectionPage";
 import { DiagnosticsPage } from "./pages/DiagnosticsPage";
@@ -461,6 +462,10 @@ export function App() {
             onRefreshAll={refreshAll}
             onNotify={notify}
           />
+        )}
+
+        {activeTab === "accounts" && (
+          <AccountsPage state={state} onRefreshState={refreshState} onNotify={notify} />
         )}
 
         {activeTab === "dns" && (

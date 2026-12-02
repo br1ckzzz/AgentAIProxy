@@ -6,8 +6,8 @@ use agent_ai_proxy_app_manager::recovery::RecoveryReport;
 use agent_ai_proxy_app_manager::updater::UpdateStatus;
 use agent_ai_proxy_app_manager::{AppEntry, RollbackReport, SetupReport, VerifyReport};
 use agent_ai_proxy_core::{
-    AiService, DnsServerConfig, DpiStrategy, LogEntry, RoutingConfig, SidecarKind, ThemeMode,
-    redact_secrets,
+    AiService, AntigravityAccount, DnsServerConfig, DpiStrategy, LogEntry, RoutingConfig,
+    SidecarKind, ThemeMode, redact_secrets,
 };
 use agent_ai_proxy_dns_engine::DnsBenchRow;
 use agent_ai_proxy_net_engine::TrafficEvent;
@@ -17,9 +17,9 @@ use agent_ai_proxy_net_engine::probe::ServiceProbeResult;
 use tauri::State;
 
 use crate::state::{
-    ActionRouteResult, AppCoordinator, AppStateSnapshot, CustomAppInput, DpiProbeReportView,
-    ProfilePingResult, ProxyProfileView, RouteStateSnapshot, SaveProfileInput, SidecarStatus,
-    SubscriptionRefreshResult, SubscriptionView,
+    ActionRouteResult, AntigravitySwitchResult, AppCoordinator, AppStateSnapshot, CustomAppInput,
+    DpiProbeReportView, ProfilePingResult, ProxyProfileView, RouteStateSnapshot, SaveProfileInput,
+    SidecarStatus, SubscriptionRefreshResult, SubscriptionView,
 };
 
 type CmdResult<T> = std::result::Result<T, String>;
@@ -612,4 +612,87 @@ pub async fn run_system_conflict_scan(
     state: State<'_, Arc<AppCoordinator>>,
 ) -> CmdResult<SystemConflictReport> {
     state.run_system_conflict_scan_cmd().await.map_err(map_err)
+}
+
+// =============================================================================
+// Antigravity Accounts & Quotas (7 commands)
+// =============================================================================
+
+#[tauri::command]
+pub async fn list_antigravity_accounts(
+    state: State<'_, Arc<AppCoordinator>>,
+) -> CmdResult<Vec<AntigravityAccount>> {
+    Ok(state.list_antigravity_accounts().await)
+}
+
+#[tauri::command]
+pub async fn capture_current_antigravity_account(
+    state: State<'_, Arc<AppCoordinator>>,
+    target: Option<String>,
+) -> CmdResult<AntigravityAccount> {
+    state
+        .capture_current_antigravity_account(target.as_deref().unwrap_or("auto"))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn import_antigravity_tools_accounts(
+    state: State<'_, Arc<AppCoordinator>>,
+) -> CmdResult<Vec<AntigravityAccount>> {
+    state
+        .import_antigravity_tools_accounts()
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn switch_antigravity_account(
+    state: State<'_, Arc<AppCoordinator>>,
+    account_id: String,
+    target: Option<String>,
+    allow_restart_fallback: Option<bool>,
+) -> CmdResult<AntigravitySwitchResult> {
+    state
+        .switch_antigravity_account(
+            &account_id,
+            target.as_deref().unwrap_or("classic"),
+            allow_restart_fallback.unwrap_or(true),
+        )
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn refresh_antigravity_quotas(
+    state: State<'_, Arc<AppCoordinator>>,
+    account_id: Option<String>,
+) -> CmdResult<Vec<AntigravityAccount>> {
+    state
+        .refresh_antigravity_quotas(account_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn delete_antigravity_account(
+    state: State<'_, Arc<AppCoordinator>>,
+    account_id: String,
+) -> CmdResult<bool> {
+    state
+        .delete_antigravity_account(&account_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn save_antigravity_oauth_client(
+    state: State<'_, Arc<AppCoordinator>>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+) -> CmdResult<bool> {
+    state
+        .save_antigravity_oauth_client(client_id, client_secret)
+        .await
+        .map_err(map_err)
 }

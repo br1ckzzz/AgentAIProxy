@@ -1,0 +1,430 @@
+import { useEffect, useState } from "react";
+import {
+  captureCurrentAntigravityAccount,
+  deleteAntigravityAccount,
+  importAntigravityToolsAccounts,
+  listAntigravityAccounts,
+  refreshAntigravityQuotas,
+  saveAntigravityOauthClient,
+  switchAntigravityAccount,
+} from "../api/tauri";
+import type { AntigravityAccount, AppStateSnapshot } from "../types/backend";
+
+interface AccountsPageProps {
+  state: AppStateSnapshot;
+  onRefreshState: () => Promise<void>;
+  onNotify: (kind: "info" | "success" | "warn" | "error", text: string) => void;
+}
+
+type SwitchTargetOption = "classic" | "ide" | "both";
+
+function formatResetTime(raw: string | null): string {
+  if (!raw) return "—";
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  return d.toLocaleString("ru-RU", {
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function quotaBarColor(percent: number): string {
+  if (percent >= 50) return "#22c55e";
+  if (percent >= 20) return "#f59e0b";
+  return "#ef4444";
+}
+
+function sourceLabel(source: string): string {
+  switch (source) {
+    case "classic":
+      return "Classic (Credential Manager)";
+    case "ide":
+      return "Antigravity IDE (SQLite)";
+    case "antigravity_tools":
+      return "Импорт .antigravity_tools";
+    default:
+      return source;
+  }
+}
+
+export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPageProps) {
+  const [accounts, setAccounts] = useState<AntigravityAccount[]>(state.antigravity_accounts);
+  const [switchTarget, setSwitchTarget] = useState<SwitchTargetOption>("classic");
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [showOauthSettings, setShowOauthSettings] = useState(false);
+  const [clientId, setClientId] = useState("");
+  const [clientSecret, setClientSecret] = useState("");
+
+  useEffect(() => {
+    setAccounts(state.antigravity_accounts);
+  }, [state.antigravity_accounts]);
+
+  const reloadAccounts = async () => {
+    const list = await listAntigravityAccounts();
+    setAccounts(list);
+    await onRefreshState();
+  };
+
+  const handleCapture = async () => {
+    setBusyKey("capture");
+    try {
+      const capTarget = switchTarget === "ide" ? "ide" : "auto";
+      const saved = await captureCurrentAntigravityAccount(capTarget);
+      onNotify("success", `Сохранён активный аккаунт ${saved.email}.`);
+      await reloadAccounts();
+    } catch (err) {
+      onNotify("error", String(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleImport = async () => {
+    setBusyKey("import");
+    try {
+      const imported = await importAntigravityToolsAccounts();
+      setAccounts(imported);
+      await onRefreshState();
+      onNotify("success", `Импортировано аккаунтов: ${imported.length}.`);
+    } catch (err) {
+      onNotify("error", String(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRefreshQuotas = async (accountId?: string) => {
+    setBusyKey(accountId ? `quota:${accountId}` : "quota:all");
+    try {
+      const updated = await refreshAntigravityQuotas(accountId);
+      setAccounts(updated);
+      await onRefreshState();
+      onNotify("info", "Квоты моделей обновлены.");
+    } catch (err) {
+      onNotify("error", String(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSwitch = async (acc: AntigravityAccount) => {
+    setBusyKey(`switch:${acc.id}`);
+    try {
+      const res = await switchAntigravityAccount({
+        accountId: acc.id,
+        target: switchTarget,
+        allowRestartFallback: true,
+      });
+      const notes = [res.classic?.detail, res.ide?.detail].filter(Boolean).join(" | ");
+      onNotify("success", notes || `Переключено на ${res.email}.`);
+      await reloadAccounts();
+    } catch (err) {
+      onNotify("error", String(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDelete = async (acc: AntigravityAccount) => {
+    setBusyKey(`del:${acc.id}`);
+    try {
+      await deleteAntigravityAccount(acc.id);
+      onNotify("info", `Аккаунт ${acc.email} удалён из хранилища.`);
+      await reloadAccounts();
+    } catch (err) {
+      onNotify("error", String(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSaveOauth = async (clear = false) => {
+    setBusyKey("oauth");
+    try {
+      const configured = await saveAntigravityOauthClient({
+        clientId: clear ? null : clientId.trim() || null,
+        clientSecret: clear ? null : clientSecret.trim() || null,
+      });
+      setClientId("");
+      setClientSecret("");
+      await onRefreshState();
+      onNotify(
+        "success",
+        configured
+          ? "OAuth Client ID/Secret сохранены в DPAPI для автообновления просроченных токенов."
+          : "OAuth Client ID/Secret удалены.",
+      );
+    } catch (err) {
+      onNotify("error", String(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  return (
+    <div className="page-stack" style={{ display: "grid", gap: "14px" }}>
+      <section className="card">
+        <div className="card-header">
+          <div>
+            <h2 className="card-title">Аккаунты Antigravity и квоты моделей</h2>
+            <p className="card-subtitle">
+              Смена Google-аккаунта на лету: в Antigravity Classic перезапускается только дочерний{" "}
+              <code>language_server</code> (окно не закрывается), в Antigravity IDE база{" "}
+              <code>state.vscdb</code> обновляется с безопасным перезапуском. Токены шифруются через DPAPI.
+            </p>
+          </div>
+          <div className="toolbar-group" style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+            <span className={`pill ${state.antigravity_classic_running ? "pill-success" : ""}`}>
+              Classic: {state.antigravity_classic_running ? "запущен" : "не запущен"}
+            </span>
+            <span className={`pill ${state.antigravity_ide_running ? "pill-success" : ""}`}>
+              IDE: {state.antigravity_ide_running ? "запущена" : "не запущена"}
+            </span>
+          </div>
+        </div>
+
+        <div className="toolbar" style={{ flexWrap: "wrap", gap: "10px", marginTop: "10px" }}>
+          <div className="toolbar-group">
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busyKey !== null}
+              onClick={() => void handleCapture()}
+            >
+              {busyKey === "capture" ? "Захват..." : "Захватить текущий аккаунт"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busyKey !== null}
+              onClick={() => void handleImport()}
+            >
+              {busyKey === "import" ? "Импорт..." : "Импорт из .antigravity_tools"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busyKey !== null || accounts.length === 0}
+              onClick={() => void handleRefreshQuotas()}
+            >
+              {busyKey === "quota:all" ? "Обновление..." : "Обновить все квоты"}
+            </button>
+          </div>
+
+          <div className="segmented" role="group" aria-label="Целевой клиент переключения">
+            <button
+              type="button"
+              className={`segmented-btn${switchTarget === "classic" ? " active" : ""}`}
+              onClick={() => setSwitchTarget("classic")}
+            >
+              Classic (на лету)
+            </button>
+            <button
+              type="button"
+              className={`segmented-btn${switchTarget === "ide" ? " active" : ""}`}
+              onClick={() => setSwitchTarget("ide")}
+            >
+              IDE (с перезапуском)
+            </button>
+            <button
+              type="button"
+              className={`segmented-btn${switchTarget === "both" ? " active" : ""}`}
+              onClick={() => setSwitchTarget("both")}
+            >
+              Оба клиента
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {accounts.length === 0 ? (
+        <section className="card">
+          <p className="card-subtitle">
+            Сохранённых аккаунтов пока нет. Нажмите <strong>«Захватить текущий аккаунт»</strong> (если вы уже
+            вошли в Antigravity) или <strong>«Импорт из .antigravity_tools»</strong>, чтобы перенести
+            аккаунты из AntigravityManager.
+          </p>
+        </section>
+      ) : (
+        <div style={{ display: "grid", gap: "12px" }}>
+          {accounts.map((acc) => {
+            const isActive = state.active_antigravity_account_id === acc.id;
+            const quota = acc.quota;
+            return (
+              <section key={acc.id} className={`card${isActive ? " profile-card active" : ""}`}>
+                <div className="card-header">
+                  <div>
+                    <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                      <strong style={{ fontSize: "1rem" }}>{acc.email}</strong>
+                      {acc.name && <span className="card-subtitle">({acc.name})</span>}
+                      {isActive && <span className="pill pill-success">Активный</span>}
+                      {quota?.tier && <span className="pill pill-accent">{quota.tier}</span>}
+                      <span className="pill">{sourceLabel(acc.source)}</span>
+                    </div>
+                    {acc.project_id && (
+                      <div className="card-subtitle" style={{ marginTop: "4px" }}>
+                        Project: <code>{acc.project_id}</code>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="toolbar-group" style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={busyKey !== null}
+                      onClick={() => void handleSwitch(acc)}
+                    >
+                      {busyKey === `switch:${acc.id}` ? "Переключение..." : "Переключить"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={busyKey !== null}
+                      onClick={() => void handleRefreshQuotas(acc.id)}
+                    >
+                      {busyKey === `quota:${acc.id}` ? "Запрос..." : "Квота"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      disabled={busyKey !== null}
+                      onClick={() => void handleDelete(acc)}
+                    >
+                      Удалить
+                    </button>
+                  </div>
+                </div>
+
+                {quota?.error && (
+                  <p className="card-subtitle" style={{ color: "#f59e0b", marginTop: "8px" }}>
+                    Примечание по квоте: {quota.error}
+                  </p>
+                )}
+
+                {quota && quota.models.length > 0 ? (
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fill, minmax(230px, 1fr))",
+                      gap: "10px",
+                      marginTop: "12px",
+                    }}
+                  >
+                    {quota.models.map((m) => (
+                      <div
+                        key={m.model_id}
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: "8px",
+                          background: "var(--bg-elevated, rgba(255,255,255,0.03))",
+                          border: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            fontSize: "0.85rem",
+                            marginBottom: "6px",
+                            gap: "6px",
+                          }}
+                        >
+                          <span title={m.model_id} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {m.display_name || m.model_id}
+                          </span>
+                          <strong>{m.remaining_percent}%</strong>
+                        </div>
+                        <div className="progress-bar-track" style={{ height: "6px" }}>
+                          <div
+                            className="progress-bar-fill"
+                            style={{
+                              width: `${m.remaining_percent}%`,
+                              backgroundColor: quotaBarColor(m.remaining_percent),
+                            }}
+                          />
+                        </div>
+                        <div className="card-subtitle" style={{ fontSize: "0.75rem", marginTop: "4px" }}>
+                          Сброс: {formatResetTime(m.reset_time)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  !quota?.error && (
+                    <p className="card-subtitle" style={{ marginTop: "8px" }}>
+                      Квоты моделей ещё не загружены — нажмите «Квота».
+                    </p>
+                  )
+                )}
+              </section>
+            );
+          })}
+        </div>
+      )}
+
+      <section className="card">
+        <div className="card-header">
+          <div>
+            <h3 className="card-title">Автообновление OAuth-токенов (необязательно)</h3>
+            <p className="card-subtitle">
+              Если вы хотите обновлять квоты неактивных аккаунтов с истёкшим{" "}
+              <code>access_token</code> прямо из AgentAIProxy, укажите собственный Google OAuth{" "}
+              <code>Client ID</code> / <code>Client Secret</code> (шифруются в Windows DPAPI). Статус:{" "}
+              <strong>{state.antigravity_oauth_configured ? "настроено" : "не задано"}</strong>.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => setShowOauthSettings((v) => !v)}
+          >
+            {showOauthSettings ? "Скрыть" : "Настроить"}
+          </button>
+        </div>
+
+        {showOauthSettings && (
+          <div style={{ display: "grid", gap: "8px", marginTop: "10px", maxWidth: "520px" }}>
+            <input
+              type="text"
+              className="input"
+              placeholder="Google OAuth Client ID"
+              value={clientId}
+              onChange={(e) => setClientId(e.target.value)}
+            />
+            <input
+              type="password"
+              className="input"
+              placeholder="Google OAuth Client Secret"
+              value={clientSecret}
+              onChange={(e) => setClientSecret(e.target.value)}
+            />
+            <div style={{ display: "flex", gap: "8px" }}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={busyKey !== null}
+                onClick={() => void handleSaveOauth(false)}
+              >
+                Сохранить в DPAPI
+              </button>
+              {state.antigravity_oauth_configured && (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={busyKey !== null}
+                  onClick={() => void handleSaveOauth(true)}
+                >
+                  Очистить
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

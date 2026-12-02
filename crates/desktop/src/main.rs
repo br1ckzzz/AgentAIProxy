@@ -159,6 +159,14 @@ fn main() -> ExitCode {
             commands::run_service_diagnostics,
             commands::run_client_audit,
             commands::run_system_conflict_scan,
+            // Antigravity Accounts & Quotas (Tab 6)
+            commands::list_antigravity_accounts,
+            commands::capture_current_antigravity_account,
+            commands::import_antigravity_tools_accounts,
+            commands::switch_antigravity_account,
+            commands::refresh_antigravity_quotas,
+            commands::delete_antigravity_account,
+            commands::save_antigravity_oauth_client,
         ]);
 
     let app = match builder.build(tauri::generate_context!()) {

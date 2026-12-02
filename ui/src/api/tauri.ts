@@ -3,6 +3,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ActionRouteResult,
   AiService,
+  AntigravityAccount,
+  AntigravitySwitchResult,
   AppEntry,
   AppStateSnapshot,
   AutoRouteProgress,
@@ -123,6 +125,11 @@ const PREVIEW_STATE: AppStateSnapshot = {
   latest_update: null,
   preferred_bridge_port: null,
   preferred_socks_port: null,
+  antigravity_accounts: [],
+  active_antigravity_account_id: null,
+  antigravity_classic_running: false,
+  antigravity_ide_running: false,
+  antigravity_oauth_configured: false,
 };
 
 const PREVIEW_APPS: AppEntry[] = [
@@ -560,6 +567,37 @@ export const runClientAudit = (): Promise<ClientAuditItem[]> => callBackend("run
 
 export const runSystemConflictScan = (): Promise<SystemConflictReport> =>
   callBackend("run_system_conflict_scan");
+
+// =============================================================================
+// Antigravity Accounts & Quotas (7 commands)
+// =============================================================================
+
+export const listAntigravityAccounts = (): Promise<AntigravityAccount[]> =>
+  callBackend("list_antigravity_accounts", undefined, () => []);
+
+export const captureCurrentAntigravityAccount = (
+  target?: "auto" | "classic" | "ide",
+): Promise<AntigravityAccount> => callBackend("capture_current_antigravity_account", { target });
+
+export const importAntigravityToolsAccounts = (): Promise<AntigravityAccount[]> =>
+  callBackend("import_antigravity_tools_accounts");
+
+export const switchAntigravityAccount = (params: {
+  accountId: string;
+  target?: "classic" | "ide" | "both";
+  allowRestartFallback?: boolean;
+}): Promise<AntigravitySwitchResult> => callBackend("switch_antigravity_account", params);
+
+export const refreshAntigravityQuotas = (accountId?: string): Promise<AntigravityAccount[]> =>
+  callBackend("refresh_antigravity_quotas", { accountId });
+
+export const deleteAntigravityAccount = (accountId: string): Promise<boolean> =>
+  callBackend("delete_antigravity_account", { accountId }, () => true);
+
+export const saveAntigravityOauthClient = (params: {
+  clientId: string | null;
+  clientSecret: string | null;
+}): Promise<boolean> => callBackend("save_antigravity_oauth_client", params);
 
 // =============================================================================
 // Streaming Event Subscriptions (6 channels)

@@ -161,6 +161,50 @@ export interface AppStateSnapshot {
   latest_update: UpdateStatus | null;
   preferred_bridge_port: number | null;
   preferred_socks_port: number | null;
+  antigravity_accounts: AntigravityAccount[];
+  active_antigravity_account_id: string | null;
+  antigravity_classic_running: boolean;
+  antigravity_ide_running: boolean;
+  antigravity_oauth_configured: boolean;
+}
+
+export interface AntigravityModelQuota {
+  model_id: string;
+  display_name: string;
+  remaining_percent: number;
+  reset_time: string | null;
+}
+
+export interface AntigravityQuotaSnapshot {
+  tier: string | null;
+  models: AntigravityModelQuota[];
+  fetched_at_ms: number;
+  error: string | null;
+}
+
+export interface AntigravityAccount {
+  id: string;
+  email: string;
+  name: string | null;
+  project_id: string | null;
+  expiry_iso: string | null;
+  source: string;
+  last_used_ms: number;
+  quota: AntigravityQuotaSnapshot | null;
+}
+
+export interface ClientSwitchStatus {
+  mode: string;
+  restarted_client: boolean;
+  detail: string;
+}
+
+export interface AntigravitySwitchResult {
+  account_id: string;
+  email: string;
+  target: string;
+  classic: ClientSwitchStatus | null;
+  ide: ClientSwitchStatus | null;
 }
 
 export interface SubscriptionView {
@@ -374,4 +418,4 @@ export interface ActionRouteResult {
   summary_message: string;
 }
 
-export type TabId = "apps" | "connection" | "dns" | "logs" | "diagnostics";
+export type TabId = "apps" | "connection" | "accounts" | "dns" | "logs" | "diagnostics";

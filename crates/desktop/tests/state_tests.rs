@@ -974,6 +974,63 @@ async fn update_app_paths_persists_overrides_and_resets_cleanly() {
         assert!(coord.clear_traffic_events());
         assert!(coord.get_traffic_events().is_empty());
 
+        // Antigravity accounts import: tokens stay ONLY in DPAPI SecretStore, never in config.v1.json
+        let ag_dir = tmp.path().join("antigravity_tools_accounts");
+        std::fs::create_dir_all(&ag_dir).unwrap();
+        std::fs::write(
+            ag_dir.join("acc.json"),
+            serde_json::json!({
+                "email": "dpapi-check@example.com",
+                "name": "DPAPI Check",
+                "token": {
+                    "access_token": "ya29.super-secret-access-token",
+                    "refresh_token": "1//super-secret-refresh-token",
+                    "token_type": "Bearer",
+                    "expiry_timestamp": 1800000000,
+                    "project_id": "proj-dpapi"
+                },
+                "quota": {
+                    "subscription_tier": "FREE",
+                    "last_updated": 1796000000,
+                    "models": [
+                        {
+                            "name": "gemini-3-pro",
+                            "display_name": "Gemini 3 Pro",
+                            "percentage": 90,
+                            "reset_time": "2026-12-04T00:00:00Z"
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let imported = coord
+            .import_antigravity_tools_accounts_from_dir(&ag_dir)
+            .await
+            .unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].email, "dpapi-check@example.com");
+
+        let config_json = std::fs::read_to_string(tmp.path().join("config").join("config.v1.json"))
+            .unwrap();
+        assert!(!config_json.contains("ya29.super-secret-access-token"));
+        assert!(!config_json.contains("1//super-secret-refresh-token"));
+
+        let sw = coord
+            .switch_antigravity_account(&imported[0].id, "classic", false)
+            .await
+            .unwrap();
+        assert_eq!(sw.email, "dpapi-check@example.com");
+        assert!(
+            coord
+                .delete_antigravity_account(&imported[0].id)
+                .await
+                .unwrap()
+        );
+        assert!(coord.list_antigravity_accounts().await.is_empty());
+
         coord.shutdown().await;
     })
     .await

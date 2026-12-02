@@ -800,5 +800,242 @@ fn user_path_prepend_and_remove_helpers_dedup_and_preserve_order() {
     );
 }
 
+#[test]
+fn antigravity_ide_oauth_proto_roundtrip_preserves_other_sentinels() {
+    use agent_ai_proxy_app_manager::antigravity::{
+        IdeOAuthProto, decode_ide_oauth_proto, upsert_ide_oauth_proto,
+    };
+    use base64::Engine as _;
+
+    // Hand-craft an initial outer blob with a non-oauth sentinel entry `authStateWithContextSentinelKey`
+    fn encode_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            } else {
+                out.push(b | 0x80);
+            }
+        }
+    }
+    fn push_ld(out: &mut Vec<u8>, fno: u32, bytes: &[u8]) {
+        encode_varint(out, ((fno as u64) << 3) | 2);
+        encode_varint(out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+
+    let mut ctx_val = Vec::new();
+    push_ld(&mut ctx_val, 1, b"opaque-auth-context-payload");
+    let mut ctx_entry = Vec::new();
+    push_ld(&mut ctx_entry, 1, b"authStateWithContextSentinelKey");
+    push_ld(&mut ctx_entry, 2, &ctx_val);
+    let mut outer = Vec::new();
+    push_ld(&mut outer, 1, &ctx_entry);
+    let initial_b64 = base64::engine::general_purpose::STANDARD.encode(outer);
+
+    let updated_b64 = upsert_ide_oauth_proto(
+        Some(&initial_b64),
+        &IdeOAuthProto {
+            access_token: "ya29.test-access-token".to_string(),
+            token_type: "Bearer".to_string(),
+            refresh_token: "1//test-refresh-token".to_string(),
+            expiry_unix_secs: Some(1_800_000_000),
+        },
+    )
+    .unwrap();
+
+    let decoded_raw = base64::engine::general_purpose::STANDARD
+        .decode(&updated_b64)
+        .unwrap();
+    let decoded_lossy = String::from_utf8_lossy(&decoded_raw);
+    assert!(
+        decoded_lossy.contains("authStateWithContextSentinelKey"),
+        "other sentinel entries must be preserved"
+    );
+    assert!(
+        decoded_lossy.contains("opaque-auth-context-payload"),
+        "other sentinel payload must stay intact"
+    );
+
+    let oauth = decode_ide_oauth_proto(&updated_b64).unwrap().unwrap();
+    assert_eq!(oauth.access_token, "ya29.test-access-token");
+    assert_eq!(oauth.token_type, "Bearer");
+    assert_eq!(oauth.refresh_token, "1//test-refresh-token");
+    assert_eq!(oauth.expiry_unix_secs, Some(1_800_000_000));
+}
+
+#[test]
+fn antigravity_ide_sqlite_read_write_and_backup_roundtrip() {
+    use agent_ai_proxy_app_manager::antigravity::{
+        AntigravityTokenSecret, read_ide_account_from_db, write_ide_account_to_db,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("state.vscdb");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ItemTable (key, value) VALUES (?1, ?2)",
+            [
+                "antigravityAuthStatus",
+                r#"{"name":"Old Name","email":"old@example.com","apiKey":"ya29.old","customFlag":true}"#,
+            ],
+        )
+        .unwrap();
+    }
+
+    write_ide_account_to_db(
+        &db_path,
+        "new@example.com",
+        Some("New User"),
+        &AntigravityTokenSecret {
+            access_token: "ya29.new-token".to_string(),
+            refresh_token: "1//new-refresh".to_string(),
+            token_type: "Bearer".to_string(),
+            expiry: Some("2026-12-03T10:00:00Z".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(
+        db_path.with_extension("vscdb.agproxy.bak").is_file(),
+        "SQLite backup must be created prior to write"
+    );
+
+    let readback = read_ide_account_from_db(&db_path).unwrap().unwrap();
+    assert_eq!(readback.email, "new@example.com");
+    assert_eq!(readback.name.as_deref(), Some("New User"));
+    assert_eq!(readback.token.access_token, "ya29.new-token");
+    assert_eq!(readback.token.refresh_token, "1//new-refresh");
+
+    // Verify unknown keys inside antigravityAuthStatus JSON survived intact.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let raw_auth: String = conn
+        .query_row(
+            "SELECT value FROM ItemTable WHERE key = 'antigravityAuthStatus'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(raw_auth.contains("\"customFlag\":true"));
+}
+
+#[test]
+fn antigravity_tools_account_importer_loads_tokens_and_quotas() {
+    use agent_ai_proxy_app_manager::antigravity::import_accounts_from_dir;
+
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("broken.json"), b"{not valid json").unwrap();
+    std::fs::write(
+        tmp.path().join("acc1.json"),
+        serde_json::json!({
+            "email": "tooluser@example.com",
+            "name": "Tool User",
+            "token": {
+                "access_token": "ya29.tool-acc",
+                "refresh_token": "1//tool-ref",
+                "expiry_timestamp": 1800000000,
+                "token_type": "Bearer",
+                "project_id": "bamboo-proj-42"
+            },
+            "quota": {
+                "subscription_tier": "PRO",
+                "last_updated": 1796000000,
+                "is_forbidden": false,
+                "models": [
+                    {
+                        "name": "gemini-3.1-pro",
+                        "display_name": "Gemini 3.1 Pro",
+                        "percentage": 75,
+                        "reset_time": "2026-12-04T00:00:00Z"
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let imported = import_accounts_from_dir(tmp.path()).unwrap();
+    assert_eq!(imported.len(), 1);
+    assert_eq!(imported[0].email, "tooluser@example.com");
+    assert_eq!(imported[0].project_id.as_deref(), Some("bamboo-proj-42"));
+    assert_eq!(imported[0].token.access_token, "ya29.tool-acc");
+    let quota = imported[0].quota.as_ref().unwrap();
+    assert_eq!(quota.tier.as_deref(), Some("PRO"));
+    assert_eq!(quota.models.len(), 1);
+    assert_eq!(quota.models[0].remaining_percent, 75);
+}
+
+#[tokio::test]
+async fn antigravity_quota_fetcher_parses_load_code_assist_and_models() {
+    use agent_ai_proxy_app_manager::antigravity::fetch_quota_with_base;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("loadCodeAssist") {
+                    serde_json::json!({
+                        "cloudaicompanionProject": "mock-proj-99",
+                        "paidTier": { "id": "ULTRA" }
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "models": {
+                            "gemini-3-pro-high": {
+                                "displayName": "Gemini 3 Pro (High)",
+                                "quotaInfo": {
+                                    "remainingFraction": 0.42,
+                                    "resetTime": "2026-12-03T12:00:00Z"
+                                }
+                            },
+                            "internal-hidden": {
+                                "displayName": "No Quota"
+                            }
+                        }
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let (project_id, snap) = fetch_quota_with_base(&[&base], "ya29.mock-token", None, None)
+        .await
+        .unwrap();
+    assert_eq!(project_id.as_deref(), Some("mock-proj-99"));
+    assert_eq!(snap.tier.as_deref(), Some("ULTRA"));
+    assert_eq!(snap.models.len(), 1);
+    assert_eq!(snap.models[0].model_id, "gemini-3-pro-high");
+    assert_eq!(snap.models[0].remaining_percent, 42);
+    assert_eq!(
+        snap.models[0].reset_time.as_deref(),
+        Some("2026-12-03T12:00:00Z")
+    );
+}
+
 #[allow(dead_code)]
 fn _unused(_p: PathBuf) {}

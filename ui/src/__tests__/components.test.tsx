@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type {
+  AntigravityAccount,
   AppEntry,
   AppStateSnapshot,
   LogEntry,
@@ -10,6 +11,13 @@ import type {
 } from "../types/backend";
 
 const mockApi = vi.hoisted(() => ({
+  captureCurrentAntigravityAccount: vi.fn(),
+  deleteAntigravityAccount: vi.fn(),
+  importAntigravityToolsAccounts: vi.fn(),
+  listAntigravityAccounts: vi.fn(),
+  refreshAntigravityQuotas: vi.fn(),
+  saveAntigravityOauthClient: vi.fn(),
+  switchAntigravityAccount: vi.fn(),
   addCustomApp: vi.fn(),
   launchApp: vi.fn(),
   pickFile: vi.fn(),
@@ -48,6 +56,7 @@ const mockApi = vi.hoisted(() => ({
 
 vi.mock("../api/tauri", () => mockApi);
 
+import { AccountsPage } from "../pages/AccountsPage";
 import { AppsPage } from "../pages/AppsPage";
 import { ConnectionPage } from "../pages/ConnectionPage";
 import { LogsPage } from "../pages/LogsPage";
@@ -89,6 +98,11 @@ const BASE_STATE: AppStateSnapshot = {
   latest_update: null,
   preferred_bridge_port: 18080,
   preferred_socks_port: 18081,
+  antigravity_accounts: [],
+  active_antigravity_account_id: null,
+  antigravity_classic_running: false,
+  antigravity_ide_running: false,
+  antigravity_oauth_configured: false,
 };
 
 afterEach(() => {
@@ -292,6 +306,68 @@ describe("LogsPage component", () => {
     await waitFor(() => {
       expect(mockApi.clearTrafficEvents).toHaveBeenCalledTimes(1);
       expect(onClearLocalTraffic).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+describe("AccountsPage component", () => {
+  it("renders Antigravity account quotas and triggers hot-switch", async () => {
+    const acc: AntigravityAccount = {
+      id: "ag-user-1",
+      email: "user@example.com",
+      name: "Test User",
+      project_id: "proj-123",
+      expiry_iso: "2026-12-03T00:00:00Z",
+      source: "classic",
+      last_used_ms: 1000,
+      quota: {
+        tier: "PRO",
+        fetched_at_ms: 1700000000000,
+        error: null,
+        models: [
+          {
+            model_id: "gemini-3-pro",
+            display_name: "Gemini 3 Pro",
+            remaining_percent: 85,
+            reset_time: "2026-12-03T06:00:00Z",
+          },
+        ],
+      },
+    };
+    const stateWithAcc: AppStateSnapshot = {
+      ...BASE_STATE,
+      antigravity_accounts: [acc],
+      active_antigravity_account_id: "ag-user-1",
+      antigravity_classic_running: true,
+    };
+    mockApi.listAntigravityAccounts.mockResolvedValue([acc]);
+    mockApi.switchAntigravityAccount.mockResolvedValue({
+      account_id: "ag-user-1",
+      email: "user@example.com",
+      target: "classic",
+      classic: {
+        mode: "hot_switched",
+        restarted_client: false,
+        detail: "Аккаунт переключён на лету",
+      },
+      ide: null,
+    });
+
+    const onRefreshState = vi.fn().mockResolvedValue(undefined);
+    render(<AccountsPage state={stateWithAcc} onRefreshState={onRefreshState} onNotify={vi.fn()} />);
+
+    expect(screen.getByText("user@example.com")).toBeTruthy();
+    expect(screen.getByText("Gemini 3 Pro")).toBeTruthy();
+    expect(screen.getByText("85%")).toBeTruthy();
+    expect(screen.getByText("Classic: запущен")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Переключить" }));
+    await waitFor(() => {
+      expect(mockApi.switchAntigravityAccount).toHaveBeenCalledWith({
+        accountId: "ag-user-1",
+        target: "classic",
+        allowRestartFallback: true,
+      });
     });
   });
 });
