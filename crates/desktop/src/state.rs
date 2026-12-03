@@ -15,8 +15,8 @@ use crate::file_dialog::{FilePickerKind, pick_file_dialog};
 use agent_ai_proxy_app_manager::antigravity::{
     AntigravityProcessStatus, AntigravityTokenSecret, CapturedAntigravityAccount,
     ClassicCredentialPayload, ClientSwitchStatus, SwitchTarget,
-    default_antigravity_tools_accounts_dir, default_ide_state_db_path, fetch_antigravity_quota,
-    hot_switch_classic, import_accounts_from_dir, is_token_expiring_soon,
+    default_antigravity_tools_accounts_dir, default_ide_state_db_path, discover_all_local_accounts,
+    fetch_antigravity_quota, hot_switch_classic, import_accounts_from_path, is_token_expiring_soon,
     list_antigravity_process_status, read_classic_credential, read_ide_account_from_db,
     refresh_google_access_token, switch_ide_account,
 };
@@ -3127,9 +3127,55 @@ impl AppCoordinator {
     }
 
     pub async fn import_antigravity_tools_accounts(&self) -> Result<Vec<AntigravityAccount>> {
-        let dir = default_antigravity_tools_accounts_dir()
-            .ok_or_else(|| DesktopError::NotFound("USERPROFILE is not set".to_string()))?;
-        self.import_antigravity_tools_accounts_from_dir(&dir).await
+        if self.is_test {
+            let dir = default_antigravity_tools_accounts_dir()
+                .ok_or_else(|| DesktopError::NotFound("USERPROFILE is not set".to_string()))?;
+            return self.import_antigravity_tools_accounts_from_dir(&dir).await;
+        }
+        self.scan_all_antigravity_accounts().await
+    }
+
+    pub async fn scan_all_antigravity_accounts(&self) -> Result<Vec<AntigravityAccount>> {
+        if self.is_test {
+            return Ok(self.snapshot_config().antigravity_accounts);
+        }
+        let discovered = tokio::task::spawn_blocking(discover_all_local_accounts)
+            .await
+            .map_err(|e| DesktopError::InvalidInput(format!("scan task failed: {e}")))?;
+
+        if discovered.is_empty() {
+            return Err(DesktopError::NotFound(
+                "На ПК не найдено аккаунтов Antigravity (проверены .antigravity-agent/cloud_accounts.db, .antigravity_tools, AntigravityManager, Antigravity IDE и Classic)."
+                    .to_string(),
+            ));
+        }
+
+        let count = discovered.len();
+        for item in discovered {
+            let _ = self.upsert_captured_account(item, false)?;
+        }
+
+        self.logger.push(
+            LogLevel::Info,
+            "Antigravity",
+            format!("Discovered and imported {count} local Antigravity account(s)"),
+        );
+        self.refresh_tray_now();
+        Ok(self.snapshot_config().antigravity_accounts)
+    }
+
+    pub async fn import_antigravity_accounts_from_path(
+        &self,
+        path: &str,
+    ) -> Result<Vec<AntigravityAccount>> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "Укажите путь к папке или файлу аккаунтов".to_string(),
+            ));
+        }
+        self.import_antigravity_tools_accounts_from_dir(Path::new(trimmed))
+            .await
     }
 
     pub async fn import_antigravity_tools_accounts_from_dir(
@@ -3137,13 +3183,13 @@ impl AppCoordinator {
         dir: &Path,
     ) -> Result<Vec<AntigravityAccount>> {
         let dir_owned = dir.to_path_buf();
-        let imported = tokio::task::spawn_blocking(move || import_accounts_from_dir(&dir_owned))
+        let imported = tokio::task::spawn_blocking(move || import_accounts_from_path(&dir_owned))
             .await
             .map_err(|e| DesktopError::InvalidInput(format!("import task failed: {e}")))??;
 
         if imported.is_empty() {
             return Err(DesktopError::NotFound(format!(
-                "В `{}` не найдено JSON-аккаунтов для импорта.",
+                "В `{}` не найдено аккаунтов Antigravity (.json, cloud_accounts.db или state.vscdb).",
                 dir.display()
             )));
         }

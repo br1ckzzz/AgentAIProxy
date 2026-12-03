@@ -49,10 +49,10 @@ pub enum CoreError {
 pub type Result<T> = std::result::Result<T, CoreError>;
 
 pub use config::{
-    AntigravityAccount, AntigravityModelQuota, AntigravityQuotaSnapshot, AppConfig,
-    CONFIG_FILE_NAME, CONFIG_VERSION, ConfigStore, DnsProtocol, DnsRoutingScope, DnsServerConfig,
-    DpiStrategy, ProfileKind, ProfileSubscription, ProxyProfile, SocksVersion, ThemeMode,
-    XrayProtocol, XraySummary,
+    AntigravityAccount, AntigravityModelQuota, AntigravityQuotaGroup, AntigravityQuotaSnapshot,
+    AppConfig, CONFIG_FILE_NAME, CONFIG_VERSION, ConfigStore, DnsProtocol, DnsRoutingScope,
+    DnsServerConfig, DpiStrategy, ProfileKind, ProfileSubscription, ProxyProfile, SocksVersion,
+    ThemeMode, XrayProtocol, XraySummary,
 };
 pub use dpapi::SecretStore;
 pub use job_object::KillOnDropJob;

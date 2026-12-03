@@ -13,10 +13,12 @@ import type {
 const mockApi = vi.hoisted(() => ({
   captureCurrentAntigravityAccount: vi.fn(),
   deleteAntigravityAccount: vi.fn(),
+  importAntigravityAccountsFromPath: vi.fn(),
   importAntigravityToolsAccounts: vi.fn(),
   listAntigravityAccounts: vi.fn(),
   refreshAntigravityQuotas: vi.fn(),
   saveAntigravityOauthClient: vi.fn(),
+  scanAllAntigravityAccounts: vi.fn(),
   switchAntigravityAccount: vi.fn(),
   addCustomApp: vi.fn(),
   launchApp: vi.fn(),
@@ -311,25 +313,69 @@ describe("LogsPage component", () => {
 });
 
 describe("AccountsPage component", () => {
-  it("renders Antigravity account quotas and triggers hot-switch", async () => {
+  it("shows flagship quotas immediately, hides legacy models under accordion, and triggers hot-switch & PC scan", async () => {
     const acc: AntigravityAccount = {
       id: "ag-user-1",
       email: "user@example.com",
       name: "Test User",
       project_id: "proj-123",
       expiry_iso: "2026-12-03T00:00:00Z",
-      source: "classic",
+      source: "antigravity_manager_db",
       last_used_ms: 1000,
       quota: {
         tier: "PRO",
         fetched_at_ms: 1700000000000,
         error: null,
+        groups: [
+          {
+            group_name: "Gemini Models",
+            window_label: "5h",
+            remaining_percent: 100,
+            reset_time: "2026-12-03T06:00:00Z",
+          },
+        ],
         models: [
           {
-            model_id: "gemini-3-pro",
-            display_name: "Gemini 3 Pro",
+            model_id: "claude-opus-5-5-high",
+            display_name: "Claude Opus 5.5 (High)",
+            remaining_percent: 95,
+            reset_time: "2026-12-03T06:00:00Z",
+          },
+          {
+            model_id: "claude-sonnet-4-6",
+            display_name: "Claude Sonnet 4.6",
+            remaining_percent: 88,
+            reset_time: null,
+          },
+          {
+            model_id: "gemini-4-argon-high",
+            display_name: "Gemini 4 Argon (High)",
             remaining_percent: 85,
             reset_time: "2026-12-03T06:00:00Z",
+          },
+          {
+            model_id: "gemini-3.8-flash-high",
+            display_name: "Gemini 3.8 Flash (High)",
+            remaining_percent: 100,
+            reset_time: null,
+          },
+          {
+            model_id: "gpt-oss-120b-medium",
+            display_name: "GPT-OSS 120B (Medium)",
+            remaining_percent: 100,
+            reset_time: null,
+          },
+          {
+            model_id: "gemini-2.5-flash",
+            display_name: "Gemini 2.5 Flash Legacy",
+            remaining_percent: 82,
+            reset_time: null,
+          },
+          {
+            model_id: "gemini-3.5-flash-low",
+            display_name: "Gemini 3.5 Flash (Low)",
+            remaining_percent: 82,
+            reset_time: null,
           },
         ],
       },
@@ -341,6 +387,7 @@ describe("AccountsPage component", () => {
       antigravity_classic_running: true,
     };
     mockApi.listAntigravityAccounts.mockResolvedValue([acc]);
+    mockApi.scanAllAntigravityAccounts.mockResolvedValue([acc]);
     mockApi.switchAntigravityAccount.mockResolvedValue({
       account_id: "ag-user-1",
       email: "user@example.com",
@@ -357,9 +404,21 @@ describe("AccountsPage component", () => {
     render(<AccountsPage state={stateWithAcc} onRefreshState={onRefreshState} onNotify={vi.fn()} />);
 
     expect(screen.getByText("user@example.com")).toBeTruthy();
-    expect(screen.getByText("Gemini 3 Pro")).toBeTruthy();
-    expect(screen.getByText("85%")).toBeTruthy();
+    expect(screen.getByText("Gemini 4 Argon (High)")).toBeTruthy();
+    expect(screen.getByText("Claude Opus 5.5 (High)")).toBeTruthy();
     expect(screen.getByText("Classic: запущен")).toBeTruthy();
+    expect(screen.getByText(/Gemini Models \(5h\): 100%/i)).toBeTruthy();
+    // Legacy models must stay hidden until accordion is expanded
+    expect(screen.queryByText("Gemini 2.5 Flash Legacy")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /Старые и доп\. модели \(2\)/i }));
+    expect(screen.getByText("Gemini 2.5 Flash Legacy")).toBeTruthy();
+    expect(screen.getByText("Gemini 3.5 Flash (Low)")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Сканировать ПК на аккаунты" }));
+    await waitFor(() => {
+      expect(mockApi.scanAllAntigravityAccounts).toHaveBeenCalledTimes(1);
+    });
 
     fireEvent.click(screen.getByRole("button", { name: "Переключить" }));
     await waitFor(() => {

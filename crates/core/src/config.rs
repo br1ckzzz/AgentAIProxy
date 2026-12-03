@@ -176,12 +176,23 @@ pub struct AntigravityModelQuota {
     pub reset_time: Option<String>,
 }
 
+/// Aggregated quota window group (e.g. Gemini Models 5h / Weekly, Claude & GPT Weekly).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AntigravityQuotaGroup {
+    pub group_name: String,
+    pub window_label: String,
+    pub remaining_percent: u8,
+    pub reset_time: Option<String>,
+}
+
 /// Cached quota summary for an Antigravity account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AntigravityQuotaSnapshot {
     pub tier: Option<String>,
     pub models: Vec<AntigravityModelQuota>,
+    pub groups: Vec<AntigravityQuotaGroup>,
     pub fetched_at_ms: u64,
     pub error: Option<String>,
 }

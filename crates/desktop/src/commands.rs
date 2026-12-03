@@ -647,6 +647,24 @@ pub async fn import_antigravity_tools_accounts(
 }
 
 #[tauri::command]
+pub async fn scan_all_antigravity_accounts(
+    state: State<'_, Arc<AppCoordinator>>,
+) -> CmdResult<Vec<AntigravityAccount>> {
+    state.scan_all_antigravity_accounts().await.map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn import_antigravity_accounts_from_path(
+    state: State<'_, Arc<AppCoordinator>>,
+    path: String,
+) -> CmdResult<Vec<AntigravityAccount>> {
+    state
+        .import_antigravity_accounts_from_path(&path)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn switch_antigravity_account(
     state: State<'_, Arc<AppCoordinator>>,
     account_id: String,

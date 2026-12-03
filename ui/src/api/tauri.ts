@@ -299,7 +299,7 @@ export const updateAppPaths = (params: {
 }): Promise<AppEntry> => callBackend("update_app_paths", params);
 
 export const pickFile = (
-  filterKind: "exe" | "config" | "any",
+  filterKind: "exe" | "config" | "any" | "folder",
   initialPath?: string,
 ): Promise<string | null> =>
   callBackend("pick_file", { filterKind, initialPath }, () => null);
@@ -581,6 +581,12 @@ export const captureCurrentAntigravityAccount = (
 
 export const importAntigravityToolsAccounts = (): Promise<AntigravityAccount[]> =>
   callBackend("import_antigravity_tools_accounts");
+
+export const scanAllAntigravityAccounts = (): Promise<AntigravityAccount[]> =>
+  callBackend("scan_all_antigravity_accounts");
+
+export const importAntigravityAccountsFromPath = (path: string): Promise<AntigravityAccount[]> =>
+  callBackend("import_antigravity_accounts_from_path", { path });
 
 export const switchAntigravityAccount = (params: {
   accountId: string;

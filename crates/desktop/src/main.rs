@@ -163,6 +163,8 @@ fn main() -> ExitCode {
             commands::list_antigravity_accounts,
             commands::capture_current_antigravity_account,
             commands::import_antigravity_tools_accounts,
+            commands::scan_all_antigravity_accounts,
+            commands::import_antigravity_accounts_from_path,
             commands::switch_antigravity_account,
             commands::refresh_antigravity_quotas,
             commands::delete_antigravity_account,

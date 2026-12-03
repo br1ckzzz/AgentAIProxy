@@ -43,6 +43,9 @@ mod imp {
         initial_path: Option<PathBuf>,
         owner_hwnd: Option<isize>,
     ) -> Result<Option<PathBuf>, String> {
+        if kind == FilePickerKind::Folder {
+            return open_folder_picker_blocking(initial_path);
+        }
         let (title, filter_raw) = match kind {
             FilePickerKind::Exe => (
                 "Выберите исполняемый файл (.exe / .cmd / .bat)",
@@ -52,7 +55,9 @@ mod imp {
                 "Выберите файл конфигурации (.json / .xml)",
                 "Файлы настроек (*.json;*.xml)\0*.json;*.xml\0Все файлы (*.*)\0*.*\0\0",
             ),
-            FilePickerKind::Any => ("Выберите файл", "Все файлы (*.*)\0*.*\0\0"),
+            FilePickerKind::Any | FilePickerKind::Folder => {
+                ("Выберите файл", "Все файлы (*.*)\0*.*\0\0")
+            }
         };
 
         let mut file_buf = vec![0u16; MAX_PATH_UTF16];
@@ -122,6 +127,62 @@ mod imp {
             &file_buf[..end],
         ))))
     }
+
+    fn open_folder_picker_blocking(
+        initial_path: Option<PathBuf>,
+    ) -> Result<Option<PathBuf>, String> {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ps = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .map(|r| r.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+            });
+
+        let initial_dir = initial_path
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = 'Выберите папку с аккаунтами Antigravity (.json, cloud_accounts.db или профили)'
+$dlg.UseDescriptionForTitle = $true
+$dlg.ShowNewFolderButton = $false
+if (-not [string]::IsNullOrWhiteSpace($env:AGENT_AI_INITIAL_DIR) -and (Test-Path -LiteralPath $env:AGENT_AI_INITIAL_DIR)) {
+    $dlg.SelectedPath = $env:AGENT_AI_INITIAL_DIR
+}
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    Write-Output $dlg.SelectedPath
+}
+"#;
+        let output = Command::new(&ps)
+            .args(["-NoLogo", "-NoProfile", "-STA", "-Command", script])
+            .env("AGENT_AI_INITIAL_DIR", &initial_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("failed launching folder picker: {e}"))?;
+
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("folder picker failed: {}", err.trim()));
+        }
+        let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if picked.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(PathBuf::from(picked)))
+        }
+    }
 }
 
 use std::path::{Path, PathBuf};
@@ -132,6 +193,7 @@ pub enum FilePickerKind {
     Exe,
     Config,
     Any,
+    Folder,
 }
 
 impl FilePickerKind {
@@ -144,6 +206,7 @@ impl FilePickerKind {
         {
             "config" | "json" | "xml" => Self::Config,
             "any" | "all" => Self::Any,
+            "folder" | "dir" | "directory" => Self::Folder,
             _ => Self::Exe,
         }
     }

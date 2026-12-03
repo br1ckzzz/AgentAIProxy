@@ -2,13 +2,15 @@ import { useEffect, useState } from "react";
 import {
   captureCurrentAntigravityAccount,
   deleteAntigravityAccount,
-  importAntigravityToolsAccounts,
+  importAntigravityAccountsFromPath,
   listAntigravityAccounts,
+  pickFile,
   refreshAntigravityQuotas,
   saveAntigravityOauthClient,
+  scanAllAntigravityAccounts,
   switchAntigravityAccount,
 } from "../api/tauri";
-import type { AntigravityAccount, AppStateSnapshot } from "../types/backend";
+import type { AntigravityAccount, AntigravityModelQuota, AppStateSnapshot } from "../types/backend";
 
 interface AccountsPageProps {
   state: AppStateSnapshot;
@@ -42,17 +44,149 @@ function sourceLabel(source: string): string {
       return "Classic (Credential Manager)";
     case "ide":
       return "Antigravity IDE (SQLite)";
+    case "antigravity_manager_db":
+      return "AntigravityManager (DB)";
     case "antigravity_tools":
-      return "Импорт .antigravity_tools";
+      return "Импорт (.json)";
     default:
       return source;
   }
+}
+
+function pickBestCandidate(
+  models: AntigravityModelQuota[],
+  patterns: RegExp[],
+): AntigravityModelQuota | undefined {
+  for (const re of patterns) {
+    const hit = models.find((m) => re.test(m.model_id));
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+/**
+ * Splits full model quota list into crisp flagship primary models (visible right away)
+ * and remaining legacy/variant models (collapsed into an accordion).
+ */
+export function splitQuotaModels(models: AntigravityModelQuota[]): {
+  primary: AntigravityModelQuota[];
+  secondary: AntigravityModelQuota[];
+} {
+  if (models.length <= 5) {
+    return { primary: models, secondary: [] };
+  }
+
+  const chosen = new Set<string>();
+  const primary: AntigravityModelQuota[] = [];
+  const add = (m: AntigravityModelQuota | undefined) => {
+    if (m && !chosen.has(m.model_id)) {
+      chosen.add(m.model_id);
+      primary.push(m);
+    }
+  };
+
+  add(
+    pickBestCandidate(models, [
+      /^claude-opus-5.*-high$/i,
+      /^claude-opus-5/i,
+      /^claude-opus-4-6-thinking$/i,
+      /^claude-opus-4-6/i,
+      /^claude-opus/i,
+    ]),
+  );
+  add(
+    pickBestCandidate(models, [
+      /^claude-sonnet-5.*-high$/i,
+      /^claude-sonnet-5/i,
+      /^claude-sonnet-4-6$/i,
+      /^claude-sonnet-4-6/i,
+      /^claude-sonnet/i,
+    ]),
+  );
+  add(
+    pickBestCandidate(models, [
+      /^gemini-4-.*-high$/i,
+      /^gemini-4-/i,
+      /^gemini-3\.1-pro-high$/i,
+      /^gemini-pro-agent$/i,
+      /^gemini-2\.5-pro$/i,
+    ]),
+  );
+  add(
+    pickBestCandidate(models, [
+      /^gemini-3\.9-flash-high$/i,
+      /^gemini-3\.8-flash-high$/i,
+      /^gemini-3\.7-flash-high$/i,
+      /^gemini-3\.6-flash-high$/i,
+      /^gemini-3-flash$/i,
+      /^gemini-3\.\d+-flash$/i,
+    ]),
+  );
+  add(pickBestCandidate(models, [/^gpt-oss-120b/i]));
+
+  if (primary.length === 0) {
+    const fallback = models.slice(0, 5);
+    const fallbackIds = new Set(fallback.map((m) => m.model_id));
+    return {
+      primary: fallback,
+      secondary: models.filter((m) => !fallbackIds.has(m.model_id)),
+    };
+  }
+
+  const secondary = models.filter((m) => !chosen.has(m.model_id));
+  return { primary, secondary };
+}
+
+function renderQuotaCard(m: AntigravityModelQuota) {
+  return (
+    <div
+      key={m.model_id}
+      style={{
+        padding: "8px 10px",
+        borderRadius: "8px",
+        background: "var(--bg-elevated, rgba(255,255,255,0.03))",
+        border: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          fontSize: "0.85rem",
+          marginBottom: "6px",
+          gap: "6px",
+        }}
+      >
+        <span
+          title={m.model_id}
+          style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+        >
+          {m.display_name || m.model_id}
+        </span>
+        <strong>{m.remaining_percent}%</strong>
+      </div>
+      <div className="progress-bar-track" style={{ height: "6px" }}>
+        <div
+          className="progress-bar-fill"
+          style={{
+            width: `${m.remaining_percent}%`,
+            backgroundColor: quotaBarColor(m.remaining_percent),
+          }}
+        />
+      </div>
+      <div className="card-subtitle" style={{ fontSize: "0.75rem", marginTop: "4px" }}>
+        Сброс: {formatResetTime(m.reset_time)}
+      </div>
+    </div>
+  );
 }
 
 export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPageProps) {
   const [accounts, setAccounts] = useState<AntigravityAccount[]>(state.antigravity_accounts);
   const [switchTarget, setSwitchTarget] = useState<SwitchTargetOption>("classic");
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [expandedModels, setExpandedModels] = useState<Record<string, boolean>>({});
   const [showOauthSettings, setShowOauthSettings] = useState(false);
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
@@ -81,13 +215,29 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
     }
   };
 
-  const handleImport = async () => {
-    setBusyKey("import");
+  const handleScanAll = async () => {
+    setBusyKey("scan");
     try {
-      const imported = await importAntigravityToolsAccounts();
+      const found = await scanAllAntigravityAccounts();
+      setAccounts(found);
+      await onRefreshState();
+      onNotify("success", `Найдено аккаунтов в системе: ${found.length}.`);
+    } catch (err) {
+      onNotify("error", String(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handlePickFolderImport = async () => {
+    setBusyKey("folder");
+    try {
+      const picked = await pickFile("folder");
+      if (!picked) return;
+      const imported = await importAntigravityAccountsFromPath(picked);
       setAccounts(imported);
       await onRefreshState();
-      onNotify("success", `Импортировано аккаунтов: ${imported.length}.`);
+      onNotify("success", `Импорт из папки завершён: всего аккаунтов ${imported.length}.`);
     } catch (err) {
       onNotify("error", String(err));
     } finally {
@@ -186,22 +336,30 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
         </div>
 
         <div className="toolbar" style={{ flexWrap: "wrap", gap: "10px", marginTop: "10px" }}>
-          <div className="toolbar-group">
+          <div className="toolbar-group" style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
             <button
               type="button"
               className="btn btn-primary"
               disabled={busyKey !== null}
-              onClick={() => void handleCapture()}
+              onClick={() => void handleScanAll()}
             >
-              {busyKey === "capture" ? "Захват..." : "Захватить текущий аккаунт"}
+              {busyKey === "scan" ? "Сканирование..." : "Сканировать ПК на аккаунты"}
             </button>
             <button
               type="button"
               className="btn btn-secondary"
               disabled={busyKey !== null}
-              onClick={() => void handleImport()}
+              onClick={() => void handlePickFolderImport()}
             >
-              {busyKey === "import" ? "Импорт..." : "Импорт из .antigravity_tools"}
+              {busyKey === "folder" ? "Выбор папки..." : "Сканировать папку…"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busyKey !== null}
+              onClick={() => void handleCapture()}
+            >
+              {busyKey === "capture" ? "Захват..." : "Захватить текущий"}
             </button>
             <button
               type="button"
@@ -242,9 +400,10 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
       {accounts.length === 0 ? (
         <section className="card">
           <p className="card-subtitle">
-            Сохранённых аккаунтов пока нет. Нажмите <strong>«Захватить текущий аккаунт»</strong> (если вы уже
-            вошли в Antigravity) или <strong>«Импорт из .antigravity_tools»</strong>, чтобы перенести
-            аккаунты из AntigravityManager.
+            Сохранённых аккаунтов пока нет. Нажмите <strong>«Сканировать ПК на аккаунты»</strong> (автоматически
+            проверяет <code>.antigravity-agent/cloud_accounts.db</code>, <code>.antigravity_tools</code>, профили
+            AntigravityManager, IDE и Classic) или выберите произвольную папку через{" "}
+            <strong>«Сканировать папку…»</strong>.
           </p>
         </section>
       ) : (
@@ -252,6 +411,10 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
           {accounts.map((acc) => {
             const isActive = state.active_antigravity_account_id === acc.id;
             const quota = acc.quota;
+            const { primary, secondary } = splitQuotaModels(quota?.models ?? []);
+            const isExpanded = Boolean(expandedModels[acc.id]);
+            const groups = quota?.groups ?? [];
+
             return (
               <section key={acc.id} className={`card${isActive ? " profile-card active" : ""}`}>
                 <div className="card-header">
@@ -304,55 +467,71 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                   </p>
                 )}
 
-                {quota && quota.models.length > 0 ? (
-                  <div
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "repeat(auto-fill, minmax(230px, 1fr))",
-                      gap: "10px",
-                      marginTop: "12px",
-                    }}
-                  >
-                    {quota.models.map((m) => (
-                      <div
-                        key={m.model_id}
-                        style={{
-                          padding: "8px 10px",
-                          borderRadius: "8px",
-                          background: "var(--bg-elevated, rgba(255,255,255,0.03))",
-                          border: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
-                        }}
+                {groups.length > 0 && (
+                  <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginTop: "10px" }}>
+                    {groups.map((g, idx) => (
+                      <span
+                        key={`${g.group_name}-${g.window_label}-${idx}`}
+                        className={`pill ${
+                          g.remaining_percent >= 50
+                            ? "pill-success"
+                            : g.remaining_percent >= 20
+                              ? "pill-warn"
+                              : "pill-danger"
+                        }`}
+                        title={g.reset_time ? `Сброс: ${formatResetTime(g.reset_time)}` : undefined}
                       >
-                        <div
-                          style={{
-                            display: "flex",
-                            justifyContent: "space-between",
-                            alignItems: "center",
-                            fontSize: "0.85rem",
-                            marginBottom: "6px",
-                            gap: "6px",
-                          }}
-                        >
-                          <span title={m.model_id} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {m.display_name || m.model_id}
-                          </span>
-                          <strong>{m.remaining_percent}%</strong>
-                        </div>
-                        <div className="progress-bar-track" style={{ height: "6px" }}>
-                          <div
-                            className="progress-bar-fill"
-                            style={{
-                              width: `${m.remaining_percent}%`,
-                              backgroundColor: quotaBarColor(m.remaining_percent),
-                            }}
-                          />
-                        </div>
-                        <div className="card-subtitle" style={{ fontSize: "0.75rem", marginTop: "4px" }}>
-                          Сброс: {formatResetTime(m.reset_time)}
-                        </div>
-                      </div>
+                        {g.group_name} ({g.window_label}): {g.remaining_percent}%
+                      </span>
                     ))}
                   </div>
+                )}
+
+                {primary.length > 0 ? (
+                  <>
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))",
+                        gap: "10px",
+                        marginTop: "12px",
+                      }}
+                    >
+                      {primary.map(renderQuotaCard)}
+                    </div>
+
+                    {secondary.length > 0 && (
+                      <div style={{ marginTop: "10px" }}>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() =>
+                            setExpandedModels((prev) => ({
+                              ...prev,
+                              [acc.id]: !prev[acc.id],
+                            }))
+                          }
+                        >
+                          {isExpanded
+                            ? `▲ Скрыть старые и доп. модели (${secondary.length})`
+                            : `▼ Старые и доп. модели (${secondary.length})`}
+                        </button>
+
+                        {isExpanded && (
+                          <div
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))",
+                              gap: "10px",
+                              marginTop: "8px",
+                            }}
+                          >
+                            {secondary.map(renderQuotaCard)}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
                 ) : (
                   !quota?.error && (
                     <p className="card-subtitle" style={{ marginTop: "8px" }}>

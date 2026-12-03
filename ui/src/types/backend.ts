@@ -175,9 +175,17 @@ export interface AntigravityModelQuota {
   reset_time: string | null;
 }
 
+export interface AntigravityQuotaGroup {
+  group_name: string;
+  window_label: string;
+  remaining_percent: number;
+  reset_time: string | null;
+}
+
 export interface AntigravityQuotaSnapshot {
   tier: string | null;
   models: AntigravityModelQuota[];
+  groups?: AntigravityQuotaGroup[];
   fetched_at_ms: number;
   error: string | null;
 }

@@ -4,7 +4,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agent_ai_proxy_core::{AntigravityModelQuota, AntigravityQuotaSnapshot};
+use agent_ai_proxy_core::{AntigravityModelQuota, AntigravityQuotaGroup, AntigravityQuotaSnapshot};
 use base64::Engine as _;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
@@ -558,6 +558,24 @@ pub fn default_ide_state_db_path() -> Option<PathBuf> {
         })
 }
 
+/// Default path to `~/.antigravity-agent/cloud_accounts.db` used by newer AntigravityManager versions.
+pub fn default_cloud_accounts_db_path() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            PathBuf::from(v)
+                .join(".antigravity-agent")
+                .join("cloud_accounts.db")
+        })
+}
+
+/// Default path to `%APPDATA%\AntigravityManager\profiles`.
+pub fn default_manager_profiles_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|v| PathBuf::from(v).join("AntigravityManager").join("profiles"))
+}
+
 /// Default path to `~/.antigravity_tools/accounts` for one-click migration/import.
 pub fn default_antigravity_tools_accounts_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
@@ -1091,126 +1109,271 @@ pub fn import_accounts_from_dir(dir: &Path) -> Result<Vec<CapturedAntigravityAcc
 
     let mut out = Vec::new();
     for path in paths {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            continue;
-        };
-        let email = val
-            .get("email")
-            .and_then(|v| v.as_str())
-            .or_else(|| val.pointer("/token/email").and_then(|v| v.as_str()))
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let Some(email) = email else {
-            continue;
-        };
-        let access_token = val
-            .pointer("/token/access_token")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let refresh_token = val
-            .pointer("/token/refresh_token")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if access_token.is_empty() && refresh_token.is_empty() {
-            continue;
+        if let Some(acc) = parse_account_json_file(&path) {
+            out.push(acc);
         }
-        let expiry_ts = val
-            .pointer("/token/expiry_timestamp")
-            .and_then(|v| v.as_i64());
-        let expires_in = val.pointer("/token/expires_in").and_then(|v| v.as_i64());
-        let expiry = val
-            .pointer("/token/expiry")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .or_else(|| expiry_ts.map(unix_secs_to_iso_utc));
-
-        let quota = parse_imported_quota(&val);
-
-        out.push(CapturedAntigravityAccount {
-            email: email.to_string(),
-            name: val
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            project_id: val
-                .pointer("/token/project_id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            source: "antigravity_tools".to_string(),
-            token: AntigravityTokenSecret {
-                access_token,
-                refresh_token,
-                token_type: val
-                    .pointer("/token/token_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Bearer")
-                    .to_string(),
-                expiry,
-                expires_in,
-                id_token: val
-                    .pointer("/token/id_token")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                writer_id: Some("AgentAIProxy".to_string()),
-                auth_method: Some("personal".to_string()),
-            },
-            quota,
-        });
     }
     Ok(out)
 }
 
-fn parse_imported_quota(val: &serde_json::Value) -> Option<AntigravityQuotaSnapshot> {
-    let q = val.get("quota")?;
+fn parse_account_json_file(path: &Path) -> Option<CapturedAntigravityAccount> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let email = val
+        .get("email")
+        .and_then(|v| v.as_str())
+        .or_else(|| val.pointer("/token/email").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let name = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let token_val = val.get("token")?;
+    let quota = val.get("quota").and_then(parse_imported_quota_value);
+    build_captured_from_token_json(email, name, token_val, quota, "antigravity_tools")
+}
+
+fn build_captured_from_token_json(
+    email: &str,
+    name: Option<String>,
+    token_val: &serde_json::Value,
+    quota: Option<AntigravityQuotaSnapshot>,
+    source: &str,
+) -> Option<CapturedAntigravityAccount> {
+    let access_token = token_val
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let refresh_token = token_val
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if access_token.is_empty() && refresh_token.is_empty() {
+        return None;
+    }
+    let expiry_ts = token_val.get("expiry_timestamp").and_then(|v| v.as_i64());
+    let expires_in = token_val.get("expires_in").and_then(|v| v.as_i64());
+    let expiry = token_val
+        .get("expiry")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| expiry_ts.map(unix_secs_to_iso_utc));
+
+    Some(CapturedAntigravityAccount {
+        email: email.trim().to_string(),
+        name,
+        project_id: token_val
+            .get("project_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        source: source.to_string(),
+        token: AntigravityTokenSecret {
+            access_token,
+            refresh_token,
+            token_type: token_val
+                .get("token_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Bearer")
+                .to_string(),
+            expiry,
+            expires_in,
+            id_token: token_val
+                .get("id_token")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            writer_id: Some("AgentAIProxy".to_string()),
+            auth_method: Some("personal".to_string()),
+        },
+        quota,
+    })
+}
+
+/// Imports accounts stored in AntigravityManager's SQLite database (`~/.antigravity-agent/cloud_accounts.db`).
+pub fn import_accounts_from_sqlite_db(db_path: &Path) -> Result<Vec<CapturedAntigravityAccount>> {
+    if !db_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let conn =
+        Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| {
+            AppManagerError::Process(format!("failed opening `{}`: {e}", db_path.display()))
+        })?;
+
+    let has_accounts: bool = conn
+        .query_row(
+            "SELECT count(*) > 0 FROM sqlite_master WHERE type='table' AND name='accounts'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_accounts {
+        return Ok(Vec::new());
+    }
+
+    let mut stmt = conn
+        .prepare("SELECT email, name, token_json, quota_json, last_used FROM accounts")
+        .map_err(|e| AppManagerError::Process(format!("failed querying accounts table: {e}")))?;
+
+    let rows = stmt
+        .query_map([], |row| {
+            let email: String = row.get(0)?;
+            let name: Option<String> = row.get(1).ok();
+            let token_json: String = row.get(2)?;
+            let quota_json: Option<String> = row.get(3).ok();
+            let last_used: Option<u64> = row.get(4).ok();
+            Ok((email, name, token_json, quota_json, last_used))
+        })
+        .map_err(|e| AppManagerError::Process(format!("failed iterating accounts table: {e}")))?;
+
+    let mut out = Vec::new();
+    for item in rows.flatten() {
+        let (email, name, token_str, quota_str, last_used) = item;
+        let email_clean = email.trim();
+        if email_clean.is_empty() {
+            continue;
+        }
+        let Ok(token_val) = serde_json::from_str::<serde_json::Value>(&token_str) else {
+            continue;
+        };
+        let mut quota = quota_str
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|v| parse_imported_quota_value(&v));
+        if let Some(ref mut q) = quota
+            && let Some(lu) = last_used
+            && lu > 0
+            && q.fetched_at_ms == 0
+        {
+            q.fetched_at_ms = if lu < 10_000_000_000 { lu * 1000 } else { lu };
+        }
+        if let Some(acc) = build_captured_from_token_json(
+            email_clean,
+            name.filter(|s| !s.trim().is_empty()),
+            &token_val,
+            quota,
+            "antigravity_manager_db",
+        ) {
+            out.push(acc);
+        }
+    }
+    Ok(out)
+}
+
+fn push_model_from_json(
+    models: &mut Vec<AntigravityModelQuota>,
+    model_id: &str,
+    item: &serde_json::Value,
+) {
+    let display_name = item
+        .get("display_name")
+        .or_else(|| item.get("displayName"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(model_id)
+        .to_string();
+    let pct = item
+        .get("percentage")
+        .and_then(|v| v.as_i64())
+        .or_else(|| {
+            item.get("remaining_fraction")
+                .or_else(|| item.get("remainingFraction"))
+                .and_then(|v| v.as_f64())
+                .map(|f| (f * 100.0).round() as i64)
+        })
+        .unwrap_or(0)
+        .clamp(0, 100) as u8;
+    let reset_time = item
+        .get("reset_time")
+        .or_else(|| item.get("resetTime"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    models.push(AntigravityModelQuota {
+        model_id: model_id.to_string(),
+        display_name,
+        remaining_percent: pct,
+        reset_time,
+    });
+}
+
+fn parse_imported_quota_value(q: &serde_json::Value) -> Option<AntigravityQuotaSnapshot> {
     let mut models = Vec::new();
-    if let Some(arr) = q.get("models").and_then(|v| v.as_array()) {
-        for item in arr {
-            let model_id = item
-                .get("name")
-                .or_else(|| item.get("model"))
+    match q.get("models") {
+        Some(serde_json::Value::Array(arr)) => {
+            for item in arr {
+                let model_id = item
+                    .get("name")
+                    .or_else(|| item.get("model"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .trim();
+                if !model_id.is_empty() {
+                    push_model_from_json(&mut models, model_id, item);
+                }
+            }
+        }
+        Some(serde_json::Value::Object(map)) => {
+            for (model_id, item) in map {
+                if !model_id.trim().is_empty() {
+                    push_model_from_json(&mut models, model_id.trim(), item);
+                }
+            }
+        }
+        _ => {}
+    }
+    models.sort_by(|a, b| a.model_id.cmp(&b.model_id));
+
+    let mut groups = Vec::new();
+    if let Some(arr) = q.get("quota_groups").and_then(|v| v.as_array()) {
+        for g in arr {
+            let group_name = g
+                .get("display_name")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .trim();
-            if model_id.is_empty() {
+            if group_name.is_empty() {
                 continue;
             }
-            let display_name = item
-                .get("display_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or(model_id)
-                .to_string();
-            let pct = item
-                .get("percentage")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0)
-                .clamp(0, 100) as u8;
-            let reset_time = item
-                .get("reset_time")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            models.push(AntigravityModelQuota {
-                model_id: model_id.to_string(),
-                display_name,
-                remaining_percent: pct,
-                reset_time,
-            });
+            if let Some(buckets) = g.get("buckets").and_then(|v| v.as_array()) {
+                for b in buckets {
+                    let window_label = b
+                        .get("window")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| b.get("display_name").and_then(|v| v.as_str()))
+                        .unwrap_or("limit")
+                        .to_string();
+                    let pct = b
+                        .get("remaining_fraction")
+                        .and_then(|v| v.as_f64())
+                        .map(|f| (f * 100.0).round().clamp(0.0, 100.0) as u8)
+                        .unwrap_or(0);
+                    let reset_time = b
+                        .get("reset_time")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    groups.push(AntigravityQuotaGroup {
+                        group_name: group_name.to_string(),
+                        window_label,
+                        remaining_percent: pct,
+                        reset_time,
+                    });
+                }
+            }
         }
     }
-    models.sort_by(|a, b| a.model_id.cmp(&b.model_id));
+
     let fetched_ms = q
         .get("last_updated")
+        .or_else(|| q.pointer("/subscription/checked_at"))
         .and_then(|v| v.as_u64())
         .map(|s| if s < 10_000_000_000 { s * 1000 } else { s })
         .unwrap_or_else(unix_now_ms);
@@ -1230,9 +1393,223 @@ fn parse_imported_quota(val: &serde_json::Value) -> Option<AntigravityQuotaSnaps
     Some(AntigravityQuotaSnapshot {
         tier,
         models,
+        groups,
         fetched_at_ms: fetched_ms,
         error,
     })
+}
+
+fn collect_accounts_recursive(dir: &Path, depth: usize, out: &mut Vec<CapturedAntigravityAccount>) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+
+    for path in paths {
+        if path.is_dir() {
+            let skip = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                matches!(
+                    n.to_ascii_lowercase().as_str(),
+                    "node_modules"
+                        | ".git"
+                        | "target"
+                        | "cache"
+                        | "code cache"
+                        | "gpucache"
+                        | "blob_storage"
+                        | "shadercache"
+                        | "dawngraphitecache"
+                        | "dawnwebgpucache"
+                )
+            });
+            if !skip {
+                collect_accounts_recursive(&path, depth + 1, out);
+            }
+        } else if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase);
+            match ext.as_deref() {
+                Some("json") => {
+                    if let Some(acc) = parse_account_json_file(&path) {
+                        out.push(acc);
+                    }
+                }
+                Some("db" | "sqlite") => {
+                    if let Ok(accs) = import_accounts_from_sqlite_db(&path) {
+                        out.extend(accs);
+                    }
+                }
+                Some("vscdb") => {
+                    if let Ok(Some(acc)) = read_ide_account_from_db(&path) {
+                        out.push(acc);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn merge_discovered_accounts(
+    items: Vec<CapturedAntigravityAccount>,
+) -> Vec<CapturedAntigravityAccount> {
+    let mut by_email: BTreeMap<String, CapturedAntigravityAccount> = BTreeMap::new();
+    for item in items {
+        let key = item.email.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        match by_email.get_mut(&key) {
+            Some(prev) => {
+                // Prefer newer / richer token and richer quota snapshot
+                let new_exp = item
+                    .token
+                    .expiry
+                    .as_deref()
+                    .and_then(parse_iso_to_unix_secs)
+                    .unwrap_or(0);
+                let prev_exp = prev
+                    .token
+                    .expiry
+                    .as_deref()
+                    .and_then(parse_iso_to_unix_secs)
+                    .unwrap_or(0);
+                if new_exp > prev_exp
+                    || (prev.token.access_token.is_empty() && !item.token.access_token.is_empty())
+                {
+                    let keep_refresh = if item.token.refresh_token.is_empty() {
+                        prev.token.refresh_token.clone()
+                    } else {
+                        item.token.refresh_token.clone()
+                    };
+                    prev.token = item.token;
+                    prev.token.refresh_token = keep_refresh;
+                    prev.source = item.source;
+                }
+                if prev.name.is_none() {
+                    prev.name = item.name;
+                }
+                if prev.project_id.is_none() {
+                    prev.project_id = item.project_id;
+                }
+                let item_has_better_quota = match (&prev.quota, &item.quota) {
+                    (None, Some(_)) => true,
+                    (Some(pq), Some(nq)) => {
+                        nq.groups.len() > pq.groups.len()
+                            || nq.models.len() > pq.models.len()
+                            || (nq.fetched_at_ms > pq.fetched_at_ms && nq.error.is_none())
+                    }
+                    _ => false,
+                };
+                if item_has_better_quota {
+                    prev.quota = item.quota;
+                }
+            }
+            None => {
+                by_email.insert(key, item);
+            }
+        }
+    }
+    by_email.into_values().collect()
+}
+
+/// Scans an arbitrary file or folder (up to depth 3) for Antigravity accounts
+/// (`*.json` exports, `cloud_accounts.db`, or IDE `state.vscdb`).
+pub fn import_accounts_from_path(root: &Path) -> Result<Vec<CapturedAntigravityAccount>> {
+    if !root.exists() {
+        return Ok(Vec::new());
+    }
+    let mut collected = Vec::new();
+    if root.is_file() {
+        let ext = root
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        match ext.as_deref() {
+            Some("json") => {
+                if let Some(acc) = parse_account_json_file(root) {
+                    collected.push(acc);
+                }
+            }
+            Some("db" | "sqlite") => {
+                collected.extend(import_accounts_from_sqlite_db(root)?);
+            }
+            Some("vscdb") => {
+                if let Some(acc) = read_ide_account_from_db(root)? {
+                    collected.push(acc);
+                }
+            }
+            _ => {}
+        }
+    } else if root.is_dir() {
+        collect_accounts_recursive(root, 0, &mut collected);
+    }
+    Ok(merge_discovered_accounts(collected))
+}
+
+/// Scans all standard Antigravity locations on this PC (`cloud_accounts.db`,
+/// `.antigravity_tools/accounts`, `AntigravityManager/profiles`, IDE `state.vscdb`,
+/// and Windows Credential Manager `gemini:antigravity`).
+pub fn discover_all_local_accounts() -> Vec<CapturedAntigravityAccount> {
+    let mut collected = Vec::new();
+
+    if let Some(db) = default_cloud_accounts_db_path()
+        && db.is_file()
+        && let Ok(accs) = import_accounts_from_sqlite_db(&db)
+    {
+        collected.extend(accs);
+    }
+
+    if let Some(tools_dir) = default_antigravity_tools_accounts_dir()
+        && tools_dir.is_dir()
+        && let Ok(accs) = import_accounts_from_dir(&tools_dir)
+    {
+        collected.extend(accs);
+    }
+
+    if let Some(profiles_dir) = default_manager_profiles_dir()
+        && profiles_dir.is_dir()
+        && let Ok(accs) = import_accounts_from_path(&profiles_dir)
+    {
+        collected.extend(accs);
+    }
+
+    if let Some(ide_db) = default_ide_state_db_path()
+        && let Ok(Some(acc)) = read_ide_account_from_db(&ide_db)
+    {
+        collected.push(acc);
+    }
+
+    if let Ok(Some(cred)) = read_classic_credential()
+        && let Some(email) = cred.id_token_email.as_deref().map(str::trim)
+        && !email.is_empty()
+    {
+        collected.push(CapturedAntigravityAccount {
+            email: email.to_string(),
+            name: None,
+            project_id: None,
+            source: "classic".to_string(),
+            token: AntigravityTokenSecret {
+                access_token: cred.token.access_token,
+                refresh_token: cred.token.refresh_token,
+                token_type: cred.token.token_type,
+                expiry: cred.token.expiry,
+                expires_in: cred.token.expires_in,
+                id_token: None,
+                writer_id: cred.writer_id,
+                auth_method: cred.auth_method,
+            },
+            quota: None,
+        });
+    }
+
+    merge_discovered_accounts(collected)
 }
 
 fn build_http_client(bridge_port: Option<u16>) -> Result<reqwest::Client> {
@@ -1448,6 +1825,7 @@ pub async fn fetch_quota_with_base(
             AntigravityQuotaSnapshot {
                 tier,
                 models,
+                groups: Vec::new(),
                 fetched_at_ms: unix_now_ms(),
                 error: None,
             },
