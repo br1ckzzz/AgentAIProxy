@@ -2866,7 +2866,17 @@ impl AppCoordinator {
                         acc.last_used_ms = now_ms;
                     }
                     if let Some(new_q) = captured.quota.clone() {
-                        acc.quota = Some(new_q);
+                        let replace = match &acc.quota {
+                            None => true,
+                            Some(old_q) => {
+                                new_q.error.is_none()
+                                    && (old_q.error.is_some()
+                                        || new_q.fetched_at_ms >= old_q.fetched_at_ms)
+                            }
+                        };
+                        if replace {
+                            acc.quota = Some(new_q);
+                        }
                     }
                     acc.id.clone()
                 }
@@ -2891,7 +2901,19 @@ impl AppCoordinator {
             (id, cfg.clone())
         };
 
-        self.save_account_secret(&account_id, &captured.token)?;
+        let mut merged_token = captured.token;
+        if let Ok(prev) = self.load_account_secret(&account_id) {
+            if merged_token.refresh_token.is_empty() {
+                merged_token.refresh_token = prev.refresh_token;
+            }
+            if merged_token.access_token.is_empty() {
+                merged_token.access_token = prev.access_token;
+            }
+            if merged_token.id_token.is_none() {
+                merged_token.id_token = prev.id_token;
+            }
+        }
+        self.save_account_secret(&account_id, &merged_token)?;
         self.persist_config(&updated_cfg)?;
         let saved = updated_cfg
             .antigravity_accounts
@@ -2905,39 +2927,7 @@ impl AppCoordinator {
         if self.is_test {
             return;
         }
-        let Ok(live_pairs) = tokio::task::spawn_blocking(|| {
-            let mut found = Vec::new();
-            if let Ok(Some(cred)) = read_classic_credential()
-                && let Some(email) = cred.id_token_email.as_deref().map(str::trim)
-                && !email.is_empty()
-            {
-                found.push(CapturedAntigravityAccount {
-                    email: email.to_string(),
-                    name: None,
-                    project_id: None,
-                    source: "classic".to_string(),
-                    token: AntigravityTokenSecret {
-                        access_token: cred.token.access_token,
-                        refresh_token: cred.token.refresh_token,
-                        token_type: cred.token.token_type,
-                        expiry: cred.token.expiry,
-                        expires_in: cred.token.expires_in,
-                        id_token: None,
-                        writer_id: cred.writer_id,
-                        auth_method: cred.auth_method,
-                    },
-                    quota: None,
-                });
-            }
-            if let Some(db_path) = default_ide_state_db_path()
-                && let Ok(Some(ide_acc)) = read_ide_account_from_db(&db_path)
-            {
-                found.push(ide_acc);
-            }
-            found
-        })
-        .await
-        else {
+        let Ok(live_pairs) = tokio::task::spawn_blocking(discover_all_local_accounts).await else {
             return;
         };
 
@@ -2946,21 +2936,35 @@ impl AppCoordinator {
         }
         let stored = self.snapshot_config().antigravity_accounts;
         for live in live_pairs {
-            if let Some(existing) = stored
+            let Some(existing) = stored
                 .iter()
                 .find(|a| a.email.eq_ignore_ascii_case(&live.email))
-                && !live.token.access_token.is_empty()
-            {
-                let should_update = match self.load_account_secret(&existing.id) {
+            else {
+                continue;
+            };
+            let live_exp = live
+                .token
+                .expiry
+                .as_deref()
+                .and_then(agent_ai_proxy_app_manager::antigravity::parse_iso_to_unix_secs)
+                .unwrap_or(0);
+            let prev_exp = existing
+                .expiry_iso
+                .as_deref()
+                .and_then(agent_ai_proxy_app_manager::antigravity::parse_iso_to_unix_secs)
+                .unwrap_or(0);
+            if !live.token.access_token.is_empty() || !live.token.refresh_token.is_empty() {
+                let should_update_token = match self.load_account_secret(&existing.id) {
                     Ok(prev) => {
-                        prev.access_token != live.token.access_token
+                        live_exp > prev_exp
+                            || (prev.access_token.is_empty() && !live.token.access_token.is_empty())
                             || (!live.token.refresh_token.is_empty()
-                                && prev.refresh_token != live.token.refresh_token)
+                                && prev.refresh_token.is_empty())
                     }
                     Err(_) => true,
                 };
-                if should_update {
-                    let mut merged = live.token;
+                if should_update_token {
+                    let mut merged = live.token.clone();
                     if let Ok(prev) = self.load_account_secret(&existing.id) {
                         if merged.refresh_token.is_empty() {
                             merged.refresh_token = prev.refresh_token;
@@ -2970,21 +2974,56 @@ impl AppCoordinator {
                         }
                     }
                     let _ = self.save_account_secret(&existing.id, &merged);
-                    if merged.expiry.is_some() {
-                        let updated_cfg = {
-                            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
-                            if let Some(acc) = cfg
-                                .antigravity_accounts
-                                .iter_mut()
-                                .find(|a| a.id == existing.id)
-                            {
-                                acc.expiry_iso = merged.expiry.clone();
-                            }
-                            cfg.clone()
-                        };
-                        let _ = self.persist_config(&updated_cfg);
-                    }
                 }
+            }
+
+            let synced_quota_is_newer = match (&existing.quota, &live.quota) {
+                (None, Some(nq)) => nq.error.is_none(),
+                (Some(pq), Some(nq)) => {
+                    nq.error.is_none()
+                        && (pq.error.is_some() || nq.fetched_at_ms > pq.fetched_at_ms)
+                }
+                _ => false,
+            };
+            if synced_quota_is_newer || live_exp > prev_exp {
+                let updated_cfg = {
+                    let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+                    if let Some(acc) = cfg
+                        .antigravity_accounts
+                        .iter_mut()
+                        .find(|a| a.id == existing.id)
+                    {
+                        if let Some(exp) = &live.token.expiry {
+                            let new_s =
+                                agent_ai_proxy_app_manager::antigravity::parse_iso_to_unix_secs(
+                                    exp,
+                                )
+                                .unwrap_or(0);
+                            let old_s = acc
+                                .expiry_iso
+                                .as_deref()
+                                .and_then(
+                                    agent_ai_proxy_app_manager::antigravity::parse_iso_to_unix_secs,
+                                )
+                                .unwrap_or(0);
+                            if new_s > old_s {
+                                acc.expiry_iso = Some(exp.clone());
+                            }
+                        }
+                        if synced_quota_is_newer {
+                            acc.quota = live.quota;
+                            acc.source = live.source;
+                        }
+                        if acc.project_id.is_none() {
+                            acc.project_id = live.project_id;
+                        }
+                        if acc.name.is_none() {
+                            acc.name = live.name;
+                        }
+                    }
+                    cfg.clone()
+                };
+                let _ = self.persist_config(&updated_cfg);
             }
         }
     }
@@ -2992,12 +3031,14 @@ impl AppCoordinator {
     async fn resolve_fresh_account_token(
         &self,
         account_id: &str,
+        force_refresh: bool,
     ) -> Result<AntigravityTokenSecret> {
         let mut secret = self.load_account_secret(account_id)?;
         if self.is_test || secret.refresh_token.trim().is_empty() {
             return Ok(secret);
         }
-        let needs_refresh = secret.access_token.trim().is_empty()
+        let needs_refresh = force_refresh
+            || secret.access_token.trim().is_empty()
             || is_token_expiring_soon(secret.expiry.as_deref());
         if !needs_refresh {
             return Ok(secret);
@@ -3225,7 +3266,7 @@ impl AppCoordinator {
                 DesktopError::NotFound(format!("Antigravity account `{account_id}` not found"))
             })?;
 
-        let secret = self.resolve_fresh_account_token(&account.id).await?;
+        let secret = self.resolve_fresh_account_token(&account.id, false).await?;
         let apps = self.scan_apps().await.unwrap_or_default();
         let classic_app = apps
             .iter()
@@ -3376,31 +3417,50 @@ impl AppCoordinator {
             Vec::with_capacity(targets.len());
 
         for acc in targets {
-            let secret = match self.resolve_fresh_account_token(&acc.id).await {
+            let secret = match self.resolve_fresh_account_token(&acc.id, false).await {
                 Ok(s) => s,
                 Err(e) => {
                     let mut snap = acc.quota.unwrap_or_default();
-                    snap.fetched_at_ms = unix_millis_u64();
                     snap.error = Some(redact_secrets(&e.to_string()));
                     updates.push((acc.id, acc.project_id, snap));
                     continue;
                 }
             };
 
-            match fetch_antigravity_quota(
+            let mut quota_res = fetch_antigravity_quota(
                 &secret.access_token,
                 acc.project_id.as_deref(),
                 bridge_port,
             )
-            .await
+            .await;
+
+            if let Err(ref err) = quota_res
+                && err.to_string().contains("HTTP 401")
+                && let Ok(refreshed) = self.resolve_fresh_account_token(&acc.id, true).await
+                && refreshed.access_token != secret.access_token
             {
+                quota_res = fetch_antigravity_quota(
+                    &refreshed.access_token,
+                    acc.project_id.as_deref(),
+                    bridge_port,
+                )
+                .await;
+            }
+
+            match quota_res {
                 Ok((proj, snap)) => {
                     updates.push((acc.id, proj.or(acc.project_id), snap));
                 }
                 Err(err) => {
                     let mut snap = acc.quota.unwrap_or_default();
-                    snap.fetched_at_ms = unix_millis_u64();
-                    snap.error = Some(redact_secrets(&err.to_string()));
+                    let raw_msg = redact_secrets(&err.to_string());
+                    snap.error = Some(
+                        if raw_msg.contains("HTTP 401") || raw_msg.contains("HTTP 403") {
+                            "Токен доступа истёк (401). Показана последняя кэшированная квота — откройте аккаунт в Antigravity или задайте Google OAuth Client ID/Secret внизу страницы для автообновления.".to_string()
+                        } else {
+                            raw_msg
+                        },
+                    );
                     updates.push((acc.id, acc.project_id, snap));
                 }
             }

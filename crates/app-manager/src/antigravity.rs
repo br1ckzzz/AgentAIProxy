@@ -1501,9 +1501,13 @@ fn merge_discovered_accounts(
                 let item_has_better_quota = match (&prev.quota, &item.quota) {
                     (None, Some(_)) => true,
                     (Some(pq), Some(nq)) => {
-                        nq.groups.len() > pq.groups.len()
-                            || nq.models.len() > pq.models.len()
-                            || (nq.fetched_at_ms > pq.fetched_at_ms && nq.error.is_none())
+                        if nq.error.is_none() && pq.error.is_some() {
+                            true
+                        } else if nq.fetched_at_ms != pq.fetched_at_ms {
+                            nq.fetched_at_ms > pq.fetched_at_ms
+                        } else {
+                            nq.groups.len() > pq.groups.len() || nq.models.len() > pq.models.len()
+                        }
                     }
                     _ => false,
                 };

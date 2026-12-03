@@ -1119,5 +1119,80 @@ fn antigravity_folder_scanner_reads_cloud_accounts_db_and_dedups_nested_json() {
     assert_eq!(q.groups[0].remaining_percent, 88);
 }
 
+#[test]
+fn antigravity_merge_prefers_newer_quota_even_when_older_file_has_more_models() {
+    use agent_ai_proxy_app_manager::antigravity::import_accounts_from_path;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let accounts_dir = tmp.path().join("accounts");
+    std::fs::create_dir_all(&accounts_dir).unwrap();
+
+    // Older September JSON has 2 models, while newer December SQLite DB has 1 model.
+    // Merge must pick the fresher timestamp instead of letting stale model count win.
+    let old_json = serde_json::json!({
+        "email": "user@example.com",
+        "name": "User Name",
+        "token": {
+            "access_token": "ya29.old_sept",
+            "refresh_token": "1//old_rt",
+            "expiry_timestamp": 1790607000
+        },
+        "quota": {
+            "subscription_tier": "PRO",
+            "last_updated": 1790606693_u64,
+            "models": [
+                { "name": "claude-opus-4-6-thinking", "percentage": 100 },
+                { "name": "gemini-3.1-pro-high", "percentage": 82 }
+            ]
+        }
+    });
+    std::fs::write(
+        accounts_dir.join("old_sept.json"),
+        serde_json::to_string_pretty(&old_json).unwrap(),
+    )
+    .unwrap();
+
+    let db_path = tmp.path().join("cloud_accounts.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE accounts (email TEXT, name TEXT, token_json TEXT, quota_json TEXT, last_used INTEGER)",
+            [],
+        )
+        .unwrap();
+        let token_json = serde_json::json!({
+            "access_token": "ya29.new_dec",
+            "refresh_token": "1//new_rt",
+            "expiry": "2026-12-01T12:00:00Z"
+        })
+        .to_string();
+        let quota_json = serde_json::json!({
+            "subscription_tier": "pro",
+            "subscription": { "checked_at": 1796111658083_u64 },
+            "models": {
+                "gemini-4-argon-high": {
+                    "display_name": "Gemini 4 Argon (High)",
+                    "remaining_fraction": 0.95
+                }
+            }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO accounts (email, name, token_json, quota_json, last_used) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params!["user@example.com", "User Name", token_json, quota_json, 1796111658_i64],
+        )
+        .unwrap();
+    }
+
+    let found = import_accounts_from_path(tmp.path()).unwrap();
+    assert_eq!(found.len(), 1);
+    let q = found[0].quota.as_ref().expect("merged quota expected");
+    assert_eq!(q.fetched_at_ms, 1796111658083);
+    assert_eq!(q.models.len(), 1);
+    assert_eq!(q.models[0].model_id, "gemini-4-argon-high");
+    assert_eq!(q.models[0].remaining_percent, 95);
+    assert_eq!(found[0].token.access_token, "ya29.new_dec");
+}
+
 #[allow(dead_code)]
 fn _unused(_p: PathBuf) {}

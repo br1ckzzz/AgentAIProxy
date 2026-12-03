@@ -429,4 +429,48 @@ describe("AccountsPage component", () => {
       });
     });
   });
+
+  it("renders scrollable .page-scroll container and opens OAuth settings from 401 note", () => {
+    const acc: AntigravityAccount = {
+      id: "ag-user-401",
+      email: "expired@example.com",
+      name: "Expired User",
+      project_id: "proj-401",
+      expiry_iso: "2026-12-01T12:00:00Z",
+      source: "cloud_accounts.db",
+      last_used_ms: 0,
+      quota: {
+        tier: "PRO",
+        fetched_at_ms: 1_796_111_658_083,
+        error: "Токен доступа истёк (401). Показана последняя кэшированная квота.",
+        groups: [],
+        models: [
+          {
+            model_id: "gemini-4-argon-high",
+            display_name: "Gemini 4 Argon (High)",
+            remaining_percent: 100,
+            reset_time: null,
+          },
+        ],
+      },
+    };
+    const stateWith401: AppStateSnapshot = {
+      ...BASE_STATE,
+      antigravity_accounts: [acc],
+      active_antigravity_account_id: "ag-user-401",
+      antigravity_oauth_configured: false,
+    };
+
+    const { container } = render(
+      <AccountsPage state={stateWith401} onRefreshState={vi.fn()} onNotify={vi.fn()} />
+    );
+
+    expect(container.querySelector(".page-scroll")).not.toBeNull();
+    expect(container.querySelector(".page-stack")).toBeNull();
+    expect(screen.queryByPlaceholderText("Google OAuth Client ID")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Настроить OAuth" }));
+    expect(screen.getByPlaceholderText("Google OAuth Client ID")).toBeTruthy();
+    expect(screen.getByPlaceholderText("Google OAuth Client Secret")).toBeTruthy();
+  });
 });

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   captureCurrentAntigravityAccount,
   deleteAntigravityAccount,
@@ -188,6 +188,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [expandedModels, setExpandedModels] = useState<Record<string, boolean>>({});
   const [showOauthSettings, setShowOauthSettings] = useState(false);
+  const oauthSectionRef = useRef<HTMLElement | null>(null);
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
 
@@ -314,10 +315,10 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
   };
 
   return (
-    <div className="page-stack" style={{ display: "grid", gap: "14px" }}>
-      <section className="card">
-        <div className="card-header">
-          <div>
+    <div className="page-scroll">
+      <section className="card" style={{ flexShrink: 0 }}>
+        <div className="card-header" style={{ flexWrap: "wrap", gap: "10px" }}>
+          <div style={{ minWidth: 0, flex: "1 1 240px" }}>
             <h2 className="card-title">Аккаунты Antigravity и квоты моделей</h2>
             <p className="card-subtitle">
               Смена Google-аккаунта на лету: в Antigravity Classic перезапускается только дочерний{" "}
@@ -407,7 +408,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
           </p>
         </section>
       ) : (
-        <div style={{ display: "grid", gap: "12px" }}>
+        <div style={{ display: "grid", gap: "12px", flexShrink: 0, minWidth: 0 }}>
           {accounts.map((acc) => {
             const isActive = state.active_antigravity_account_id === acc.id;
             const quota = acc.quota;
@@ -416,9 +417,13 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
             const groups = quota?.groups ?? [];
 
             return (
-              <section key={acc.id} className={`card${isActive ? " profile-card active" : ""}`}>
-                <div className="card-header">
-                  <div>
+              <section
+                key={acc.id}
+                className={`card${isActive ? " profile-card active" : ""}`}
+                style={{ flexShrink: 0 }}
+              >
+                <div className="card-header" style={{ flexWrap: "wrap", gap: "10px" }}>
+                  <div style={{ minWidth: 0, flex: "1 1 240px" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
                       <strong style={{ fontSize: "1rem" }}>{acc.email}</strong>
                       {acc.name && <span className="card-subtitle">({acc.name})</span>}
@@ -462,9 +467,34 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                 </div>
 
                 {quota?.error && (
-                  <p className="card-subtitle" style={{ color: "#f59e0b", marginTop: "8px" }}>
-                    Примечание по квоте: {quota.error}
-                  </p>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: "10px",
+                      flexWrap: "wrap",
+                      marginTop: "8px",
+                    }}
+                  >
+                    <p className="card-subtitle" style={{ color: "#f59e0b", margin: 0, flex: "1 1 260px" }}>
+                      Примечание по квоте: {quota.error}
+                    </p>
+                    {!state.antigravity_oauth_configured && quota.error.includes("401") && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => {
+                          setShowOauthSettings(true);
+                          window.setTimeout(() => {
+                            oauthSectionRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+                          }, 0);
+                        }}
+                      >
+                        Настроить OAuth
+                      </button>
+                    )}
+                  </div>
                 )}
 
                 {groups.length > 0 && (
@@ -545,9 +575,9 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
         </div>
       )}
 
-      <section className="card">
-        <div className="card-header">
-          <div>
+      <section ref={oauthSectionRef} className="card" style={{ flexShrink: 0 }}>
+        <div className="card-header" style={{ flexWrap: "wrap", gap: "10px" }}>
+          <div style={{ minWidth: 0, flex: "1 1 240px" }}>
             <h3 className="card-title">Автообновление OAuth-токенов (необязательно)</h3>
             <p className="card-subtitle">
               Если вы хотите обновлять квоты неактивных аккаунтов с истёкшим{" "}
