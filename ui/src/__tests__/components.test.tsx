@@ -313,7 +313,7 @@ describe("LogsPage component", () => {
 });
 
 describe("AccountsPage component", () => {
-  it("shows flagship quotas immediately, hides legacy models under accordion, and triggers hot-switch & PC scan", async () => {
+  it("shows subscription tier and flagship models without quotas, hides legacy models under accordion, and triggers hot-switch & PC scan", async () => {
     const acc: AntigravityAccount = {
       id: "ag-user-1",
       email: "user@example.com",
@@ -404,10 +404,13 @@ describe("AccountsPage component", () => {
     render(<AccountsPage state={stateWithAcc} onRefreshState={onRefreshState} onNotify={vi.fn()} />);
 
     expect(screen.getByText("user@example.com")).toBeTruthy();
+    expect(screen.getByText("Подписка: PRO")).toBeTruthy();
     expect(screen.getByText("Gemini 4 Argon (High)")).toBeTruthy();
     expect(screen.getByText("Claude Opus 5.5 (High)")).toBeTruthy();
     expect(screen.getByText("Classic: запущен")).toBeTruthy();
-    expect(screen.getByText(/Gemini Models \(5h\): 100%/i)).toBeTruthy();
+    // Percentage quotas and reset timers must NOT be displayed
+    expect(screen.queryByText(/Gemini Models \(5h\)/i)).toBeNull();
+    expect(screen.queryByText(/95%|85%|Сброс:/i)).toBeNull();
     // Legacy models must stay hidden until accordion is expanded
     expect(screen.queryByText("Gemini 2.5 Flash Legacy")).toBeNull();
 
@@ -430,7 +433,7 @@ describe("AccountsPage component", () => {
     });
   });
 
-  it("renders scrollable .page-scroll container and opens OAuth settings from 401 note", () => {
+  it("renders scrollable .page-scroll container, suppresses 401/OAuth UI clutter, and refreshes models", async () => {
     const acc: AntigravityAccount = {
       id: "ag-user-401",
       email: "expired@example.com",
@@ -460,17 +463,22 @@ describe("AccountsPage component", () => {
       active_antigravity_account_id: "ag-user-401",
       antigravity_oauth_configured: false,
     };
+    mockApi.refreshAntigravityQuotas.mockResolvedValue([acc]);
 
     const { container } = render(
-      <AccountsPage state={stateWith401} onRefreshState={vi.fn()} onNotify={vi.fn()} />
+      <AccountsPage state={stateWith401} onRefreshState={vi.fn().mockResolvedValue(undefined)} onNotify={vi.fn()} />
     );
 
     expect(container.querySelector(".page-scroll")).not.toBeNull();
     expect(container.querySelector(".page-stack")).toBeNull();
+    expect(screen.getByText("Подписка: PRO")).toBeTruthy();
+    expect(screen.queryByText(/Токен доступа истёк/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Настроить OAuth" })).toBeNull();
     expect(screen.queryByPlaceholderText("Google OAuth Client ID")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Настроить OAuth" }));
-    expect(screen.getByPlaceholderText("Google OAuth Client ID")).toBeTruthy();
-    expect(screen.getByPlaceholderText("Google OAuth Client Secret")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Модели" }));
+    await waitFor(() => {
+      expect(mockApi.refreshAntigravityQuotas).toHaveBeenCalledWith("ag-user-401");
+    });
   });
 });

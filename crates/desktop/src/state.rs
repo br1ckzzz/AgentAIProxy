@@ -2977,6 +2977,11 @@ impl AppCoordinator {
                 }
             }
 
+            let existing_has_stale_auth_err = existing
+                .quota
+                .as_ref()
+                .and_then(|q| q.error.as_deref())
+                .is_some_and(|e| e.contains("401") || e.contains("403"));
             let synced_quota_is_newer = match (&existing.quota, &live.quota) {
                 (None, Some(nq)) => nq.error.is_none(),
                 (Some(pq), Some(nq)) => {
@@ -2985,7 +2990,7 @@ impl AppCoordinator {
                 }
                 _ => false,
             };
-            if synced_quota_is_newer || live_exp > prev_exp {
+            if synced_quota_is_newer || live_exp > prev_exp || existing_has_stale_auth_err {
                 let updated_cfg = {
                     let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
                     if let Some(acc) = cfg
@@ -3013,6 +3018,8 @@ impl AppCoordinator {
                         if synced_quota_is_newer {
                             acc.quota = live.quota;
                             acc.source = live.source;
+                        } else if existing_has_stale_auth_err && let Some(ref mut q) = acc.quota {
+                            q.error = None;
                         }
                         if acc.project_id.is_none() {
                             acc.project_id = live.project_id;
@@ -3454,13 +3461,21 @@ impl AppCoordinator {
                 Err(err) => {
                     let mut snap = acc.quota.unwrap_or_default();
                     let raw_msg = redact_secrets(&err.to_string());
-                    snap.error = Some(
-                        if raw_msg.contains("HTTP 401") || raw_msg.contains("HTTP 403") {
-                            "Токен доступа истёк (401). Показана последняя кэшированная квота — откройте аккаунт в Antigravity или задайте Google OAuth Client ID/Secret внизу страницы для автообновления.".to_string()
-                        } else {
-                            raw_msg
-                        },
-                    );
+                    if raw_msg.contains("HTTP 401") || raw_msg.contains("HTTP 403") {
+                        // Offline/inactive access tokens expire after 1h and cannot be refreshed
+                        // without the originating OAuth client secret; preserve cached tier/models silently.
+                        snap.error = None;
+                        self.logger.push(
+                            LogLevel::Info,
+                            "Antigravity",
+                            format!(
+                                "Skipped subscription/models refresh for `{}` (token inactive/expired: 401)",
+                                acc.email
+                            ),
+                        );
+                    } else {
+                        snap.error = Some(raw_msg);
+                    }
                     updates.push((acc.id, acc.project_id, snap));
                 }
             }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   captureCurrentAntigravityAccount,
   deleteAntigravityAccount,
@@ -6,7 +6,6 @@ import {
   listAntigravityAccounts,
   pickFile,
   refreshAntigravityQuotas,
-  saveAntigravityOauthClient,
   scanAllAntigravityAccounts,
   switchAntigravityAccount,
 } from "../api/tauri";
@@ -20,22 +19,12 @@ interface AccountsPageProps {
 
 type SwitchTargetOption = "classic" | "ide" | "both";
 
-function formatResetTime(raw: string | null): string {
-  if (!raw) return "—";
-  const d = new Date(raw);
-  if (Number.isNaN(d.getTime())) return raw;
-  return d.toLocaleString("ru-RU", {
-    day: "2-digit",
-    month: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-function quotaBarColor(percent: number): string {
-  if (percent >= 50) return "#22c55e";
-  if (percent >= 20) return "#f59e0b";
-  return "#ef4444";
+function formatTierLabel(raw: string): string {
+  const clean = raw.trim();
+  if (/ultra/i.test(clean)) return "ULTRA";
+  if (/pro/i.test(clean)) return "PRO";
+  if (/free/i.test(clean)) return "FREE";
+  return clean.toUpperCase();
 }
 
 function sourceLabel(source: string): string {
@@ -65,10 +54,10 @@ function pickBestCandidate(
 }
 
 /**
- * Splits full model quota list into crisp flagship primary models (visible right away)
+ * Splits available models into primary flagship models (shown immediately)
  * and remaining legacy/variant models (collapsed into an accordion).
  */
-export function splitQuotaModels(models: AntigravityModelQuota[]): {
+export function splitAvailableModels(models: AntigravityModelQuota[]): {
   primary: AntigravityModelQuota[];
   secondary: AntigravityModelQuota[];
 } {
@@ -99,7 +88,6 @@ export function splitQuotaModels(models: AntigravityModelQuota[]): {
       /^claude-sonnet-5.*-high$/i,
       /^claude-sonnet-5/i,
       /^claude-sonnet-4-6$/i,
-      /^claude-sonnet-4-6/i,
       /^claude-sonnet/i,
     ]),
   );
@@ -137,48 +125,21 @@ export function splitQuotaModels(models: AntigravityModelQuota[]): {
   return { primary, secondary };
 }
 
-function renderQuotaCard(m: AntigravityModelQuota) {
+function renderModelChip(m: AntigravityModelQuota) {
   return (
-    <div
+    <span
       key={m.model_id}
+      className="pill"
+      title={m.model_id}
       style={{
-        padding: "8px 10px",
-        borderRadius: "8px",
-        background: "var(--bg-elevated, rgba(255,255,255,0.03))",
-        border: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+        background: "var(--bg-elevated, rgba(255,255,255,0.04))",
+        border: "1px solid var(--border-subtle, rgba(255,255,255,0.1))",
+        color: "inherit",
+        fontWeight: 500,
       }}
     >
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          fontSize: "0.85rem",
-          marginBottom: "6px",
-          gap: "6px",
-        }}
-      >
-        <span
-          title={m.model_id}
-          style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-        >
-          {m.display_name || m.model_id}
-        </span>
-        <strong>{m.remaining_percent}%</strong>
-      </div>
-      <div className="progress-bar-track" style={{ height: "6px" }}>
-        <div
-          className="progress-bar-fill"
-          style={{
-            width: `${m.remaining_percent}%`,
-            backgroundColor: quotaBarColor(m.remaining_percent),
-          }}
-        />
-      </div>
-      <div className="card-subtitle" style={{ fontSize: "0.75rem", marginTop: "4px" }}>
-        Сброс: {formatResetTime(m.reset_time)}
-      </div>
-    </div>
+      {m.display_name || m.model_id}
+    </span>
   );
 }
 
@@ -187,10 +148,6 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
   const [switchTarget, setSwitchTarget] = useState<SwitchTargetOption>("classic");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [expandedModels, setExpandedModels] = useState<Record<string, boolean>>({});
-  const [showOauthSettings, setShowOauthSettings] = useState(false);
-  const oauthSectionRef = useRef<HTMLElement | null>(null);
-  const [clientId, setClientId] = useState("");
-  const [clientSecret, setClientSecret] = useState("");
 
   useEffect(() => {
     setAccounts(state.antigravity_accounts);
@@ -246,13 +203,44 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
     }
   };
 
-  const handleRefreshQuotas = async (accountId?: string) => {
-    setBusyKey(accountId ? `quota:${accountId}` : "quota:all");
+  const handleRefreshModels = async (accountId?: string) => {
+    setBusyKey(accountId ? `models:${accountId}` : "models:all");
+    const prevTimestamps = new Map(accounts.map((a) => [a.id, a.quota?.fetched_at_ms ?? 0]));
     try {
       const updated = await refreshAntigravityQuotas(accountId);
       setAccounts(updated);
       await onRefreshState();
-      onNotify("info", "Квоты моделей обновлены.");
+
+      if (accountId) {
+        const next = updated.find((a) => a.id === accountId);
+        const prevTs = prevTimestamps.get(accountId) ?? 0;
+        const nextTs = next?.quota?.fetched_at_ms ?? 0;
+        if (nextTs > prevTs) {
+          onNotify("success", `Подписка и модели для ${next?.email ?? "аккаунта"} обновлены.`);
+        } else {
+          onNotify(
+            "info",
+            `Токен ${next?.email ?? "аккаунта"} сейчас неактивен — показаны сохранённые подписка и модели. Для обновления переключитесь на него в Antigravity.`,
+          );
+        }
+      } else {
+        const freshCount = updated.filter(
+          (a) => (a.quota?.fetched_at_ms ?? 0) > (prevTimestamps.get(a.id) ?? 0),
+        ).length;
+        if (freshCount === updated.length && updated.length > 0) {
+          onNotify("success", "Подписки и доступные модели обновлены.");
+        } else if (freshCount > 0) {
+          onNotify(
+            "info",
+            `Обновлено аккаунтов: ${freshCount}; для ${updated.length - freshCount} неактивных оставлены кэшированные данные.`,
+          );
+        } else {
+          onNotify(
+            "info",
+            "Активных токенов не найдено — оставлены сохранённые подписки и модели. Обновить их можно при активном аккаунте в Antigravity.",
+          );
+        }
+      }
     } catch (err) {
       onNotify("error", String(err));
     } finally {
@@ -291,35 +279,12 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
     }
   };
 
-  const handleSaveOauth = async (clear = false) => {
-    setBusyKey("oauth");
-    try {
-      const configured = await saveAntigravityOauthClient({
-        clientId: clear ? null : clientId.trim() || null,
-        clientSecret: clear ? null : clientSecret.trim() || null,
-      });
-      setClientId("");
-      setClientSecret("");
-      await onRefreshState();
-      onNotify(
-        "success",
-        configured
-          ? "OAuth Client ID/Secret сохранены в DPAPI для автообновления просроченных токенов."
-          : "OAuth Client ID/Secret удалены.",
-      );
-    } catch (err) {
-      onNotify("error", String(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
   return (
     <div className="page-scroll">
       <section className="card" style={{ flexShrink: 0 }}>
         <div className="card-header" style={{ flexWrap: "wrap", gap: "10px" }}>
           <div style={{ minWidth: 0, flex: "1 1 240px" }}>
-            <h2 className="card-title">Аккаунты Antigravity и квоты моделей</h2>
+            <h2 className="card-title">Аккаунты Antigravity</h2>
             <p className="card-subtitle">
               Смена Google-аккаунта на лету: в Antigravity Classic перезапускается только дочерний{" "}
               <code>language_server</code> (окно не закрывается), в Antigravity IDE база{" "}
@@ -366,9 +331,9 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
               type="button"
               className="btn btn-secondary"
               disabled={busyKey !== null || accounts.length === 0}
-              onClick={() => void handleRefreshQuotas()}
+              onClick={() => void handleRefreshModels()}
             >
-              {busyKey === "quota:all" ? "Обновление..." : "Обновить все квоты"}
+              {busyKey === "models:all" ? "Обновление..." : "Обновить подписки и модели"}
             </button>
           </div>
 
@@ -399,7 +364,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
       </section>
 
       {accounts.length === 0 ? (
-        <section className="card">
+        <section className="card" style={{ flexShrink: 0 }}>
           <p className="card-subtitle">
             Сохранённых аккаунтов пока нет. Нажмите <strong>«Сканировать ПК на аккаунты»</strong> (автоматически
             проверяет <code>.antigravity-agent/cloud_accounts.db</code>, <code>.antigravity_tools</code>, профили
@@ -411,10 +376,14 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
         <div style={{ display: "grid", gap: "12px", flexShrink: 0, minWidth: 0 }}>
           {accounts.map((acc) => {
             const isActive = state.active_antigravity_account_id === acc.id;
-            const quota = acc.quota;
-            const { primary, secondary } = splitQuotaModels(quota?.models ?? []);
+            const info = acc.quota;
+            const allModels = info?.models ?? [];
+            const { primary, secondary } = splitAvailableModels(allModels);
             const isExpanded = Boolean(expandedModels[acc.id]);
-            const groups = quota?.groups ?? [];
+            const visibleError =
+              info?.error && !info.error.includes("401") && !info.error.includes("403")
+                ? info.error
+                : null;
 
             return (
               <section
@@ -428,7 +397,9 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                       <strong style={{ fontSize: "1rem" }}>{acc.email}</strong>
                       {acc.name && <span className="card-subtitle">({acc.name})</span>}
                       {isActive && <span className="pill pill-success">Активный</span>}
-                      {quota?.tier && <span className="pill pill-accent">{quota.tier}</span>}
+                      {info?.tier && (
+                        <span className="pill pill-accent">Подписка: {formatTierLabel(info.tier)}</span>
+                      )}
                       <span className="pill">{sourceLabel(acc.source)}</span>
                     </div>
                     {acc.project_id && (
@@ -451,9 +422,10 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                       type="button"
                       className="btn btn-secondary btn-sm"
                       disabled={busyKey !== null}
-                      onClick={() => void handleRefreshQuotas(acc.id)}
+                      title="Проверить уровень подписки и список доступных моделей для этого аккаунта"
+                      onClick={() => void handleRefreshModels(acc.id)}
                     >
-                      {busyKey === `quota:${acc.id}` ? "Запрос..." : "Квота"}
+                      {busyKey === `models:${acc.id}` ? "Запрос..." : "Модели"}
                     </button>
                     <button
                       type="button"
@@ -466,72 +438,23 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                   </div>
                 </div>
 
-                {quota?.error && (
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: "10px",
-                      flexWrap: "wrap",
-                      marginTop: "8px",
-                    }}
-                  >
-                    <p className="card-subtitle" style={{ color: "#f59e0b", margin: 0, flex: "1 1 260px" }}>
-                      Примечание по квоте: {quota.error}
-                    </p>
-                    {!state.antigravity_oauth_configured && quota.error.includes("401") && (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => {
-                          setShowOauthSettings(true);
-                          window.setTimeout(() => {
-                            oauthSectionRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
-                          }, 0);
-                        }}
-                      >
-                        Настроить OAuth
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {groups.length > 0 && (
-                  <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginTop: "10px" }}>
-                    {groups.map((g, idx) => (
-                      <span
-                        key={`${g.group_name}-${g.window_label}-${idx}`}
-                        className={`pill ${
-                          g.remaining_percent >= 50
-                            ? "pill-success"
-                            : g.remaining_percent >= 20
-                              ? "pill-warn"
-                              : "pill-danger"
-                        }`}
-                        title={g.reset_time ? `Сброс: ${formatResetTime(g.reset_time)}` : undefined}
-                      >
-                        {g.group_name} ({g.window_label}): {g.remaining_percent}%
-                      </span>
-                    ))}
-                  </div>
+                {visibleError && (
+                  <p className="card-subtitle" style={{ color: "#f59e0b", marginTop: "8px" }}>
+                    Примечание: {visibleError}
+                  </p>
                 )}
 
                 {primary.length > 0 ? (
-                  <>
-                    <div
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))",
-                        gap: "10px",
-                        marginTop: "12px",
-                      }}
-                    >
-                      {primary.map(renderQuotaCard)}
+                  <div style={{ marginTop: "10px" }}>
+                    <div className="card-subtitle" style={{ fontSize: "0.8rem", marginBottom: "6px" }}>
+                      Доступные модели ({allModels.length})
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                      {primary.map(renderModelChip)}
                     </div>
 
                     {secondary.length > 0 && (
-                      <div style={{ marginTop: "10px" }}>
+                      <div style={{ marginTop: "8px" }}>
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
@@ -548,24 +471,18 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                         </button>
 
                         {isExpanded && (
-                          <div
-                            style={{
-                              display: "grid",
-                              gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))",
-                              gap: "10px",
-                              marginTop: "8px",
-                            }}
-                          >
-                            {secondary.map(renderQuotaCard)}
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "8px" }}>
+                            {secondary.map(renderModelChip)}
                           </div>
                         )}
                       </div>
                     )}
-                  </>
+                  </div>
                 ) : (
-                  !quota?.error && (
+                  !visibleError && (
                     <p className="card-subtitle" style={{ marginTop: "8px" }}>
-                      Квоты моделей ещё не загружены — нажмите «Квота».
+                      Подписка и список моделей ещё не получены — нажмите «Модели» при активном аккаунте в
+                      Antigravity или «Сканировать ПК на аккаунты».
                     </p>
                   )
                 )}
@@ -574,66 +491,6 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
           })}
         </div>
       )}
-
-      <section ref={oauthSectionRef} className="card" style={{ flexShrink: 0 }}>
-        <div className="card-header" style={{ flexWrap: "wrap", gap: "10px" }}>
-          <div style={{ minWidth: 0, flex: "1 1 240px" }}>
-            <h3 className="card-title">Автообновление OAuth-токенов (необязательно)</h3>
-            <p className="card-subtitle">
-              Если вы хотите обновлять квоты неактивных аккаунтов с истёкшим{" "}
-              <code>access_token</code> прямо из AgentAIProxy, укажите собственный Google OAuth{" "}
-              <code>Client ID</code> / <code>Client Secret</code> (шифруются в Windows DPAPI). Статус:{" "}
-              <strong>{state.antigravity_oauth_configured ? "настроено" : "не задано"}</strong>.
-            </p>
-          </div>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => setShowOauthSettings((v) => !v)}
-          >
-            {showOauthSettings ? "Скрыть" : "Настроить"}
-          </button>
-        </div>
-
-        {showOauthSettings && (
-          <div style={{ display: "grid", gap: "8px", marginTop: "10px", maxWidth: "520px" }}>
-            <input
-              type="text"
-              className="input"
-              placeholder="Google OAuth Client ID"
-              value={clientId}
-              onChange={(e) => setClientId(e.target.value)}
-            />
-            <input
-              type="password"
-              className="input"
-              placeholder="Google OAuth Client Secret"
-              value={clientSecret}
-              onChange={(e) => setClientSecret(e.target.value)}
-            />
-            <div style={{ display: "flex", gap: "8px" }}>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={busyKey !== null}
-                onClick={() => void handleSaveOauth(false)}
-              >
-                Сохранить в DPAPI
-              </button>
-              {state.antigravity_oauth_configured && (
-                <button
-                  type="button"
-                  className="btn btn-danger btn-sm"
-                  disabled={busyKey !== null}
-                  onClick={() => void handleSaveOauth(true)}
-                >
-                  Очистить
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-      </section>
     </div>
   );
 }
