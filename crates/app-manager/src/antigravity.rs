@@ -1794,16 +1794,24 @@ pub async fn fetch_quota_with_base(
                 sorted.insert(k.as_str(), v);
             }
             for (model_id, info) in sorted {
-                let Some(qi) = info.get("quotaInfo") else {
-                    continue;
-                };
-                let rem_frac = qi.get("remainingFraction").and_then(|v| v.as_f64());
-                let reset_time = qi
-                    .get("resetTime")
+                let qi_opt = info.get("quotaInfo");
+                let rem_frac = qi_opt
+                    .and_then(|qi| qi.get("remainingFraction"))
+                    .and_then(|v| v.as_f64());
+                let reset_time = qi_opt
+                    .and_then(|qi| qi.get("resetTime"))
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                if rem_frac.is_none() && reset_time.is_none() {
+                // Keep models with quota metadata as well as recommended / Gemini-4 / Orchestrator entries
+                // even when Google omits quotaInfo on specific models (e.g. Hydrogen or Orchestrator modes).
+                let is_active_model = rem_frac.is_some()
+                    || reset_time.is_some()
+                    || info.get("recommended").and_then(|v| v.as_bool()) == Some(true)
+                    || info.get("maxTokens").is_some()
+                    || model_id.starts_with("gemini-4-")
+                    || model_id.contains("orchestrator");
+                if !is_active_model {
                     continue;
                 }
                 let pct = rem_frac

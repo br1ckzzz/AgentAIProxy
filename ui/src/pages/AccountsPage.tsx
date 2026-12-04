@@ -18,13 +18,64 @@ interface AccountsPageProps {
 }
 
 type SwitchTargetOption = "classic" | "ide" | "both";
+export type AntigravityPlanKind =
+  | "auto"
+  | "free"
+  | "pro_basic"
+  | "antigravity_pro"
+  | "antigravity_ultra";
 
-function formatTierLabel(raw: string): string {
-  const clean = raw.trim();
-  if (/ultra/i.test(clean)) return "ULTRA";
-  if (/pro/i.test(clean)) return "PRO";
-  if (/free/i.test(clean)) return "FREE";
-  return clean.toUpperCase();
+type ResolvedPlan = Exclude<AntigravityPlanKind, "auto"> | "unknown";
+
+const PLAN_OVERRIDES_STORAGE_KEY = "antigravity_plan_overrides_v1";
+const HIDE_LEGACY_STORAGE_KEY = "antigravity_hide_legacy_models_v1";
+
+function loadPlanOverrides(): Record<string, AntigravityPlanKind> {
+  try {
+    const raw = window.localStorage.getItem(PLAN_OVERRIDES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: Record<string, AntigravityPlanKind> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (
+        v === "auto" ||
+        v === "free" ||
+        v === "pro_basic" ||
+        v === "antigravity_pro" ||
+        v === "antigravity_ultra"
+      ) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function savePlanOverrides(map: Record<string, AntigravityPlanKind>) {
+  try {
+    window.localStorage.setItem(PLAN_OVERRIDES_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors in restricted environments
+  }
+}
+
+function loadHideLegacy(): boolean {
+  try {
+    const raw = window.localStorage.getItem(HIDE_LEGACY_STORAGE_KEY);
+    return raw === null ? true : raw !== "false";
+  } catch {
+    return true;
+  }
+}
+
+function saveHideLegacy(val: boolean) {
+  try {
+    window.localStorage.setItem(HIDE_LEGACY_STORAGE_KEY, val ? "true" : "false");
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function sourceLabel(source: string): string {
@@ -42,6 +93,78 @@ function sourceLabel(source: string): string {
   }
 }
 
+function makeDisplayModel(model_id: string, display_name: string): AntigravityModelQuota {
+  return { model_id, display_name, remaining_percent: 0, reset_time: null };
+}
+
+export function isRetiredLegacyModel(m: AntigravityModelQuota): boolean {
+  const hay = `${m.model_id} ${m.display_name}`;
+  return (
+    /argon/i.test(hay) ||
+    /flash/i.test(hay) ||
+    /gpt-oss/i.test(hay) ||
+    /^gemini-2\./i.test(m.model_id) ||
+    /^claude-(opus|sonnet)-4-/i.test(m.model_id)
+  );
+}
+
+function hasFullAntigravityEntitlement(models: AntigravityModelQuota[]): boolean {
+  return models.some((m) =>
+    /^gemini-4-(carbon|neon|argon)|orchestrator|^claude-(opus|sonnet)-5/i.test(m.model_id),
+  );
+}
+
+function hasModernDec2026Models(models: AntigravityModelQuota[]): boolean {
+  return models.some((m) =>
+    /^gemini-4-(carbon|neon|hydrogen)|orchestrator/i.test(m.model_id),
+  );
+}
+
+export function resolveAccountPlan(
+  acc: AntigravityAccount,
+  override: AntigravityPlanKind = "auto",
+): { planKind: ResolvedPlan; label: string; isManual: boolean } {
+  if (override !== "auto") {
+    switch (override) {
+      case "free":
+        return { planKind: "free", label: "FREE (только Hydrogen)", isManual: true };
+      case "pro_basic":
+        return { planKind: "pro_basic", label: "Обычная PRO (только Hydrogen)", isManual: true };
+      case "antigravity_pro":
+        return { planKind: "antigravity_pro", label: "Antigravity PRO", isManual: true };
+      case "antigravity_ultra":
+        return { planKind: "antigravity_ultra", label: "Antigravity ULTRA", isManual: true };
+    }
+  }
+
+  const rawTier = (acc.quota?.tier ?? "").trim();
+  const rawModels = acc.quota?.models ?? [];
+  const fullSignals = hasFullAntigravityEntitlement(rawModels);
+
+  if (/ultra/i.test(rawTier)) {
+    return { planKind: "antigravity_ultra", label: "Antigravity ULTRA", isManual: false };
+  }
+  if (/pro|standard/i.test(rawTier)) {
+    if (fullSignals) {
+      return { planKind: "antigravity_pro", label: "Antigravity PRO", isManual: false };
+    }
+    return { planKind: "pro_basic", label: "Обычная PRO (только Hydrogen)", isManual: false };
+  }
+  if (/free/i.test(rawTier)) {
+    return { planKind: "free", label: "FREE (только Hydrogen)", isManual: false };
+  }
+  if (fullSignals) {
+    return { planKind: "antigravity_pro", label: "Antigravity PRO", isManual: false };
+  }
+  if (rawModels.some((m) => /hydrogen/i.test(m.model_id))) {
+    return { planKind: "free", label: "Базовый (Hydrogen)", isManual: false };
+  }
+  if (rawTier) {
+    return { planKind: "unknown", label: rawTier.toUpperCase(), isManual: false };
+  }
+  return { planKind: "unknown", label: "", isManual: false };
+}
+
 function pickBestCandidate(
   models: AntigravityModelQuota[],
   patterns: RegExp[],
@@ -53,15 +176,11 @@ function pickBestCandidate(
   return undefined;
 }
 
-/**
- * Splits available models into primary flagship models (shown immediately)
- * and remaining legacy/variant models (collapsed into an accordion).
- */
 export function splitAvailableModels(models: AntigravityModelQuota[]): {
   primary: AntigravityModelQuota[];
   secondary: AntigravityModelQuota[];
 } {
-  if (models.length <= 5) {
+  if (models.length <= 7) {
     return { primary: models, secondary: [] };
   }
 
@@ -74,46 +193,18 @@ export function splitAvailableModels(models: AntigravityModelQuota[]): {
     }
   };
 
+  add(pickBestCandidate(models, [/^gemini-4-carbon-high$/i, /^gemini-4-carbon/i]));
+  add(pickBestCandidate(models, [/^gemini-4-neon-high$/i, /^gemini-4-neon/i]));
+  add(pickBestCandidate(models, [/^gemini-4-hydrogen-high$/i, /^gemini-4-hydrogen/i]));
+  add(pickBestCandidate(models, [/^orchestrator-carbon/i, /^orchestrator/i]));
+  add(pickBestCandidate(models, [/^orchestrator-neon/i]));
+  add(pickBestCandidate(models, [/^claude-opus-5.*-high$/i, /^claude-opus-5/i, /^claude-opus/i]));
   add(
-    pickBestCandidate(models, [
-      /^claude-opus-5.*-high$/i,
-      /^claude-opus-5/i,
-      /^claude-opus-4-6-thinking$/i,
-      /^claude-opus-4-6/i,
-      /^claude-opus/i,
-    ]),
+    pickBestCandidate(models, [/^claude-sonnet-5.*-high$/i, /^claude-sonnet-5/i, /^claude-sonnet/i]),
   );
-  add(
-    pickBestCandidate(models, [
-      /^claude-sonnet-5.*-high$/i,
-      /^claude-sonnet-5/i,
-      /^claude-sonnet-4-6$/i,
-      /^claude-sonnet/i,
-    ]),
-  );
-  add(
-    pickBestCandidate(models, [
-      /^gemini-4-.*-high$/i,
-      /^gemini-4-/i,
-      /^gemini-3\.1-pro-high$/i,
-      /^gemini-pro-agent$/i,
-      /^gemini-2\.5-pro$/i,
-    ]),
-  );
-  add(
-    pickBestCandidate(models, [
-      /^gemini-3\.9-flash-high$/i,
-      /^gemini-3\.8-flash-high$/i,
-      /^gemini-3\.7-flash-high$/i,
-      /^gemini-3\.6-flash-high$/i,
-      /^gemini-3-flash$/i,
-      /^gemini-3\.\d+-flash$/i,
-    ]),
-  );
-  add(pickBestCandidate(models, [/^gpt-oss-120b/i]));
 
   if (primary.length === 0) {
-    const fallback = models.slice(0, 5);
+    const fallback = models.slice(0, 6);
     const fallbackIds = new Set(fallback.map((m) => m.model_id));
     return {
       primary: fallback,
@@ -121,8 +212,105 @@ export function splitAvailableModels(models: AntigravityModelQuota[]): {
     };
   }
 
-  const secondary = models.filter((m) => !chosen.has(m.model_id));
-  return { primary, secondary };
+  return {
+    primary,
+    secondary: models.filter((m) => !chosen.has(m.model_id)),
+  };
+}
+
+function buildDec2026Catalog(
+  planKind: ResolvedPlan,
+  rawModels: AntigravityModelQuota[],
+): AntigravityModelQuota[] {
+  if (planKind === "pro_basic" || planKind === "free") {
+    return [makeDisplayModel("gemini-4-hydrogen", "Gemini 4 Hydrogen")];
+  }
+  if (planKind === "antigravity_pro" || planKind === "antigravity_ultra") {
+    const opus5 = rawModels.find((m) => /^claude-opus-5.*-high$/i.test(m.model_id)) ??
+      rawModels.find((m) => /^claude-opus-5/i.test(m.model_id));
+    const sonnet5 = rawModels.find((m) => /^claude-sonnet-5.*-high$/i.test(m.model_id)) ??
+      rawModels.find((m) => /^claude-sonnet-5/i.test(m.model_id));
+    return [
+      makeDisplayModel("gemini-4-carbon", "Gemini 4 Carbon"),
+      makeDisplayModel("gemini-4-neon", "Gemini 4 Neon"),
+      makeDisplayModel("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+      makeDisplayModel("orchestrator-carbon", "Orchestrator (Carbon)"),
+      makeDisplayModel("orchestrator-neon", "Orchestrator (Neon)"),
+      makeDisplayModel(
+        opus5?.model_id ?? "claude-opus-5-5-high",
+        opus5?.display_name ?? "Claude Opus 5.5 (High)",
+      ),
+      makeDisplayModel(
+        sonnet5?.model_id ?? "claude-sonnet-5-5-high",
+        sonnet5?.display_name ?? "Claude Sonnet 5.5 (High)",
+      ),
+    ];
+  }
+  return [];
+}
+
+function resolveDisplayedModels(
+  acc: AntigravityAccount,
+  planKind: ResolvedPlan,
+  isManual: boolean,
+  hideLegacy: boolean,
+): {
+  primary: AntigravityModelQuota[];
+  secondary: AntigravityModelQuota[];
+  totalCount: number;
+  note: string | null;
+} {
+  const rawModels = acc.quota?.models ?? [];
+
+  if (!hideLegacy && !isManual) {
+    const split = splitAvailableModels(rawModels);
+    return { ...split, totalCount: rawModels.length, note: null };
+  }
+
+  // If the account already has modern Dec 2026 model IDs from live server response
+  // and user hasn't forced a different tier manually:
+  if (!isManual && hasModernDec2026Models(rawModels)) {
+    let filtered = rawModels.filter((m) => !isRetiredLegacyModel(m));
+    if (planKind === "pro_basic" || planKind === "free") {
+      filtered = filtered.filter((m) => /hydrogen/i.test(m.model_id));
+      if (filtered.length === 0) {
+        filtered = [makeDisplayModel("gemini-4-hydrogen", "Gemini 4 Hydrogen")];
+      }
+    } else if (planKind === "antigravity_pro" || planKind === "antigravity_ultra") {
+      const hasOrch = filtered.some((m) => /orchestrator/i.test(m.model_id));
+      if (!hasOrch) {
+        if (filtered.some((m) => /carbon/i.test(m.model_id))) {
+          filtered.push(makeDisplayModel("orchestrator-carbon", "Orchestrator (Carbon)"));
+        }
+        if (filtered.some((m) => /neon/i.test(m.model_id))) {
+          filtered.push(makeDisplayModel("orchestrator-neon", "Orchestrator (Neon)"));
+        }
+      }
+    }
+    const split = splitAvailableModels(filtered);
+    return { ...split, totalCount: filtered.length, note: null };
+  }
+
+  // Otherwise either user overrode the tier or local cache is from before Dec 2026 cleanup (e.g. Dec 1):
+  if (!acc.quota && !isManual) {
+    return { primary: [], secondary: [], totalCount: 0, note: null };
+  }
+
+  const normalized = buildDec2026Catalog(planKind, rawModels);
+  if (normalized.length > 0) {
+    const split = splitAvailableModels(normalized);
+    return {
+      ...split,
+      totalCount: normalized.length,
+      note: isManual
+        ? "Состав моделей показан по выбранному вами профилю тарифа"
+        : "Актуализировано по линейке Dec 2026 (кэш аккаунта до обновления) — для живой сверки откройте аккаунт в Antigravity",
+    };
+  }
+
+  const remaining = hideLegacy ? rawModels.filter((m) => !isRetiredLegacyModel(m)) : rawModels;
+  const split = splitAvailableModels(remaining);
+  return { ...split, totalCount: remaining.length, note: null };
 }
 
 function renderModelChip(m: AntigravityModelQuota) {
@@ -148,6 +336,10 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
   const [switchTarget, setSwitchTarget] = useState<SwitchTargetOption>("classic");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [expandedModels, setExpandedModels] = useState<Record<string, boolean>>({});
+  const [planOverrides, setPlanOverrides] = useState<Record<string, AntigravityPlanKind>>(
+    loadPlanOverrides,
+  );
+  const [hideLegacy, setHideLegacy] = useState<boolean>(loadHideLegacy);
 
   useEffect(() => {
     setAccounts(state.antigravity_accounts);
@@ -157,6 +349,22 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
     const list = await listAntigravityAccounts();
     setAccounts(list);
     await onRefreshState();
+  };
+
+  const handlePlanOverrideChange = (accountId: string, nextPlan: AntigravityPlanKind) => {
+    const updated = { ...planOverrides };
+    if (nextPlan === "auto") {
+      delete updated[accountId];
+    } else {
+      updated[accountId] = nextPlan;
+    }
+    setPlanOverrides(updated);
+    savePlanOverrides(updated);
+  };
+
+  const handleHideLegacyToggle = (next: boolean) => {
+    setHideLegacy(next);
+    saveHideLegacy(next);
   };
 
   const handleCapture = async () => {
@@ -220,7 +428,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
         } else {
           onNotify(
             "info",
-            `Токен ${next?.email ?? "аккаунта"} сейчас неактивен — показаны сохранённые подписка и модели. Для обновления переключитесь на него в Antigravity.`,
+            `Токен ${next?.email ?? "аккаунта"} сейчас неактивен — оставлены сохранённые подписка и модели. Для живой сверки с сервером откройте аккаунт в Antigravity.`,
           );
         }
       } else {
@@ -237,7 +445,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
         } else {
           onNotify(
             "info",
-            "Активных токенов не найдено — оставлены сохранённые подписки и модели. Обновить их можно при активном аккаунте в Antigravity.",
+            "Активных токенов не найдено — оставлены сохранённые данные. Обновить их можно при активном аккаунте в Antigravity.",
           );
         }
       }
@@ -361,6 +569,27 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
             </button>
           </div>
         </div>
+
+        <label
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: "8px",
+            marginTop: "10px",
+            fontSize: "0.84rem",
+            cursor: "pointer",
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={hideLegacy}
+            onChange={(e) => handleHideLegacyToggle(e.target.checked)}
+          />
+          <span>
+            Показывать только актуальную линейку (Carbon, Neon, Hydrogen, Orchestrator — скрыть Argon,
+            Flash, 2.5 и GPT-OSS)
+          </span>
+        </label>
       </section>
 
       {accounts.length === 0 ? (
@@ -377,8 +606,14 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
           {accounts.map((acc) => {
             const isActive = state.active_antigravity_account_id === acc.id;
             const info = acc.quota;
-            const allModels = info?.models ?? [];
-            const { primary, secondary } = splitAvailableModels(allModels);
+            const override = planOverrides[acc.id] ?? "auto";
+            const plan = resolveAccountPlan(acc, override);
+            const { primary, secondary, totalCount, note } = resolveDisplayedModels(
+              acc,
+              plan.planKind,
+              plan.isManual,
+              hideLegacy,
+            );
             const isExpanded = Boolean(expandedModels[acc.id]);
             const visibleError =
               info?.error && !info.error.includes("401") && !info.error.includes("403")
@@ -397,9 +632,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                       <strong style={{ fontSize: "1rem" }}>{acc.email}</strong>
                       {acc.name && <span className="card-subtitle">({acc.name})</span>}
                       {isActive && <span className="pill pill-success">Активный</span>}
-                      {info?.tier && (
-                        <span className="pill pill-accent">Подписка: {formatTierLabel(info.tier)}</span>
-                      )}
+                      {plan.label && <span className="pill pill-accent">Подписка: {plan.label}</span>}
                       <span className="pill">{sourceLabel(acc.source)}</span>
                     </div>
                     {acc.project_id && (
@@ -409,7 +642,26 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                     )}
                   </div>
 
-                  <div className="toolbar-group" style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                  <div
+                    className="toolbar-group"
+                    style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}
+                  >
+                    <select
+                      className="input"
+                      aria-label={`Тариф для ${acc.email}`}
+                      title="Можно уточнить тип подписки вручную, если сервер ещё не перепроверен"
+                      value={override}
+                      onChange={(e) =>
+                        handlePlanOverrideChange(acc.id, e.target.value as AntigravityPlanKind)
+                      }
+                      style={{ width: "auto", minHeight: "30px", padding: "4px 8px", fontSize: "0.82rem" }}
+                    >
+                      <option value="auto">Тариф: Авто</option>
+                      <option value="pro_basic">Обычная PRO (только Hydrogen)</option>
+                      <option value="antigravity_pro">Antigravity PRO</option>
+                      <option value="antigravity_ultra">Antigravity ULTRA</option>
+                      <option value="free">Free (только Hydrogen)</option>
+                    </select>
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
@@ -447,7 +699,8 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                 {primary.length > 0 ? (
                   <div style={{ marginTop: "10px" }}>
                     <div className="card-subtitle" style={{ fontSize: "0.8rem", marginBottom: "6px" }}>
-                      Доступные модели ({allModels.length})
+                      Доступные модели ({totalCount})
+                      {note ? ` · ${note}` : ""}
                     </div>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
                       {primary.map(renderModelChip)}
@@ -466,8 +719,8 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                           }
                         >
                           {isExpanded
-                            ? `▲ Скрыть старые и доп. модели (${secondary.length})`
-                            : `▼ Старые и доп. модели (${secondary.length})`}
+                            ? `▲ Скрыть доп. модели (${secondary.length})`
+                            : `▼ Ещё модели (${secondary.length})`}
                         </button>
 
                         {isExpanded && (
@@ -482,7 +735,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                   !visibleError && (
                     <p className="card-subtitle" style={{ marginTop: "8px" }}>
                       Подписка и список моделей ещё не получены — нажмите «Модели» при активном аккаунте в
-                      Antigravity или «Сканировать ПК на аккаунты».
+                      Antigravity или выберите тариф вручную.
                     </p>
                   )
                 )}

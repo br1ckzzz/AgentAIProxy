@@ -313,7 +313,8 @@ describe("LogsPage component", () => {
 });
 
 describe("AccountsPage component", () => {
-  it("shows subscription tier and flagship models without quotas, hides legacy models under accordion, and triggers hot-switch & PC scan", async () => {
+  it("normalizes Dec 2026 Antigravity models (Carbon, Neon, Hydrogen, Orchestrator), hides legacy models by default, and triggers hot-switch & PC scan", async () => {
+    window.localStorage.clear();
     const acc: AntigravityAccount = {
       id: "ag-user-1",
       email: "user@example.com",
@@ -404,19 +405,27 @@ describe("AccountsPage component", () => {
     render(<AccountsPage state={stateWithAcc} onRefreshState={onRefreshState} onNotify={vi.fn()} />);
 
     expect(screen.getByText("user@example.com")).toBeTruthy();
-    expect(screen.getByText("Подписка: PRO")).toBeTruthy();
-    expect(screen.getByText("Gemini 4 Argon (High)")).toBeTruthy();
+    expect(screen.getByText("Подписка: Antigravity PRO")).toBeTruthy();
+    expect(screen.getByText("Gemini 4 Carbon")).toBeTruthy();
+    expect(screen.getByText("Gemini 4 Neon")).toBeTruthy();
+    expect(screen.getByText("Gemini 4 Hydrogen")).toBeTruthy();
+    expect(screen.getByText("Orchestrator (Carbon)")).toBeTruthy();
+    expect(screen.getByText("Orchestrator (Neon)")).toBeTruthy();
     expect(screen.getByText("Claude Opus 5.5 (High)")).toBeTruthy();
     expect(screen.getByText("Classic: запущен")).toBeTruthy();
-    // Percentage quotas and reset timers must NOT be displayed
+    // Percentage quotas, retired Argon/Flash/GPT-OSS clutter must NOT be displayed
     expect(screen.queryByText(/Gemini Models \(5h\)/i)).toBeNull();
     expect(screen.queryByText(/95%|85%|Сброс:/i)).toBeNull();
-    // Legacy models must stay hidden until accordion is expanded
+    expect(screen.queryByText("Gemini 4 Argon (High)")).toBeNull();
+    expect(screen.queryByText("Gemini 3.8 Flash (High)")).toBeNull();
+    expect(screen.queryByText("GPT-OSS 120B (Medium)")).toBeNull();
     expect(screen.queryByText("Gemini 2.5 Flash Legacy")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: /Старые и доп\. модели \(2\)/i }));
+    // Toggling off the Dec 2026 filter reveals raw models stored in cache
+    fireEvent.click(screen.getByRole("checkbox"));
+    expect(screen.getByText("Gemini 4 Argon (High)")).toBeTruthy();
     expect(screen.getByText("Gemini 2.5 Flash Legacy")).toBeTruthy();
-    expect(screen.getByText("Gemini 3.5 Flash (Low)")).toBeTruthy();
+    fireEvent.click(screen.getByRole("checkbox"));
 
     fireEvent.click(screen.getByRole("button", { name: "Сканировать ПК на аккаунты" }));
     await waitFor(() => {
@@ -433,7 +442,8 @@ describe("AccountsPage component", () => {
     });
   });
 
-  it("renders scrollable .page-scroll container, suppresses 401/OAuth UI clutter, and refreshes models", async () => {
+  it("detects ordinary Pro (Hydrogen only), allows manual tier override, suppresses 401 clutter, and refreshes models", async () => {
+    window.localStorage.clear();
     const acc: AntigravityAccount = {
       id: "ag-user-401",
       email: "expired@example.com",
@@ -449,8 +459,14 @@ describe("AccountsPage component", () => {
         groups: [],
         models: [
           {
-            model_id: "gemini-4-argon-high",
-            display_name: "Gemini 4 Argon (High)",
+            model_id: "gemini-2.5-pro",
+            display_name: "Gemini 2.5 Pro",
+            remaining_percent: 100,
+            reset_time: null,
+          },
+          {
+            model_id: "gemini-3.8-flash-high",
+            display_name: "Gemini 3.8 Flash (High)",
             remaining_percent: 100,
             reset_time: null,
           },
@@ -471,10 +487,20 @@ describe("AccountsPage component", () => {
 
     expect(container.querySelector(".page-scroll")).not.toBeNull();
     expect(container.querySelector(".page-stack")).toBeNull();
-    expect(screen.getByText("Подписка: PRO")).toBeTruthy();
+    expect(screen.getByText("Подписка: Обычная PRO (только Hydrogen)")).toBeTruthy();
+    expect(screen.getByText("Gemini 4 Hydrogen")).toBeTruthy();
+    expect(screen.queryByText("Gemini 4 Carbon")).toBeNull();
+    expect(screen.queryByText("Gemini 3.8 Flash (High)")).toBeNull();
     expect(screen.queryByText(/Токен доступа истёк/i)).toBeNull();
     expect(screen.queryByRole("button", { name: "Настроить OAuth" })).toBeNull();
     expect(screen.queryByPlaceholderText("Google OAuth Client ID")).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Тариф для expired@example.com"), {
+      target: { value: "antigravity_pro" },
+    });
+    expect(screen.getByText("Подписка: Antigravity PRO")).toBeTruthy();
+    expect(screen.getByText("Gemini 4 Carbon")).toBeTruthy();
+    expect(screen.getByText("Orchestrator (Carbon)")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Модели" }));
     await waitFor(() => {

@@ -1006,6 +1006,12 @@ async fn antigravity_quota_fetcher_parses_load_code_assist_and_models() {
                                     "resetTime": "2026-12-03T12:00:00Z"
                                 }
                             },
+                            "gemini-4-hydrogen": {
+                                "displayName": "Gemini 4 Hydrogen"
+                            },
+                            "orchestrator-carbon": {
+                                "displayName": "Orchestrator (Carbon)"
+                            },
                             "internal-hidden": {
                                 "displayName": "No Quota"
                             }
@@ -1028,13 +1034,15 @@ async fn antigravity_quota_fetcher_parses_load_code_assist_and_models() {
         .unwrap();
     assert_eq!(project_id.as_deref(), Some("mock-proj-99"));
     assert_eq!(snap.tier.as_deref(), Some("ULTRA"));
-    assert_eq!(snap.models.len(), 1);
+    assert_eq!(snap.models.len(), 3);
     assert_eq!(snap.models[0].model_id, "gemini-3-pro-high");
     assert_eq!(snap.models[0].remaining_percent, 42);
     assert_eq!(
         snap.models[0].reset_time.as_deref(),
         Some("2026-12-03T12:00:00Z")
     );
+    assert_eq!(snap.models[1].model_id, "gemini-4-hydrogen");
+    assert_eq!(snap.models[2].model_id, "orchestrator-carbon");
 }
 
 #[test]
