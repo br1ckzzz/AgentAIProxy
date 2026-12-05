@@ -43,6 +43,7 @@ jobs:
           npm ci
           npm run typecheck
           npm test -- --run
+          npm run build
 
       - name: Run Rust workspace tests
         run: cargo test --workspace
@@ -50,7 +51,7 @@ jobs:
       - name: Build portable archive and SHA256SUMS
         shell: pwsh
         run: |
-          powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1
+          powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1 -SkipUiBuild
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

@@ -13,8 +13,8 @@ node_modules/
 *.sys
 *.pdb
 
-# Local tooling / SDD scratch
-.superpowers/
+# Local notes & scratch
+plan/
 
 # Logs & OS artifacts
 *.log

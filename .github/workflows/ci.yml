@@ -26,6 +26,14 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
 
+      - name: Install UI dependencies & verify frontend
+        working-directory: ui
+        run: |
+          npm ci
+          npm run typecheck
+          npm test -- --run
+          npm run build
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -34,14 +42,6 @@ jobs:
 
       - name: Run Rust workspace tests
         run: cargo test --workspace
-
-      - name: Install UI dependencies & verify frontend
-        working-directory: ui
-        run: |
-          npm ci
-          npm run typecheck
-          npm test -- --run
-          npm run build
 
       - name: Validate browser extension (MV3 + JS syntax)
         shell: pwsh
