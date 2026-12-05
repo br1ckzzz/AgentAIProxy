@@ -24,6 +24,9 @@ use agent_ai_proxy_app_manager::diagnostics::{
     ClientAuditItem, SystemConflictReport, run_client_audit, run_service_diagnostics,
     run_system_conflict_scan,
 };
+use agent_ai_proxy_app_manager::external_proxies::{
+    DiscoveredExternalProxy, discover_external_proxies,
+};
 use agent_ai_proxy_app_manager::recovery::{RecoveryOptions, RecoveryReport, recover_internet};
 use agent_ai_proxy_app_manager::updater::{
     DEFAULT_GITHUB_REPO, UpdateStatus, check_github_release, download_and_verify_release,
@@ -58,7 +61,8 @@ use agent_ai_proxy_net_engine::finder::{
 };
 use agent_ai_proxy_net_engine::pac::generate_pac;
 use agent_ai_proxy_net_engine::probe::{
-    ServiceProbeResult, primary_target_host, probe_tcp_endpoint,
+    EndpointProbeDetail, ServiceProbeResult, primary_target_host,
+    probe_antigravity_code_assist_via_proxy, probe_tcp_endpoint,
 };
 use agent_ai_proxy_net_engine::upstream::{ProxyCredentials, UpstreamTarget};
 use agent_ai_proxy_net_engine::xray_supervisor::XraySupervisor;
@@ -243,6 +247,15 @@ pub struct AntigravitySwitchResult {
     pub target: String,
     pub classic: Option<ClientSwitchStatus>,
     pub ide: Option<ClientSwitchStatus>,
+}
+
+/// Result of scanning local Windows external VPN/proxy clients (`v2rayN`, `Hiddify`, `Clash`, `sing-box`, `Happ`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalProxyScanResult {
+    pub discovered: Vec<DiscoveredExternalProxy>,
+    pub added_count: usize,
+    pub updated_count: usize,
+    pub profiles: Vec<ProxyProfileView>,
 }
 
 /// Secret-free subscription metadata returned to the UI.
@@ -1836,6 +1849,32 @@ impl AppCoordinator {
         Ok(pid)
     }
 
+    pub async fn check_antigravity_preflight(&self) -> EndpointProbeDetail {
+        if self.is_test {
+            return EndpointProbeDetail::ok("cloudcode-pa.googleapis.com", 401, 1);
+        }
+        let detail = probe_antigravity_code_assist_via_proxy(
+            self.bridge.bound_port(),
+            Duration::from_millis(3500),
+        )
+        .await;
+        self.logger.push(
+            if detail.ok {
+                LogLevel::Info
+            } else {
+                LogLevel::Warn
+            },
+            "Antigravity",
+            format!(
+                "Code Assist preflight {}: {} ({} ms)",
+                if detail.ok { "ok" } else { "failed" },
+                detail.detail,
+                detail.latency_ms
+            ),
+        );
+        detail
+    }
+
     pub async fn setup_app_cmd(&self, app_id: &str) -> Result<SetupReport> {
         let app = self.resolve_app_entry(app_id).await?;
         let shim_exe = self.resolve_shim_exe()?;
@@ -2135,6 +2174,107 @@ impl AppCoordinator {
         };
 
         Ok(profile)
+    }
+
+    pub async fn scan_external_vpn_proxies(&self) -> Result<ExternalProxyScanResult> {
+        if self.is_test {
+            return Ok(ExternalProxyScanResult {
+                discovered: Vec::new(),
+                added_count: 0,
+                updated_count: 0,
+                profiles: self.list_profiles(),
+            });
+        }
+
+        let mut excluded_ports = vec![self.bridge.bound_port()];
+        if let Some(socks_p) = self.bridge.socks_port() {
+            excluded_ports.push(socks_p);
+        }
+        if let Ok(guard) = self.xray_slot.lock()
+            && let Some(sup) = guard.as_ref()
+        {
+            excluded_ports.push(sup.socks_port());
+        }
+        let excluded_pids = vec![std::process::id()];
+
+        let discovered = tokio::task::spawn_blocking(move || {
+            discover_external_proxies(&excluded_ports, &excluded_pids)
+        })
+        .await
+        .map_err(|e| DesktopError::InvalidInput(format!("external proxy scan failed: {e}")))?;
+
+        let mut added_count = 0usize;
+        let mut updated_count = 0usize;
+        let updated_cfg = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            for item in &discovered {
+                let id = format!("ext-{}-{}", item.client_id, item.port);
+                let kind = if item.protocol == "socks5" {
+                    ProfileKind::Socks {
+                        version: SocksVersion::V5h,
+                        host: item.host.clone(),
+                        port: item.port,
+                        secret_ref: None,
+                    }
+                } else {
+                    ProfileKind::Http {
+                        host: item.host.clone(),
+                        port: item.port,
+                        tls: false,
+                        secret_ref: None,
+                    }
+                };
+                if let Some(existing) = cfg.profiles.iter_mut().find(|p| p.id == id) {
+                    if existing.name != item.display_name
+                        || existing.kind != kind
+                        || !existing.enabled
+                    {
+                        existing.name = item.display_name.clone();
+                        existing.kind = kind;
+                        existing.enabled = true;
+                        updated_count += 1;
+                    }
+                } else {
+                    cfg.profiles.push(ProxyProfile {
+                        id,
+                        name: item.display_name.clone(),
+                        kind,
+                        enabled: true,
+                        last_latency_ms: None,
+                        last_country: None,
+                        subscription_id: None,
+                    });
+                    added_count += 1;
+                }
+            }
+            if added_count > 0 || updated_count > 0 {
+                Some(cfg.clone())
+            } else {
+                None
+            }
+        };
+
+        if let Some(cfg) = updated_cfg {
+            self.persist_config(&cfg)?;
+            self.emit_route_state();
+        }
+        self.logger.push(
+            LogLevel::Info,
+            "Profiles",
+            format!(
+                "External VPN client scan found {} listener(s) (+{} added, {} updated)",
+                discovered.len(),
+                added_count,
+                updated_count
+            ),
+        );
+
+        Ok(ExternalProxyScanResult {
+            discovered,
+            added_count,
+            updated_count,
+            profiles: self.list_profiles(),
+        })
     }
 
     pub async fn save_profile(&self, input: SaveProfileInput) -> Result<ProxyProfileView> {

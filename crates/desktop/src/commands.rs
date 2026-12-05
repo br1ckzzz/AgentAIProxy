@@ -13,13 +13,14 @@ use agent_ai_proxy_dns_engine::DnsBenchRow;
 use agent_ai_proxy_net_engine::TrafficEvent;
 use agent_ai_proxy_net_engine::autoroute::AutoRouteResult;
 use agent_ai_proxy_net_engine::finder::VerifiedTunnel;
-use agent_ai_proxy_net_engine::probe::ServiceProbeResult;
+use agent_ai_proxy_net_engine::probe::{EndpointProbeDetail, ServiceProbeResult};
 use tauri::State;
 
 use crate::state::{
     ActionRouteResult, AntigravitySwitchResult, AppCoordinator, AppStateSnapshot, CustomAppInput,
-    DpiProbeReportView, ProfilePingResult, ProxyProfileView, RouteStateSnapshot, SaveProfileInput,
-    SidecarStatus, SubscriptionRefreshResult, SubscriptionView,
+    DpiProbeReportView, ExternalProxyScanResult, ProfilePingResult, ProxyProfileView,
+    RouteStateSnapshot, SaveProfileInput, SidecarStatus, SubscriptionRefreshResult,
+    SubscriptionView,
 };
 
 type CmdResult<T> = std::result::Result<T, String>;
@@ -617,6 +618,20 @@ pub async fn run_system_conflict_scan(
 // =============================================================================
 // Antigravity Accounts & Quotas (7 commands)
 // =============================================================================
+
+#[tauri::command]
+pub async fn check_antigravity_preflight(
+    state: State<'_, Arc<AppCoordinator>>,
+) -> CmdResult<EndpointProbeDetail> {
+    Ok(state.check_antigravity_preflight().await)
+}
+
+#[tauri::command]
+pub async fn scan_external_vpn_proxies(
+    state: State<'_, Arc<AppCoordinator>>,
+) -> CmdResult<ExternalProxyScanResult> {
+    state.scan_external_vpn_proxies().await.map_err(map_err)
+}
 
 #[tauri::command]
 pub async fn list_antigravity_accounts(

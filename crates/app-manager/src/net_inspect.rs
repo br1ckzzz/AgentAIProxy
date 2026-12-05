@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::mem::{offset_of, size_of};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::ptr::null_mut;
 
@@ -293,4 +294,93 @@ pub(crate) fn running_process_exe_names() -> HashSet<String> {
         let _ = CloseHandle(snap);
     }
     out
+}
+
+/// Lists local loopback / wildcard (`0.0.0.0` / `::`) TCP listener ports >= 1024 along with their
+/// owning PID and lowercased executable filename.
+#[allow(unsafe_code)]
+pub(crate) fn list_loopback_tcp_listeners() -> Vec<(u16, u32, String)> {
+    let mut results = Vec::new();
+    let mut seen: HashSet<(u16, u32)> = HashSet::new();
+
+    if let Some((buf, total_bytes)) =
+        query_table_bytes(size_of::<MIB_TCPTABLE_OWNER_PID>(), |ptr, sz| {
+            // SAFETY: `ptr` is either null (size probe) or points to a buffer of `*sz` bytes.
+            unsafe {
+                GetExtendedTcpTable(
+                    ptr.cast(),
+                    sz,
+                    0,
+                    u32::from(AF_INET),
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            }
+        })
+    {
+        let rows = mib_table_rows::<MIB_TCPROW_OWNER_PID>(
+            &buf,
+            total_bytes,
+            offset_of!(MIB_TCPTABLE_OWNER_PID, table),
+        );
+        for row in rows {
+            let ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+            if !(ip.is_loopback() || ip.is_unspecified()) {
+                continue;
+            }
+            let port = port_from_be_dword(row.dwLocalPort);
+            let pid = row.dwOwningPid;
+            if port < 1024 || pid == 0 || pid == 4 || !seen.insert((port, pid)) {
+                continue;
+            }
+            if let Some(exe) = query_process_exe_name(pid) {
+                let lower = exe.trim().to_ascii_lowercase();
+                if !lower.is_empty() {
+                    results.push((port, pid, lower));
+                }
+            }
+        }
+    }
+
+    if let Some((buf, total_bytes)) =
+        query_table_bytes(size_of::<MIB_TCP6TABLE_OWNER_PID>(), |ptr, sz| {
+            // SAFETY: `ptr` is either null (size probe) or points to a buffer of `*sz` bytes.
+            unsafe {
+                GetExtendedTcpTable(
+                    ptr.cast(),
+                    sz,
+                    0,
+                    u32::from(AF_INET6),
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            }
+        })
+    {
+        let rows = mib_table_rows::<MIB_TCP6ROW_OWNER_PID>(
+            &buf,
+            total_bytes,
+            offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
+        );
+        for row in rows {
+            let ip = Ipv6Addr::from(row.ucLocalAddr);
+            if !(ip.is_loopback() || ip.is_unspecified()) {
+                continue;
+            }
+            let port = port_from_be_dword(row.dwLocalPort);
+            let pid = row.dwOwningPid;
+            if port < 1024 || pid == 0 || pid == 4 || !seen.insert((port, pid)) {
+                continue;
+            }
+            if let Some(exe) = query_process_exe_name(pid) {
+                let lower = exe.trim().to_ascii_lowercase();
+                if !lower.is_empty() {
+                    results.push((port, pid, lower));
+                }
+            }
+        }
+    }
+
+    results.sort_by_key(|(port, pid, _)| (*port, *pid));
+    results
 }

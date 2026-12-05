@@ -16,6 +16,17 @@ fn routing_keeps_ru_and_loopback_direct_and_routes_ai_domains() {
         routing.classify("cloudcode-pa.googleapis.com"),
         RouteAction::Proxy
     );
+    assert_eq!(routing.classify("accounts.google.com"), RouteAction::Proxy);
+    assert_eq!(routing.classify("consent.google.com"), RouteAction::Proxy);
+    assert_eq!(routing.classify("apis.google.com"), RouteAction::Proxy);
+    assert_eq!(
+        routing.classify("geminiweb-pa.clients6.google.com"),
+        RouteAction::Proxy
+    );
+    assert_eq!(
+        routing.classify("developers.google.com"),
+        RouteAction::Proxy
+    );
     assert_eq!(routing.classify("api.openai.com"), RouteAction::Proxy);
     assert_eq!(routing.classify("api.anthropic.com"), RouteAction::Proxy);
     assert_eq!(routing.classify("api2.cursor.sh"), RouteAction::Proxy);

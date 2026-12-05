@@ -1001,3 +1001,65 @@ async fn bridge_records_live_traffic_events_and_serves_valid_pac() {
     assert!(bridge.recent_traffic().is_empty());
     bridge.shutdown();
 }
+
+#[tokio::test]
+async fn antigravity_preflight_probe_via_proxy_verifies_reachable_and_error_states() {
+    use agent_ai_proxy_net_engine::probe::{ServiceEndpointSpec, probe_single_endpoint_via_proxy};
+    use reqwest::Method;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        for status_line in ["401 Unauthorized", "500 Internal Server Error"] {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let routing = Arc::new(RwLock::new(RoutingConfig::default()));
+    let bridge = LocalProxyBridge::start(
+        0,
+        None,
+        UpstreamTarget::Direct,
+        routing,
+        DpiStrategy::Off,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let spec = ServiceEndpointSpec {
+        host: "127.0.0.1".to_string(),
+        url: format!("http://127.0.0.1:{srv_port}/v1internal:loadCodeAssist"),
+        method: Method::POST,
+        body: Some("{}"),
+        extra_headers: vec![("content-type", "application/json")],
+        allow_2xx: false,
+        allowed_statuses: vec![401],
+        allowed_redirect_host: None,
+    };
+
+    let ok_res =
+        probe_single_endpoint_via_proxy(bridge.bound_port(), &spec, Duration::from_secs(2), None)
+            .await;
+    assert!(ok_res.ok, "expected 401 reachable verdict, got: {ok_res:?}");
+    assert_eq!(ok_res.status, Some(401));
+
+    let err_res =
+        probe_single_endpoint_via_proxy(bridge.bound_port(), &spec, Duration::from_secs(2), None)
+            .await;
+    assert!(
+        !err_res.ok,
+        "expected 500 failure verdict, got: {err_res:?}"
+    );
+    assert_eq!(err_res.status, Some(500));
+
+    bridge.shutdown();
+}

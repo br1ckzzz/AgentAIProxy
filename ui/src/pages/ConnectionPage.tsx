@@ -15,6 +15,7 @@ import {
   saveBridgePorts,
   saveProfile,
   saveRoutingRules,
+  scanExternalVpnProxies,
   scanPublicTunnels,
   toggleSplitWintun,
   toggleWindowsPac,
@@ -246,6 +247,29 @@ export function ConnectionPage({
       );
     } catch (err) {
       onNotify("error", `Ошибка проверки узлов: ${String(err)}`);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleScanExternalVpnProxies = async () => {
+    setBusyKey("scan_external");
+    try {
+      const res = await scanExternalVpnProxies();
+      await onRefreshAll();
+      if (res.discovered.length === 0) {
+        onNotify(
+          "info",
+          "Работающие локальные VPN-клиенты (Happ, v2rayN, Hiddify, Mihomo / Clash, sing-box, Xray) не обнаружены.",
+        );
+      } else {
+        onNotify(
+          "success",
+          `Найдено локальных VPN-прокси: ${res.discovered.length} (+${res.added_count} добавлено, ${res.updated_count} обновлено).`,
+        );
+      }
+    } catch (err) {
+      onNotify("error", `Ошибка поиска VPN-клиентов: ${String(err)}`);
     } finally {
       setBusyKey(null);
     }
@@ -745,6 +769,14 @@ export function ConnectionPage({
             </p>
           </div>
           <div className="toolbar-group">
+            <button
+              type="button"
+              className="btn"
+              disabled={isBusy}
+              onClick={() => void handleScanExternalVpnProxies()}
+            >
+              {busyKey === "scan_external" ? "Поиск VPN…" : "Найти VPN-клиенты"}
+            </button>
             <button
               type="button"
               className="btn"

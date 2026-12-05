@@ -7,6 +7,7 @@ pub mod antigravity;
 pub mod configurator;
 pub mod diagnostics;
 pub mod extension;
+pub mod external_proxies;
 pub mod launcher;
 mod net_inspect;
 pub mod recovery;
@@ -29,6 +30,7 @@ pub use diagnostics::{
     run_system_conflict_scan,
 };
 pub use extension::export_browser_extension;
+pub use external_proxies::{DiscoveredExternalProxy, discover_external_proxies};
 pub use launcher::{
     LaunchOutcome, LaunchSpec, build_interactive_cli_console_command, build_launch_spec,
     launch_via_proxy, launch_with_options, uses_chromium_proxy_flag,

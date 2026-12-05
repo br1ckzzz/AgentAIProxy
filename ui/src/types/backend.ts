@@ -426,4 +426,21 @@ export interface ActionRouteResult {
   summary_message: string;
 }
 
+export interface DiscoveredExternalProxy {
+  client_id: string;
+  display_name: string;
+  protocol: string;
+  host: string;
+  port: number;
+  process_name: string | null;
+  source: string;
+}
+
+export interface ExternalProxyScanResult {
+  discovered: DiscoveredExternalProxy[];
+  added_count: number;
+  updated_count: number;
+  profiles: ProxyProfileView[];
+}
+
 export type TabId = "apps" | "connection" | "accounts" | "dns" | "logs" | "diagnostics";

@@ -1202,5 +1202,167 @@ fn antigravity_merge_prefers_newer_quota_even_when_older_file_has_more_models() 
     assert_eq!(found[0].token.access_token, "ya29.new_dec");
 }
 
+#[test]
+fn external_proxy_discovery_sniffs_socks5_and_http_and_excludes_self_ports() {
+    use agent_ai_proxy_app_manager::external_proxies::{
+        discover_from_listeners, probe_local_proxy_protocol,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let socks_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socks_port = socks_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..4 {
+            if let Ok((mut s, _)) = socks_listener.accept() {
+                let mut buf = [0u8; 3];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(&[0x05, 0x00]);
+            }
+        }
+    });
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..4 {
+            if let Ok((mut s, _)) = http_listener.accept() {
+                let mut buf = [0u8; 256];
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n >= 3 && buf[0] == 0x05 {
+                    // Reject SOCKS5 greeting so probe falls back to HTTP
+                    let _ = s.write_all(&[0x05, 0xff]);
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+                }
+            }
+        }
+    });
+
+    let self_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let self_port = self_listener.local_addr().unwrap().port();
+
+    let listeners = vec![
+        (socks_port, 1001, "v2rayn.exe".to_string()),
+        (http_port, 1002, "mihomo.exe".to_string()),
+        (self_port, 1003, "happ.exe".to_string()),
+        (12334, 1004, "hiddify.exe".to_string()),
+        (2080, 9999, "sing-box.exe".to_string()),
+        (10808, 1005, "AgentAIProxy.exe".to_lowercase()),
+    ];
+
+    let found = discover_from_listeners(&listeners, &[self_port], &[9999], |port| {
+        if port == socks_port || port == http_port {
+            probe_local_proxy_protocol(port)
+        } else if port == 12334 {
+            Some("socks5")
+        } else {
+            None
+        }
+    });
+
+    assert_eq!(found.len(), 3);
+    assert!(
+        found
+            .iter()
+            .any(|x| x.client_id == "v2rayn" && x.protocol == "socks5" && x.port == socks_port)
+    );
+    assert!(
+        found
+            .iter()
+            .any(|x| x.client_id == "clash" && x.protocol == "http" && x.port == http_port)
+    );
+    assert!(
+        found
+            .iter()
+            .any(|x| x.client_id == "hiddify" && x.protocol == "socks5" && x.port == 12334)
+    );
+    assert!(
+        !found
+            .iter()
+            .any(|x| x.port == self_port || x.port == 2080 || x.port == 10808)
+    );
+}
+
+#[test]
+fn external_proxy_config_parser_reads_clash_singbox_and_v2rayn_configs() {
+    use agent_ai_proxy_app_manager::external_proxies::parse_external_client_configs_in;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let clash_dir = tmp.path().join("clash");
+    let hiddify_dir = tmp.path().join("Hiddify");
+    let v2rayn_dir = tmp.path().join("v2rayN");
+    let happ_dir = tmp.path().join("Happ");
+    std::fs::create_dir_all(&clash_dir).unwrap();
+    std::fs::create_dir_all(&hiddify_dir).unwrap();
+    std::fs::create_dir_all(&v2rayn_dir).unwrap();
+    std::fs::create_dir_all(&happ_dir).unwrap();
+
+    std::fs::write(
+        clash_dir.join("config.yaml"),
+        "mixed-port: 7890\nsocks-port: 7891\nport: 7892\n",
+    )
+    .unwrap();
+    std::fs::write(
+        hiddify_dir.join("config.json"),
+        serde_json::json!({
+            "inbounds": [
+                { "type": "mixed", "listen_port": 12334 },
+                { "type": "tun", "interface_name": "tun0" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        v2rayn_dir.join("guiNConfig.json"),
+        serde_json::json!({
+            "inbound": [
+                { "localPort": 10808, "protocol": "socks" },
+                { "localPort": 10809, "protocol": "http" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        happ_dir.join("settings.json"),
+        serde_json::json!({ "socksPort": 10888 }).to_string(),
+    )
+    .unwrap();
+
+    let parsed = parse_external_client_configs_in(&[clash_dir, hiddify_dir, v2rayn_dir, happ_dir]);
+    assert!(
+        parsed
+            .iter()
+            .any(|x| x.0 == "clash" && x.2 == 7890 && x.3 == "socks5")
+    );
+    assert!(
+        parsed
+            .iter()
+            .any(|x| x.0 == "clash" && x.2 == 7892 && x.3 == "http")
+    );
+    assert!(
+        parsed
+            .iter()
+            .any(|x| x.0 == "hiddify" && x.2 == 12334 && x.3 == "socks5")
+    );
+    assert!(
+        parsed
+            .iter()
+            .any(|x| x.0 == "v2rayn" && x.2 == 10808 && x.3 == "socks5")
+    );
+    assert!(
+        parsed
+            .iter()
+            .any(|x| x.0 == "v2rayn" && x.2 == 10809 && x.3 == "http")
+    );
+    assert!(
+        parsed
+            .iter()
+            .any(|x| x.0 == "happ" && x.2 == 10888 && x.3 == "socks5")
+    );
+}
+
 #[allow(dead_code)]
 fn _unused(_p: PathBuf) {}

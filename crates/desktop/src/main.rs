@@ -159,6 +159,8 @@ fn main() -> ExitCode {
             commands::run_service_diagnostics,
             commands::run_client_audit,
             commands::run_system_conflict_scan,
+            commands::check_antigravity_preflight,
+            commands::scan_external_vpn_proxies,
             // Antigravity Accounts & Quotas (Tab 6)
             commands::list_antigravity_accounts,
             commands::capture_current_antigravity_account,

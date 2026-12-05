@@ -477,6 +477,61 @@ pub async fn verify_service_endpoints_via_proxy(
     }
 }
 
+/// Runs a fast HTTPS preflight check against Antigravity's Cloud Code Assist endpoint through the local bridge.
+pub async fn probe_antigravity_code_assist_via_proxy(
+    bridge_port: u16,
+    timeout: Duration,
+) -> EndpointProbeDetail {
+    let specs = endpoint_specs_for_service(AiService::Antigravity);
+    let spec = specs
+        .into_iter()
+        .find(|s| s.host == "cloudcode-pa.googleapis.com")
+        .unwrap_or(ServiceEndpointSpec {
+            host: "cloudcode-pa.googleapis.com".to_string(),
+            url: "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist".to_string(),
+            method: Method::POST,
+            body: Some("{}"),
+            extra_headers: vec![("content-type", "application/json")],
+            allow_2xx: false,
+            allowed_statuses: vec![401],
+            allowed_redirect_host: None,
+        });
+    probe_single_endpoint_via_proxy(bridge_port, &spec, timeout, None).await
+}
+
+/// Probes a single endpoint specification through `127.0.0.1:<bridge_port>` within `timeout`.
+pub async fn probe_single_endpoint_via_proxy(
+    bridge_port: u16,
+    spec: &ServiceEndpointSpec,
+    timeout: Duration,
+    extra_root_cert: Option<Certificate>,
+) -> EndpointProbeDetail {
+    if bridge_port == 0 {
+        return EndpointProbeDetail::failed(spec.host.clone(), None, 0, "invalid bridge port 0");
+    }
+    let client = match build_proxy_probe_client(bridge_port, timeout, extra_root_cert) {
+        Ok(c) => c,
+        Err(err) => {
+            return EndpointProbeDetail::failed(
+                spec.host.clone(),
+                None,
+                0,
+                format!("failed to construct probe HTTP client: {err}"),
+            );
+        }
+    };
+    let outer_timeout = timeout.saturating_add(Duration::from_millis(250));
+    match tokio::time::timeout(outer_timeout, probe_single_endpoint(&client, spec)).await {
+        Ok(detail) => detail,
+        Err(_) => EndpointProbeDetail::failed(
+            spec.host.clone(),
+            None,
+            u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
+            "Code Assist preflight timed out",
+        ),
+    }
+}
+
 fn build_proxy_probe_client(
     bridge_port: u16,
     timeout: Duration,

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   addCustomApp,
+  checkAntigravityPreflight,
   launchApp,
   pickFile,
   recoverInternet,
@@ -541,11 +542,36 @@ export function AppsPage({
                     disabled={busyAction !== null || !selectedApp.installed}
                     onClick={() =>
                       void runSelectedAction("launch", async () => {
+                        let preflightNote: string | null = null;
+                        let preflightWarn = false;
+                        if (selectedApp.family === "antigravity") {
+                          try {
+                            const pre = await checkAntigravityPreflight();
+                            if (pre.ok) {
+                              preflightNote = `Code Assist доступен (${pre.latency_ms} мс).`;
+                            } else {
+                              preflightWarn = true;
+                              preflightNote = `Code Assist недоступен (${pre.detail || (pre.status ? `HTTP ${pre.status}` : "ошибка")}) — проверьте маршрут во вкладке «Подключение».`;
+                            }
+                          } catch {
+                            // Never block launch if preflight RPC errors
+                          }
+                        }
                         const pid = await launchApp(selectedApp.id);
                         setLastReportText(
-                          `Запущено через локальный мост 127.0.0.1:${route.bridge_port} (PID ${pid}).`,
+                          [
+                            preflightNote,
+                            `Запущено через локальный мост 127.0.0.1:${route.bridge_port} (PID ${pid}).`,
+                          ]
+                            .filter(Boolean)
+                            .join(" "),
                         );
-                        onNotify("success", `Запущено «${selectedApp.display_name}» (PID ${pid}).`);
+                        onNotify(
+                          preflightWarn ? "warn" : "success",
+                          preflightNote
+                            ? `${preflightNote} Запущено «${selectedApp.display_name}» (PID ${pid}).`
+                            : `Запущено «${selectedApp.display_name}» (PID ${pid}).`,
+                        );
                       })
                     }
                   >

@@ -21,6 +21,7 @@ const mockApi = vi.hoisted(() => ({
   scanAllAntigravityAccounts: vi.fn(),
   switchAntigravityAccount: vi.fn(),
   addCustomApp: vi.fn(),
+  checkAntigravityPreflight: vi.fn(),
   launchApp: vi.fn(),
   pickFile: vi.fn(),
   recoverInternet: vi.fn(),
@@ -47,6 +48,7 @@ const mockApi = vi.hoisted(() => ({
   saveBridgePorts: vi.fn(),
   saveProfile: vi.fn(),
   saveRoutingRules: vi.fn(),
+  scanExternalVpnProxies: vi.fn(),
   scanPublicTunnels: vi.fn(),
   toggleSplitWintun: vi.fn(),
   toggleWindowsPac: vi.fn(),
@@ -163,6 +165,78 @@ describe("AppsPage component", () => {
       expect(onScanApps).toHaveBeenCalled();
     });
   });
+
+  it("runs Code Assist preflight before launching Antigravity and never blocks launch on failure", async () => {
+    const agApp: AppEntry = {
+      id: "antigravity-classic",
+      display_name: "Antigravity Classic",
+      family: "antigravity",
+      exe_path: "C:\\Apps\\Antigravity\\Antigravity.exe",
+      config_path: null,
+      is_cli: false,
+      is_msix: false,
+      installed: true,
+      configured: true,
+      custom: false,
+      chromium_flag_only: false,
+    };
+    mockApi.checkAntigravityPreflight
+      .mockResolvedValueOnce({
+        host: "cloudcode-pa.googleapis.com",
+        status: 401,
+        ok: true,
+        latency_ms: 48,
+        detail: "HTTP 401",
+      })
+      .mockResolvedValueOnce({
+        host: "cloudcode-pa.googleapis.com",
+        status: null,
+        ok: false,
+        latency_ms: 3500,
+        detail: "connection timed out",
+      });
+    mockApi.launchApp.mockResolvedValue(4242);
+    const onNotify = vi.fn();
+
+    render(
+      <AppsPage
+        route={BASE_STATE.route}
+        blockUpdaters={false}
+        apps={[agApp]}
+        scanningApps={false}
+        selectedService="antigravity"
+        onSelectService={vi.fn()}
+        autoRouting={false}
+        autoRouteProgress={null}
+        onRunAutoRoute={vi.fn()}
+        onTogglePublicPool={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onScanApps={vi.fn().mockResolvedValue(undefined)}
+        onRefreshState={vi.fn().mockResolvedValue(undefined)}
+        onNotify={onNotify}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Запустить через прокси" }));
+    await waitFor(() => {
+      expect(mockApi.checkAntigravityPreflight).toHaveBeenCalledTimes(1);
+      expect(mockApi.launchApp).toHaveBeenCalledWith("antigravity-classic");
+      expect(onNotify).toHaveBeenCalledWith(
+        "success",
+        expect.stringContaining("Code Assist доступен (48 мс)"),
+      );
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Запустить через прокси" }));
+    await waitFor(() => {
+      expect(mockApi.checkAntigravityPreflight).toHaveBeenCalledTimes(2);
+      expect(mockApi.launchApp).toHaveBeenCalledTimes(2);
+      expect(onNotify).toHaveBeenCalledWith(
+        "warn",
+        expect.stringContaining("Code Assist недоступен"),
+      );
+    });
+  });
 });
 
 describe("ConnectionPage component", () => {
@@ -204,6 +278,22 @@ describe("ConnectionPage component", () => {
       ...BASE_STATE,
       preferred_bridge_port: 19080,
       preferred_socks_port: 19081,
+    });
+    mockApi.scanExternalVpnProxies.mockResolvedValue({
+      discovered: [
+        {
+          client_id: "v2rayn",
+          display_name: "v2rayN (SOCKS5 127.0.0.1:10808)",
+          protocol: "socks5",
+          host: "127.0.0.1",
+          port: 10808,
+          process_name: "v2rayn.exe",
+          source: "running_process",
+        },
+      ],
+      added_count: 1,
+      updated_count: 0,
+      profiles,
     });
 
     const onRefreshAll = vi.fn().mockResolvedValue(undefined);
@@ -250,6 +340,12 @@ describe("ConnectionPage component", () => {
     fireEvent.click(screen.getByRole("button", { name: "Сохранить порты" }));
     await waitFor(() => {
       expect(mockApi.saveBridgePorts).toHaveBeenCalledWith(19080, 19081);
+    });
+
+    // 4. Scan running external VPN clients
+    fireEvent.click(screen.getByRole("button", { name: "Найти VPN-клиенты" }));
+    await waitFor(() => {
+      expect(mockApi.scanExternalVpnProxies).toHaveBeenCalledTimes(1);
     });
   });
 });

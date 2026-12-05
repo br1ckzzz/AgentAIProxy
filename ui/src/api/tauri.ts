@@ -15,6 +15,8 @@ import type {
   DnsServerConfig,
   DpiProbeReportView,
   DpiStrategy,
+  EndpointProbeDetail,
+  ExternalProxyScanResult,
   LogEntry,
   ProfilePingResult,
   ProxyProfileView,
@@ -567,6 +569,12 @@ export const runClientAudit = (): Promise<ClientAuditItem[]> => callBackend("run
 
 export const runSystemConflictScan = (): Promise<SystemConflictReport> =>
   callBackend("run_system_conflict_scan");
+
+export const checkAntigravityPreflight = (): Promise<EndpointProbeDetail> =>
+  callBackend("check_antigravity_preflight");
+
+export const scanExternalVpnProxies = (): Promise<ExternalProxyScanResult> =>
+  callBackend("scan_external_vpn_proxies");
 
 // =============================================================================
 // Antigravity Accounts & Quotas (7 commands)
