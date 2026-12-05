@@ -59,7 +59,7 @@ async function callBackend<T>(cmd: string, args?: Record<string, unknown>, fallb
 // =============================================================================
 
 const PREVIEW_STATE: AppStateSnapshot = {
-  version: "0.4.0",
+  version: "0.5.0",
   theme: "dark",
   check_prereleases: false,
   github_pat_configured: false,
@@ -248,8 +248,8 @@ export const setTheme = (theme: ThemeMode): Promise<ThemeMode> =>
 
 export const checkUpdates = (includePrereleases?: boolean): Promise<UpdateStatus> =>
   callBackend("check_updates", { includePrereleases }, () => ({
-    current_version: "0.4.0",
-    latest_version: "0.4.0",
+    current_version: "0.5.0",
+    latest_version: "0.5.0",
     update_available: false,
     release_url: "https://github.com/br1ckzzz/AgentAIProxy/releases",
     asset_url: null,
