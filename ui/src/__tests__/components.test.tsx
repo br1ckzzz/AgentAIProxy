@@ -66,7 +66,7 @@ import { ConnectionPage } from "../pages/ConnectionPage";
 import { LogsPage } from "../pages/LogsPage";
 
 const BASE_STATE: AppStateSnapshot = {
-  version: "0.5.0",
+  version: "0.5.1",
   theme: "dark",
   check_prereleases: false,
   github_pat_configured: false,
