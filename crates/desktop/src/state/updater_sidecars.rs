@@ -1,0 +1,933 @@
+use std::fs::OpenOptions;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, SystemTime};
+
+use agent_ai_proxy_app_manager::recovery::{RecoveryOptions, RecoveryReport, recover_internet};
+use agent_ai_proxy_app_manager::updater::{
+    DEFAULT_GITHUB_REPO, UpdateStatus, check_github_release_with_proxy,
+    download_and_verify_release_with_proxy,
+};
+use agent_ai_proxy_app_manager::{apply_app_overrides, scan_installed_apps};
+use agent_ai_proxy_core::{
+    LogLevel, SidecarKind, pinned_artifacts, redact_secrets, verify_file_sha256,
+};
+use agent_ai_proxy_net_engine::upstream::UpstreamTarget;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::{DesktopError, Result};
+
+use super::helpers::*;
+use super::types::*;
+use super::*;
+
+impl AppCoordinator {
+    /// Test-only helper to seed cached authoritative release metadata without network calls.
+    #[doc(hidden)]
+    pub fn seed_update_status_for_test(&self, status: UpdateStatus) {
+        if self.is_test {
+            self.flags
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .latest_update = Some(status);
+        }
+    }
+
+    pub fn save_github_pat(&self, pat: Option<String>) -> Result<bool> {
+        let cleaned = pat
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let configured = if let Some(token) = cleaned {
+            self.secrets.put(GITHUB_PAT_SECRET_KEY, &token)?;
+            let updated = {
+                let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+                cfg.github_pat_secret_ref = Some(GITHUB_PAT_SECRET_KEY.to_string());
+                cfg.clone()
+            };
+            self.persist_config(&updated)?;
+            self.logger
+                .push(LogLevel::Info, "Updater", "Saved GitHub PAT in DPAPI store");
+            true
+        } else {
+            self.secrets.delete(GITHUB_PAT_SECRET_KEY)?;
+            let updated = {
+                let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+                cfg.github_pat_secret_ref = None;
+                cfg.clone()
+            };
+            self.persist_config(&updated)?;
+            self.logger.push(
+                LogLevel::Info,
+                "Updater",
+                "Cleared GitHub PAT from DPAPI store",
+            );
+            false
+        };
+
+        self.flags
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .latest_update = None;
+
+        Ok(configured)
+    }
+
+    pub async fn check_updates(&self, include_prereleases: Option<bool>) -> Result<UpdateStatus> {
+        let (check_pre, pat_ref) = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(flag) = include_prereleases {
+                cfg.check_prereleases = flag;
+            }
+            (cfg.check_prereleases, cfg.github_pat_secret_ref.clone())
+        };
+        if include_prereleases.is_some() {
+            let snapshot = self.snapshot_config();
+            self.persist_config(&snapshot)?;
+        }
+
+        let pat = match pat_ref {
+            Some(ref key) => self.secrets.get(key)?,
+            None => None,
+        };
+
+        let local_proxy =
+            (!self.is_test).then(|| format!("http://127.0.0.1:{}", self.bridge.bound_port()));
+        let status = check_github_release_with_proxy(
+            DEFAULT_GITHUB_REPO,
+            env!("CARGO_PKG_VERSION"),
+            check_pre,
+            pat.as_deref(),
+            local_proxy.as_deref(),
+        )
+        .await;
+
+        {
+            let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            flags.latest_update = Some(status.clone());
+        }
+        self.emit_event(EVENT_UPDATE_STATUS, &status);
+        Ok(status)
+    }
+
+    pub async fn download_and_apply_update(
+        &self,
+        asset_url: Option<String>,
+        checksums_url: Option<String>,
+        _latest_version: Option<String>,
+    ) -> Result<String> {
+        let cached = self
+            .flags
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .latest_update
+            .clone()
+            .filter(|u| u.asset_url.is_some() && u.checksums_url.is_some());
+
+        // Reject untrusted caller-supplied URLs immediately before any network check
+        // when no authoritative update metadata is cached.
+        if cached.is_none() {
+            if let Some(ref supplied) = asset_url
+                && !is_trusted_release_url(supplied)
+            {
+                return Err(DesktopError::InvalidInput(
+                    "untrusted update asset URL; only authoritative GitHub release URLs are permitted"
+                        .to_string(),
+                ));
+            }
+            if let Some(ref supplied) = checksums_url
+                && !is_trusted_release_url(supplied)
+            {
+                return Err(DesktopError::InvalidInput(
+                    "untrusted update checksums URL; only authoritative GitHub release URLs are permitted"
+                        .to_string(),
+                ));
+            }
+        }
+
+        let from_cached = cached.is_some();
+        let status = if let Some(prev) = cached {
+            prev
+        } else {
+            self.check_updates(None).await?
+        };
+
+        let auth_asset_url = status.asset_url.clone().ok_or_else(|| {
+            DesktopError::InvalidInput("release status has no downloadable asset URL".to_string())
+        })?;
+        let auth_checksums_url = status.checksums_url.clone().ok_or_else(|| {
+            DesktopError::InvalidInput("release status has no SHA256SUMS URL".to_string())
+        })?;
+
+        let allow_test_cached = self.is_test && from_cached;
+        if !is_trusted_release_url(&auth_asset_url)
+            && !(allow_test_cached && is_test_loopback_url(&auth_asset_url))
+        {
+            return Err(DesktopError::InvalidInput(
+                "authoritative release asset URL is not from trusted GitHub repository".to_string(),
+            ));
+        }
+        if !is_trusted_release_url(&auth_checksums_url)
+            && !(allow_test_cached && is_test_loopback_url(&auth_checksums_url))
+        {
+            return Err(DesktopError::InvalidInput(
+                "authoritative release checksums URL is not from trusted GitHub repository"
+                    .to_string(),
+            ));
+        }
+
+        if let Some(ref supplied) = asset_url
+            && supplied != &auth_asset_url
+        {
+            return Err(DesktopError::InvalidInput(
+                "supplied asset_url does not match authoritative release metadata".to_string(),
+            ));
+        }
+        if let Some(ref supplied) = checksums_url
+            && supplied != &auth_checksums_url
+        {
+            return Err(DesktopError::InvalidInput(
+                "supplied checksums_url does not match authoritative release metadata".to_string(),
+            ));
+        }
+
+        let asset_name = derive_release_asset_name(
+            status.asset_name.as_deref(),
+            status.latest_version.as_deref(),
+            &auth_asset_url,
+        );
+
+        let pat_ref = self.snapshot_config().github_pat_secret_ref;
+        let pat = match pat_ref {
+            Some(ref key) => self.secrets.get(key)?,
+            None => None,
+        };
+
+        let updates_dir = self.paths.data_dir.join("updates");
+        self.logger.push(
+            LogLevel::Info,
+            "Updater",
+            format!("Downloading verified update asset `{asset_name}`"),
+        );
+
+        let local_proxy =
+            (!self.is_test).then(|| format!("http://127.0.0.1:{}", self.bridge.bound_port()));
+        let downloaded_zip = download_and_verify_release_with_proxy(
+            &auth_asset_url,
+            &auth_checksums_url,
+            &asset_name,
+            &updates_dir,
+            pat.as_deref(),
+            local_proxy.as_deref(),
+        )
+        .await?;
+
+        let staging_dir = updates_dir.join(format!("staging-{}", unix_millis_u64()));
+        let zip_clone = downloaded_zip.clone();
+        let staging_clone = staging_dir.clone();
+        tokio::task::spawn_blocking(move || extract_zip_safely(&zip_clone, &staging_clone))
+            .await
+            .map_err(|e| DesktopError::Archive(format!("update extraction task failed: {e}")))??;
+        let _ = tokio::fs::remove_file(&downloaded_zip).await;
+
+        let effective_staging = unwrap_single_root_dir(&staging_dir);
+        let install_dir = self.resolve_install_dir()?;
+        let shim_exe = self.resolve_shim_exe()?;
+        if !shim_exe.is_file() {
+            return Err(DesktopError::NotFound(format!(
+                "agent-ai-shim.exe not found at `{}`",
+                shim_exe.display()
+            )));
+        }
+
+        let current_pid = std::process::id();
+        let mut cmd = Command::new(&shim_exe);
+        let log_path = self.paths.logs_dir().join("update-apply.log");
+        let (stdout_cfg, stderr_cfg) =
+            match OpenOptions::new().create(true).append(true).open(&log_path) {
+                Ok(out_file) => match out_file.try_clone() {
+                    Ok(err_file) => (Stdio::from(out_file), Stdio::from(err_file)),
+                    Err(_) => (Stdio::from(out_file), Stdio::null()),
+                },
+                Err(_) => (Stdio::null(), Stdio::null()),
+            };
+        cmd.arg("--apply-update")
+            .arg(&effective_staging)
+            .arg(&install_dir)
+            .arg(current_pid.to_string())
+            .stdin(Stdio::null())
+            .stdout(stdout_cfg)
+            .stderr(stderr_cfg)
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()?;
+
+        self.logger.push(
+            LogLevel::Info,
+            "Updater",
+            "Verified update staged; launching agent-ai-shim to apply and restart",
+        );
+
+        let handle = self.current_app_handle();
+        self.shutdown().await;
+        if let Some(h) = handle {
+            h.exit(0);
+        }
+
+        Ok(format!(
+            "Update staged from `{asset_name}`; restarting via agent-ai-shim"
+        ))
+    }
+
+    pub async fn recover_internet_cmd(&self, dry_run: bool) -> Result<RecoveryReport> {
+        let backup_dir = self.paths.app_backups_dir();
+        let custom_apps = self.list_custom_apps();
+        let overrides = self.list_app_overrides();
+        let gui_pid = if self.is_test {
+            None
+        } else {
+            Some(std::process::id())
+        };
+
+        let report = tokio::task::spawn_blocking(move || {
+            let apps = apply_app_overrides(scan_installed_apps(&custom_apps), &overrides);
+            recover_internet(RecoveryOptions {
+                dry_run,
+                gui_pid,
+                backup_dir,
+                app_entries: apps,
+            })
+        })
+        .await
+        .map_err(|e| DesktopError::InvalidInput(format!("recovery task failed: {e}")))?;
+
+        if !dry_run {
+            {
+                let mut client_guard = self.elevated_client.lock().await;
+                *client_guard = None;
+            }
+            {
+                let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+                flags.windows_pac_enabled = false;
+                flags.windows_proxy_env_enabled = false;
+                flags.split_wintun_enabled = false;
+                flags.system_nrpt_enabled = false;
+                flags.winws_active = false;
+            }
+            let updated = {
+                let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+                cfg.wintun_enabled = false;
+                cfg.clone()
+            };
+            let _ = self.persist_config(&updated);
+            self.emit_route_state();
+        }
+
+        self.logger.push(
+            LogLevel::Info,
+            "Recovery",
+            format!(
+                "Internet recovery (dry_run={dry_run}) finished: succeeded={}, actions={}, errors={}",
+                report.succeeded,
+                report.actions.len(),
+                report.errors.len()
+            ),
+        );
+        Ok(report)
+    }
+
+    pub(super) fn sidecar_lock(&self, kind: SidecarKind) -> &AsyncMutex<()> {
+        match kind {
+            SidecarKind::Xray => &self.sidecar_download_locks[0],
+            SidecarKind::Wintun => &self.sidecar_download_locks[1],
+        }
+    }
+
+    pub(super) fn build_sidecar_http_client(&self, via_bridge: bool) -> Result<reqwest::Client> {
+        let mut builder = reqwest::Client::builder()
+            .user_agent("AgentAIProxy")
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(15))
+            .timeout(SIDECAR_DOWNLOAD_TIMEOUT);
+
+        if via_bridge {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                HeaderName::from_static("x-agentaiproxy-sidecar"),
+                HeaderValue::from_static("1"),
+            );
+            let proxy =
+                reqwest::Proxy::https(format!("http://127.0.0.1:{}", self.bridge.bound_port()))
+                    .map_err(|e| {
+                        DesktopError::Http(format!("failed to construct bridge proxy: {e}"))
+                    })?
+                    .headers(headers);
+            builder = builder.proxy(proxy);
+        } else {
+            // Prevent env/system HTTP_PROXY from hijacking direct attempts without the sidecar header.
+            builder = builder.no_proxy();
+        }
+
+        builder
+            .build()
+            .map_err(|e| DesktopError::Http(format!("failed to create HTTP client: {e}")))
+    }
+
+    pub async fn download_sidecar(&self, kind: SidecarKind) -> Result<SidecarStatus> {
+        let _guard = self.sidecar_lock(kind).lock().await;
+        self.download_sidecar_locked(kind).await
+    }
+
+    pub(super) async fn download_sidecar_locked(&self, kind: SidecarKind) -> Result<SidecarStatus> {
+        let artifact = pinned_artifacts()
+            .iter()
+            .find(|a| a.kind == kind)
+            .ok_or_else(|| {
+                DesktopError::NotFound(format!("no pinned sidecar artifact for {kind:?}"))
+            })?;
+
+        let bin_dir = self.paths.local_bin_dir();
+        tokio::fs::create_dir_all(&bin_dir).await?;
+
+        let final_path = bin_dir.join(artifact.file_name);
+        if let Ok(meta) = tokio::fs::metadata(&final_path).await
+            && meta.is_file()
+        {
+            let check_path = final_path.clone();
+            let expected_sha = artifact.sha256;
+            let already_valid =
+                tokio::task::spawn_blocking(move || verify_file_sha256(&check_path, expected_sha))
+                    .await
+                    .map_err(|e| {
+                        DesktopError::Archive(format!("sidecar hash verification task failed: {e}"))
+                    })??;
+            if already_valid {
+                self.record_sidecar_hash_cache(
+                    artifact.kind,
+                    meta.len(),
+                    meta.modified().ok(),
+                    true,
+                );
+                return Ok(SidecarStatus {
+                    id: artifact.id.to_string(),
+                    kind: artifact.kind,
+                    version: artifact.version.to_string(),
+                    file_name: artifact.file_name.to_string(),
+                    installed: true,
+                    verified: true,
+                    path: final_path,
+                });
+            }
+        }
+
+        self.logger.push(
+            LogLevel::Info,
+            "Sidecars",
+            format!(
+                "Downloading pinned {} {} from {}",
+                artifact.id, artifact.version, artifact.archive_url
+            ),
+        );
+
+        let has_proxy_upstream = !matches!(
+            self.bridge.current_upstream(),
+            UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. }
+        );
+        let transports = sidecar_transport_order(has_proxy_upstream);
+
+        let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let zip_tmp = bin_dir.join(format!(
+            ".{}.zip.part.{}.{seq}",
+            artifact.id,
+            std::process::id()
+        ));
+        let bin_tmp = bin_dir.join(format!(
+            ".{}.bin.part.{}.{seq}",
+            artifact.file_name,
+            std::process::id()
+        ));
+
+        let mut errors: Vec<(&'static str, String)> = Vec::with_capacity(transports.len());
+        let mut downloaded = false;
+        for (idx, &via_bridge) in transports.iter().enumerate() {
+            let label = if via_bridge {
+                "active tunnel"
+            } else {
+                "direct"
+            };
+            let client = match self.build_sidecar_http_client(via_bridge) {
+                Ok(c) => c,
+                Err(err) => {
+                    errors.push((label, err.to_string()));
+                    continue;
+                }
+            };
+            match download_archive_attempt(
+                &client,
+                artifact.archive_url,
+                &zip_tmp,
+                artifact.archive_sha256,
+            )
+            .await
+            {
+                Ok(()) => {
+                    downloaded = true;
+                    break;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    errors.push((label, msg.clone()));
+                    if idx + 1 < transports.len() {
+                        let next_label = if transports[idx + 1] {
+                            "active tunnel"
+                        } else {
+                            "direct"
+                        };
+                        self.logger.push(
+                            LogLevel::Warn,
+                            "Sidecars",
+                            format!(
+                                "Sidecar {} download via {} failed ({}); retrying via {}",
+                                artifact.id, label, msg, next_label
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        if !downloaded {
+            let summary = if has_proxy_upstream {
+                errors
+                    .iter()
+                    .map(|(label, msg)| format!("via {label} ({msg})"))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            } else {
+                let first = errors
+                    .first()
+                    .map(|(_, msg)| msg.as_str())
+                    .unwrap_or("unknown error");
+                format!(
+                    "{first} (ISP/TSPU may throttle direct downloads from {} — activate a proxy/VLESS profile and retry)",
+                    artifact.archive_url
+                )
+            };
+            return Err(DesktopError::Http(redact_secrets(&format!(
+                "download failed: {summary}"
+            ))));
+        }
+
+        let zip_for_extract = zip_tmp.clone();
+        let bin_for_extract = bin_tmp.clone();
+        let target_name = artifact.file_name;
+        let extract_res = tokio::task::spawn_blocking(move || {
+            extract_sidecar_binary_from_zip(&zip_for_extract, kind, target_name, &bin_for_extract)
+        })
+        .await
+        .map_err(|e| DesktopError::Archive(format!("sidecar extraction task failed: {e}")));
+
+        let _ = tokio::fs::remove_file(&zip_tmp).await;
+        match extract_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) | Err(err) => {
+                let _ = tokio::fs::remove_file(&bin_tmp).await;
+                return Err(err);
+            }
+        }
+
+        let bin_for_hash = bin_tmp.clone();
+        let bin_expected = artifact.sha256;
+        let bin_res =
+            tokio::task::spawn_blocking(move || verify_file_sha256(&bin_for_hash, bin_expected))
+                .await;
+        let bin_ok = match bin_res {
+            Ok(Ok(ok)) => ok,
+            Ok(Err(e)) => {
+                let _ = tokio::fs::remove_file(&bin_tmp).await;
+                return Err(e.into());
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&bin_tmp).await;
+                return Err(DesktopError::Archive(format!(
+                    "sidecar hash verification task failed: {e}"
+                )));
+            }
+        };
+        if !bin_ok {
+            let _ = tokio::fs::remove_file(&bin_tmp).await;
+            return Err(DesktopError::Archive(format!(
+                "SHA-256 verification failed for extracted `{}`",
+                artifact.file_name
+            )));
+        }
+
+        if let Err(err) = tokio::fs::rename(&bin_tmp, &final_path).await {
+            let _ = tokio::fs::remove_file(&bin_tmp).await;
+            return Err(DesktopError::Io(err));
+        }
+
+        if let Ok(meta) = tokio::fs::metadata(&final_path).await {
+            self.record_sidecar_hash_cache(artifact.kind, meta.len(), meta.modified().ok(), true);
+        }
+
+        self.logger.push(
+            LogLevel::Info,
+            "Sidecars",
+            format!(
+                "Verified and installed {} {} at {}",
+                artifact.id,
+                artifact.version,
+                final_path.display()
+            ),
+        );
+
+        Ok(SidecarStatus {
+            id: artifact.id.to_string(),
+            kind: artifact.kind,
+            version: artifact.version.to_string(),
+            file_name: artifact.file_name.to_string(),
+            installed: true,
+            verified: true,
+            path: final_path,
+        })
+    }
+
+    /// Ensures `kind` (`xray.exe` / `wintun.dll`) is present and SHA-256 verified in
+    /// `%LOCALAPPDATA%\AgentAIProxy\bin`, copying an adjacent portable copy if present or
+    /// automatically downloading it when running interactively (`!self.is_test`).
+    pub(super) async fn ensure_sidecar_ready(&self, kind: SidecarKind) -> Result<PathBuf> {
+        let _guard = self.sidecar_lock(kind).lock().await;
+        let artifact = pinned_artifacts()
+            .iter()
+            .find(|a| a.kind == kind)
+            .ok_or_else(|| {
+                DesktopError::NotFound(format!("no pinned sidecar artifact for {kind:?}"))
+            })?;
+
+        let bin_dir = self.paths.local_bin_dir();
+        let target = bin_dir.join(artifact.file_name);
+
+        // 1. Check existing file in local_bin_dir
+        let target_check = target.clone();
+        let expected_sha = artifact.sha256;
+        let local_valid = tokio::task::spawn_blocking(move || {
+            target_check.is_file()
+                && verify_file_sha256(&target_check, expected_sha).unwrap_or(false)
+        })
+        .await
+        .map_err(|e| DesktopError::Archive(format!("sidecar verify task failed: {e}")))?;
+        if local_valid {
+            return Ok(target);
+        }
+
+        if self.is_test {
+            return Err(DesktopError::NotFound(format!(
+                "{} is not installed (automatic sidecar provisioning disabled in test mode)",
+                artifact.file_name
+            )));
+        }
+
+        // 2. Check portable binary adjacent to AgentAIProxy.exe (`<dir>\<name>` or `<dir>\bin\<name>`)
+        if let Ok(install_dir) = self.resolve_install_dir() {
+            let candidates = [
+                install_dir.join(artifact.file_name),
+                install_dir.join("bin").join(artifact.file_name),
+            ];
+            let target_dest = target.clone();
+            let bin_dir_create = bin_dir.clone();
+            let copied = tokio::task::spawn_blocking(move || -> Result<bool> {
+                for cand in candidates {
+                    if cand.is_file() && verify_file_sha256(&cand, expected_sha).unwrap_or(false) {
+                        std::fs::create_dir_all(&bin_dir_create)?;
+                        let bytes = std::fs::read(&cand)?;
+                        write_atomic_bytes(&target_dest, &bytes)?;
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .await
+            .map_err(|e| DesktopError::Archive(format!("portable sidecar check failed: {e}")))??;
+
+            if copied {
+                if let Ok(meta) = tokio::fs::metadata(&target).await {
+                    self.record_sidecar_hash_cache(
+                        artifact.kind,
+                        meta.len(),
+                        meta.modified().ok(),
+                        true,
+                    );
+                }
+                return Ok(target);
+            }
+        }
+
+        // 3. Auto-download & verify SHA-256 seamlessly on first activation
+        let status = self.download_sidecar_locked(kind).await?;
+        Ok(status.path)
+    }
+
+    pub(super) fn record_sidecar_hash_cache(
+        &self,
+        kind: SidecarKind,
+        file_len: u64,
+        modified: Option<SystemTime>,
+        verified: bool,
+    ) {
+        let mut cache = self
+            .sidecar_hash_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        cache.insert(
+            kind,
+            SidecarHashCacheEntry {
+                file_len,
+                modified,
+                verified,
+            },
+        );
+    }
+
+    pub(super) async fn sidecar_statuses(&self) -> Vec<SidecarStatus> {
+        let bin_dir = self.paths.local_bin_dir();
+        let artifacts = pinned_artifacts();
+        let mut statuses = Vec::with_capacity(artifacts.len());
+
+        for a in artifacts {
+            let path = bin_dir.join(a.file_name);
+            let (installed, verified) = match tokio::fs::metadata(&path).await {
+                Ok(meta) if meta.is_file() => {
+                    let file_len = meta.len();
+                    let modified = meta.modified().ok();
+                    let cached = {
+                        let cache = self
+                            .sidecar_hash_cache
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        cache
+                            .get(&a.kind)
+                            .filter(|e| e.file_len == file_len && e.modified == modified)
+                            .map(|e| e.verified)
+                    };
+                    let verified = match cached {
+                        Some(v) => v,
+                        None => {
+                            let hash_path = path.clone();
+                            let expected = a.sha256;
+                            let v = tokio::task::spawn_blocking(move || {
+                                verify_file_sha256(&hash_path, expected).unwrap_or(false)
+                            })
+                            .await
+                            .unwrap_or(false);
+                            self.record_sidecar_hash_cache(a.kind, file_len, modified, v);
+                            v
+                        }
+                    };
+                    (true, verified)
+                }
+                _ => {
+                    self.sidecar_hash_cache
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&a.kind);
+                    (false, false)
+                }
+            };
+
+            statuses.push(SidecarStatus {
+                id: a.id.to_string(),
+                kind: a.kind,
+                version: a.version.to_string(),
+                file_name: a.file_name.to_string(),
+                installed,
+                verified,
+                path,
+            });
+        }
+
+        statuses
+    }
+
+    // -------------------------------------------------------------------------
+    // Apps (Tab 1)
+    // -------------------------------------------------------------------------
+}
+
+async fn download_archive_attempt(
+    client: &reqwest::Client,
+    url: &str,
+    zip_tmp: &Path,
+    expected_archive_sha256: &str,
+) -> Result<()> {
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| DesktopError::Http(redact_secrets(&e.to_string())))?;
+
+    if !resp.status().is_success() {
+        return Err(DesktopError::Http(format!(
+            "HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+
+    let write_res: Result<()> = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(zip_tmp)
+            .await?;
+        let mut total = 0usize;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| DesktopError::Http(redact_secrets(&format!("read error: {e}"))))?
+        {
+            total = total.saturating_add(chunk.len());
+            if total > MAX_SIDECAR_ARCHIVE_BYTES {
+                return Err(DesktopError::Archive(format!(
+                    "sidecar archive exceeded {} bytes limit",
+                    MAX_SIDECAR_ARCHIVE_BYTES
+                )));
+            }
+            file.write_all(&chunk).await?;
+        }
+        file.sync_all().await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = write_res {
+        let _ = tokio::fs::remove_file(zip_tmp).await;
+        return Err(err);
+    }
+
+    let zip_for_hash = zip_tmp.to_path_buf();
+    let expected = expected_archive_sha256.to_string();
+    let archive_res =
+        tokio::task::spawn_blocking(move || verify_file_sha256(&zip_for_hash, &expected)).await;
+    let archive_ok = match archive_res {
+        Ok(Ok(ok)) => ok,
+        Ok(Err(e)) => {
+            let _ = tokio::fs::remove_file(zip_tmp).await;
+            return Err(e.into());
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(zip_tmp).await;
+            return Err(DesktopError::Archive(format!(
+                "archive hash verification task failed: {e}"
+            )));
+        }
+    };
+    if !archive_ok {
+        let _ = tokio::fs::remove_file(zip_tmp).await;
+        return Err(DesktopError::Archive(
+            "SHA-256 verification failed for downloaded archive".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_ai_proxy_core::sidecars::file_sha256_hex;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn sidecar_transport_order_prefers_active_tunnel_before_direct() {
+        assert_eq!(sidecar_transport_order(true), &[true, false]);
+        assert_eq!(sidecar_transport_order(false), &[false]);
+    }
+
+    #[tokio::test]
+    async fn download_archive_attempt_rejects_mid_body_truncation_and_cleans_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .read_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        // 1. Server sends HTTP 200 with Content-Length: 65536, streams 16 KB, then drops connection.
+        let truncated_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let truncated_addr = truncated_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = truncated_listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let header =
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(header).await;
+                let partial = vec![b'X'; 16 * 1024];
+                let _ = sock.write_all(&partial).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let truncated_tmp = dir.path().join("truncated.zip.part");
+        let err = download_archive_attempt(
+            &client,
+            &format!("http://{truncated_addr}/wintun.zip"),
+            &truncated_tmp,
+            "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51",
+        )
+        .await
+        .expect_err("mid-body truncation after HTTP 200 must fail");
+        assert!(
+            !err.to_string().is_empty(),
+            "error message should describe failed body read"
+        );
+        assert!(
+            !truncated_tmp.exists(),
+            "truncated partial archive should be cleaned up on failure"
+        );
+
+        // 2. Server sends complete body matching expected SHA-256.
+        let full_payload = b"agent-ai-proxy-valid-sidecar-payload".to_vec();
+        let ref_file = dir.path().join("expected.bin");
+        std::fs::write(&ref_file, &full_payload).unwrap();
+        let expected_sha = file_sha256_hex(&ref_file).unwrap();
+
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let payload_len = full_payload.len();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = ok_listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {payload_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&full_payload).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let ok_tmp = dir.path().join("ok.zip.part");
+        download_archive_attempt(
+            &client,
+            &format!("http://{ok_addr}/wintun.zip"),
+            &ok_tmp,
+            &expected_sha,
+        )
+        .await
+        .expect("complete response with matching SHA-256 should succeed");
+        assert_eq!(
+            std::fs::read(&ok_tmp).unwrap(),
+            b"agent-ai-proxy-valid-sidecar-payload"
+        );
+    }
+}

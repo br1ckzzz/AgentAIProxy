@@ -1,0 +1,783 @@
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use agent_ai_proxy_app_manager::updater::DEFAULT_GITHUB_REPO;
+use agent_ai_proxy_core::{
+    AppConfig, DnsRoutingScope, DnsServerConfig, ProfileKind, ProxyProfile, RoutingConfig,
+    SecretStore, SidecarKind, SocksVersion, XrayProtocol,
+};
+use agent_ai_proxy_dns_engine::windows_dns;
+use agent_ai_proxy_elevated_helper::HelperResponse;
+use agent_ai_proxy_net_engine::probe::ServiceProbeResult;
+use agent_ai_proxy_net_engine::upstream::{ProxyCredentials, UpstreamTarget};
+
+use crate::{DesktopError, Result};
+
+use super::types::*;
+use super::*;
+
+pub(super) fn ensure_helper_ok(resp: HelperResponse) -> Result<String> {
+    match resp {
+        HelperResponse::Ok { message, .. } => Ok(message),
+        HelperResponse::Err { message } => Err(DesktopError::InvalidInput(format!(
+            "elevated helper error: {message}"
+        ))),
+    }
+}
+
+pub(super) fn profile_to_view(profile: &ProxyProfile, active: bool) -> ProxyProfileView {
+    match &profile.kind {
+        ProfileKind::Direct => ProxyProfileView {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            kind_label: "direct".to_string(),
+            host: None,
+            port: None,
+            transport: None,
+            security: None,
+            sni: None,
+            has_secret: false,
+            enabled: profile.enabled,
+            active,
+            last_latency_ms: profile.last_latency_ms,
+            last_country: profile.last_country.clone(),
+        },
+        ProfileKind::SmartDnsOnly => ProxyProfileView {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            kind_label: "smart_dns_only".to_string(),
+            host: None,
+            port: None,
+            transport: None,
+            security: None,
+            sni: None,
+            has_secret: false,
+            enabled: profile.enabled,
+            active,
+            last_latency_ms: profile.last_latency_ms,
+            last_country: profile.last_country.clone(),
+        },
+        ProfileKind::PublicPool => ProxyProfileView {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            kind_label: "public_pool".to_string(),
+            host: None,
+            port: None,
+            transport: None,
+            security: None,
+            sni: None,
+            has_secret: false,
+            enabled: profile.enabled,
+            active,
+            last_latency_ms: profile.last_latency_ms,
+            last_country: profile.last_country.clone(),
+        },
+        ProfileKind::Http {
+            host,
+            port,
+            tls,
+            secret_ref,
+        } => ProxyProfileView {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            kind_label: if *tls { "https" } else { "http" }.to_string(),
+            host: Some(host.clone()),
+            port: Some(*port),
+            transport: Some("tcp".to_string()),
+            security: Some(if *tls { "tls" } else { "none" }.to_string()),
+            sni: None,
+            has_secret: secret_ref.is_some(),
+            enabled: profile.enabled,
+            active,
+            last_latency_ms: profile.last_latency_ms,
+            last_country: profile.last_country.clone(),
+        },
+        ProfileKind::Socks {
+            version,
+            host,
+            port,
+            secret_ref,
+        } => ProxyProfileView {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            kind_label: socks_scheme(*version).to_string(),
+            host: Some(host.clone()),
+            port: Some(*port),
+            transport: Some("tcp".to_string()),
+            security: Some(
+                if *version == SocksVersion::V5s {
+                    "tls"
+                } else {
+                    "none"
+                }
+                .to_string(),
+            ),
+            sni: None,
+            has_secret: secret_ref.is_some(),
+            enabled: profile.enabled,
+            active,
+            last_latency_ms: profile.last_latency_ms,
+            last_country: profile.last_country.clone(),
+        },
+        ProfileKind::Xray {
+            protocol, summary, ..
+        } => ProxyProfileView {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            kind_label: xray_protocol_label(*protocol).to_string(),
+            host: Some(summary.host.clone()),
+            port: Some(summary.port),
+            transport: Some(summary.transport.clone()),
+            security: Some(summary.security.clone()),
+            sni: summary.sni.clone(),
+            has_secret: true,
+            enabled: profile.enabled,
+            active,
+            last_latency_ms: profile.last_latency_ms,
+            last_country: profile.last_country.clone(),
+        },
+    }
+}
+
+pub(super) fn xray_protocol_label(protocol: XrayProtocol) -> &'static str {
+    match protocol {
+        XrayProtocol::Vless => "vless",
+        XrayProtocol::Vmess => "vmess",
+        XrayProtocol::Trojan => "trojan",
+        XrayProtocol::Shadowsocks => "ss",
+    }
+}
+
+pub(super) fn socks_scheme(version: SocksVersion) -> &'static str {
+    match version {
+        SocksVersion::V4 => "socks4",
+        SocksVersion::V4a => "socks4a",
+        SocksVersion::V5 => "socks5",
+        SocksVersion::V5h => "socks5h",
+        SocksVersion::V5s => "socks5s",
+    }
+}
+
+pub(super) fn build_socks_upstream(
+    version: SocksVersion,
+    host: &str,
+    port: u16,
+    auth: Option<ProxyCredentials>,
+) -> (&'static str, UpstreamTarget) {
+    match version {
+        SocksVersion::V4 => (
+            "socks4",
+            UpstreamTarget::Socks4 {
+                host: host.to_string(),
+                port,
+                user_id: auth.map(|a| a.username),
+            },
+        ),
+        SocksVersion::V4a => (
+            "socks4a",
+            UpstreamTarget::Socks4a {
+                host: host.to_string(),
+                port,
+                user_id: auth.map(|a| a.username),
+            },
+        ),
+        SocksVersion::V5 => (
+            "socks5",
+            UpstreamTarget::Socks5 {
+                host: host.to_string(),
+                port,
+                auth,
+            },
+        ),
+        SocksVersion::V5h => (
+            "socks5h",
+            UpstreamTarget::Socks5h {
+                host: host.to_string(),
+                port,
+                auth,
+            },
+        ),
+        SocksVersion::V5s => (
+            "socks5s",
+            UpstreamTarget::Socks5s {
+                host: host.to_string(),
+                port,
+                sni: None,
+                auth,
+                allow_insecure: false,
+            },
+        ),
+    }
+}
+
+pub(super) fn extract_upstream_credentials(upstream: &UpstreamTarget) -> Option<ProxyCredentials> {
+    match upstream {
+        UpstreamTarget::Http { auth, .. }
+        | UpstreamTarget::Https { auth, .. }
+        | UpstreamTarget::Socks5 { auth, .. }
+        | UpstreamTarget::Socks5h { auth, .. }
+        | UpstreamTarget::Socks5s { auth, .. } => auth.clone(),
+        UpstreamTarget::Socks4 { user_id, .. } | UpstreamTarget::Socks4a { user_id, .. } => {
+            user_id.as_ref().map(|u| ProxyCredentials {
+                username: u.clone(),
+                password: String::new(),
+            })
+        }
+        UpstreamTarget::Direct
+        | UpstreamTarget::SmartDnsDirect { .. }
+        | UpstreamTarget::Xray { .. } => None,
+    }
+}
+
+pub(super) fn profile_secret_ref(kind: &ProfileKind) -> Option<&str> {
+    match kind {
+        ProfileKind::Http { secret_ref, .. } | ProfileKind::Socks { secret_ref, .. } => {
+            secret_ref.as_deref()
+        }
+        ProfileKind::Xray {
+            raw_uri_secret_ref, ..
+        } => Some(raw_uri_secret_ref.as_str()),
+        ProfileKind::Direct | ProfileKind::PublicPool | ProfileKind::SmartDnsOnly => None,
+    }
+}
+
+pub(super) fn load_secret_credentials(
+    secrets: &SecretStore,
+    secret_ref: Option<&str>,
+) -> Result<Option<ProxyCredentials>> {
+    let Some(key) = secret_ref else {
+        return Ok(None);
+    };
+    let Some(raw) = secrets.get(key)? else {
+        return Ok(None);
+    };
+    let (username, password) = match raw.split_once(':') {
+        Some((u, p)) => (u.to_string(), p.to_string()),
+        None => (String::new(), raw),
+    };
+    Ok(Some(ProxyCredentials { username, password }))
+}
+
+pub(super) fn collect_routing_domains(routing: &RoutingConfig) -> Vec<String> {
+    let mut domains = Vec::new();
+    for rule in routing
+        .ai_domains
+        .iter()
+        .chain(routing.custom_proxy_domains.iter())
+        .chain(routing.smart_dns_domains.iter())
+    {
+        let pat = rule
+            .pattern
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !pat.is_empty()
+            && windows_dns::validate_domain_label(&pat).is_ok()
+            && !domains.contains(&pat)
+        {
+            domains.push(pat);
+        }
+    }
+    domains
+}
+
+/// Clones `cfg.dns_servers` with the entry matching `cfg.active_dns_id` moved to index `0`.
+///
+/// If the selected entry has `DnsRoutingScope::FallbackOnly`, the clone's scope is promoted to
+/// `DnsRoutingScope::GlobalAiDomains` so `elevated-helper`'s `DomainDnsRouter` routes AI domains
+/// via the user's selected server.
+pub fn ordered_dns_servers_for_helper(cfg: &AppConfig) -> Vec<DnsServerConfig> {
+    let mut servers = cfg.dns_servers.clone();
+    if let Some(active_id) = cfg.active_dns_id.as_deref()
+        && let Some(pos) = servers.iter().position(|s| s.id == active_id)
+    {
+        let mut selected = servers.remove(pos);
+        if selected.routing_scope == DnsRoutingScope::FallbackOnly {
+            selected.routing_scope = DnsRoutingScope::GlobalAiDomains;
+        }
+        servers.insert(0, selected);
+    }
+    servers
+}
+
+pub(super) fn fallback_direct_id(cfg: &AppConfig) -> Option<String> {
+    cfg.profiles
+        .iter()
+        .find(|p| p.id == "direct" || matches!(p.kind, ProfileKind::Direct))
+        .map(|p| p.id.clone())
+}
+
+#[doc(hidden)]
+pub fn is_trusted_release_url(raw_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    if parsed.port().is_some() || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let path = parsed.path();
+    if host.eq_ignore_ascii_case("github.com") {
+        let prefix = format!("/{DEFAULT_GITHUB_REPO}/");
+        path.starts_with(&prefix)
+    } else if host.eq_ignore_ascii_case("api.github.com") {
+        let prefix = format!("/repos/{DEFAULT_GITHUB_REPO}/");
+        path.starts_with(&prefix)
+    } else {
+        false
+    }
+}
+
+pub(super) fn is_test_loopback_url(raw_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    matches!(
+        parsed.host_str(),
+        Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+    )
+}
+
+#[doc(hidden)]
+pub fn derive_release_asset_name(
+    asset_name: Option<&str>,
+    latest_version: Option<&str>,
+    asset_url: &str,
+) -> String {
+    if let Some(name) = asset_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("..") && !s.contains('/') && !s.contains('\\'))
+    {
+        return name.to_string();
+    }
+    if let Some(seg) = asset_url
+        .split('?')
+        .next()
+        .and_then(|u| u.rsplit('/').next())
+        .filter(|s| {
+            let lower = s.to_ascii_lowercase();
+            (lower.ends_with(".zip") || lower.ends_with(".msi") || lower.ends_with(".exe"))
+                && !s.contains("..")
+        })
+    {
+        return seg.to_string();
+    }
+    if let Some(ver) = latest_version.map(str::trim).filter(|s| !s.is_empty()) {
+        let stripped = ver
+            .strip_prefix('v')
+            .or_else(|| ver.strip_prefix('V'))
+            .unwrap_or(ver);
+        return format!("AgentAIProxy-v{stripped}-windows-x64.zip");
+    }
+    "AgentAIProxy-windows-x64.zip".to_string()
+}
+
+pub(super) fn extract_sidecar_binary_from_zip(
+    zip_path: &Path,
+    kind: SidecarKind,
+    target_file_name: &str,
+    dest_path: &Path,
+) -> Result<()> {
+    let file = std::fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| DesktopError::Archive(format!("failed to open zip archive: {e}")))?;
+
+    for idx in 0..archive.len().min(MAX_ZIP_ENTRIES) {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| DesktopError::Archive(format!("failed to read zip entry {idx}: {e}")))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(rel_path) = entry.enclosed_name() else {
+            continue;
+        };
+        let norm = rel_path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let matched = match kind {
+            SidecarKind::Wintun => norm.ends_with("amd64/wintun.dll") || norm == "wintun.dll",
+            SidecarKind::Xray => rel_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target_file_name)),
+        };
+
+        if matched {
+            let mut out = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest_path)?;
+            let mut total = 0u64;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = entry.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > MAX_SIDECAR_ARCHIVE_BYTES as u64 {
+                    return Err(DesktopError::Archive(
+                        "extracted sidecar exceeded size limit".to_string(),
+                    ));
+                }
+                out.write_all(&buf[..n])?;
+            }
+            out.sync_all()?;
+            return Ok(());
+        }
+    }
+
+    Err(DesktopError::Archive(format!(
+        "target binary `{target_file_name}` not found inside archive"
+    )))
+}
+
+pub(super) fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<()> {
+    let file = std::fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| DesktopError::Archive(format!("failed to open update zip: {e}")))?;
+
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(DesktopError::Archive(format!(
+            "update archive has too many entries ({})",
+            archive.len()
+        )));
+    }
+
+    std::fs::create_dir_all(dest_dir)?;
+    let mut total_bytes = 0u64;
+
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| DesktopError::Archive(format!("zip entry error: {e}")))?;
+        let Some(rel_path) = entry.enclosed_name() else {
+            return Err(DesktopError::Archive(
+                "update archive contains unsafe path traversal entry".to_string(),
+            ));
+        };
+        for comp in rel_path.components() {
+            if !matches!(comp, Component::Normal(_)) {
+                return Err(DesktopError::Archive(
+                    "update archive contains disallowed path component".to_string(),
+                ));
+            }
+        }
+
+        let target = dest_dir.join(&rel_path);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target)?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&target)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = entry.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(n as u64);
+            if total_bytes > MAX_EXTRACTED_UPDATE_BYTES {
+                return Err(DesktopError::Archive(
+                    "extracted update exceeded maximum size limit".to_string(),
+                ));
+            }
+            out.write_all(&buf[..n])?;
+        }
+        out.sync_all()?;
+    }
+    Ok(())
+}
+
+pub(super) fn unwrap_single_root_dir(staging_dir: &Path) -> PathBuf {
+    let Ok(entries) = std::fs::read_dir(staging_dir) else {
+        return staging_dir.to_path_buf();
+    };
+    let items: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    if items.len() == 1 && items[0].is_dir() && items[0].join("AgentAIProxy.exe").is_file() {
+        items[0].clone()
+    } else {
+        staging_dir.to_path_buf()
+    }
+}
+
+pub(super) fn validate_user_path_input(
+    raw: Option<String>,
+    field_name: &str,
+    must_exist_file: bool,
+) -> Result<Option<PathBuf>> {
+    let Some(trimmed) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().any(|c| c.is_control() || c == '"') {
+        return Err(DesktopError::InvalidInput(format!(
+            "{field_name} contains disallowed control characters or quotes"
+        )));
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err(DesktopError::InvalidInput(format!(
+            "{field_name} must be an absolute file path"
+        )));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(DesktopError::InvalidInput(format!(
+            "{field_name} must not contain `..` parent traversal segments"
+        )));
+    }
+    if path.is_dir() {
+        return Err(DesktopError::InvalidInput(format!(
+            "{field_name} points to a directory, expected a file"
+        )));
+    }
+    if must_exist_file {
+        if !path.is_file() {
+            return Err(DesktopError::InvalidInput(format!(
+                "{field_name} does not exist on disk: {}",
+                path.display()
+            )));
+        }
+    } else if !path.is_file() && !path.parent().is_some_and(|p| p.is_dir()) {
+        return Err(DesktopError::InvalidInput(format!(
+            "{field_name} parent directory does not exist: {}",
+            path.display()
+        )));
+    }
+    Ok(Some(path))
+}
+
+pub(super) fn write_atomic_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        DesktopError::InvalidInput(format!("target path has no parent: {}", target.display()))
+    })?;
+    std::fs::create_dir_all(parent)?;
+
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.tmp");
+    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(DesktopError::Io(err));
+    }
+    Ok(())
+}
+
+pub(super) fn require_non_empty_host(host: Option<&str>) -> Result<String> {
+    let h = host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DesktopError::InvalidInput("proxy host must not be empty".to_string()))?;
+    if h.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(DesktopError::InvalidInput(
+            "proxy host contains whitespace or control characters".to_string(),
+        ));
+    }
+    Ok(h.to_string())
+}
+
+pub(super) fn require_port(port: Option<u16>) -> Result<u16> {
+    port.filter(|&p| p > 0)
+        .ok_or_else(|| DesktopError::InvalidInput("port must be 1..=65535".to_string()))
+}
+
+pub(super) fn generate_profile_id(prefix: &str, hint: &str) -> String {
+    let slug = slugify_identifier(hint);
+    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = unix_millis_u64() % 100_000;
+    format!("{prefix}-{slug}-{ts}{seq}")
+}
+
+pub(super) fn slugify_identifier(input: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "item".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(super) fn percent_decode_simple(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(super) fn profile_remote_endpoint(kind: &ProfileKind) -> Option<(String, u16)> {
+    match kind {
+        ProfileKind::Http { host, port, .. } | ProfileKind::Socks { host, port, .. } => {
+            if host.trim().is_empty() || *port == 0 {
+                None
+            } else {
+                Some((host.clone(), *port))
+            }
+        }
+        ProfileKind::Xray { summary, .. } => {
+            if summary.host.trim().is_empty() || summary.port == 0 {
+                None
+            } else {
+                Some((summary.host.clone(), summary.port))
+            }
+        }
+        ProfileKind::Direct | ProfileKind::SmartDnsOnly | ProfileKind::PublicPool => None,
+    }
+}
+
+pub(super) fn is_loopback_host(host: &str) -> bool {
+    let clean = host.trim().trim_matches(['[', ']']);
+    clean.eq_ignore_ascii_case("localhost") || clean == "127.0.0.1" || clean == "::1"
+}
+
+pub(super) fn build_action_summary_message(
+    target_label: &str,
+    probe: &ServiceProbeResult,
+    prep: Option<&LaunchPrepSummary>,
+) -> String {
+    if !probe.ok {
+        return probe
+            .failure
+            .clone()
+            .unwrap_or_else(|| format!("Маршрут `{target_label}` не прошёл проверку."));
+    }
+    let mut parts = vec![format!(
+        "Маршрут `{target_label}` работает ({} мс{})",
+        probe.latency_ms,
+        probe
+            .exit_country
+            .as_deref()
+            .map(|c| format!(", выход: {c}"))
+            .unwrap_or_default()
+    )];
+    if let Some(p) = prep {
+        if p.pac_enabled {
+            parts.push("PAC включён".to_string());
+        }
+        if !p.configured_apps.is_empty() {
+            parts.push(format!("настроены: {}", p.configured_apps.join(", ")));
+        }
+        if !p.failed_apps.is_empty() {
+            parts.push(format!(
+                "ошибок настройки приложений: {}",
+                p.failed_apps.len()
+            ));
+        }
+        if !p.running_app_warnings.is_empty() {
+            parts.push(format!(
+                "перезапустите открытые: {}",
+                p.running_app_warnings.join(", ")
+            ));
+        }
+    }
+    parts.join(" · ")
+}
+
+pub(super) fn unix_millis_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+pub(super) fn parse_subscription_uris(body: &str) -> Vec<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let has_scheme = trimmed.lines().any(|line| {
+        let l = line.trim().to_ascii_lowercase();
+        l.starts_with("vless://")
+            || l.starts_with("vmess://")
+            || l.starts_with("trojan://")
+            || l.starts_with("ss://")
+            || l.starts_with("socks")
+            || l.starts_with("http://")
+            || l.starts_with("https://")
+    });
+    let decoded = if has_scheme {
+        None
+    } else {
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        let unpadded = compact
+            .replace('-', "+")
+            .replace('_', "/")
+            .trim_end_matches('=')
+            .to_string();
+        base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(unpadded)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+    };
+    let text = decoded.as_deref().unwrap_or(trimmed);
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && line.contains("://"))
+        .map(str::to_string)
+        .collect()
+}
+
+pub(super) fn sidecar_transport_order(has_proxy_upstream: bool) -> &'static [bool] {
+    if has_proxy_upstream {
+        // When a tunnel/VLESS profile is active, prefer it first so ISP/TSPU throttling (e.g. 16 KB drop on wintun.net) is bypassed.
+        &[true, false]
+    } else {
+        &[false]
+    }
+}

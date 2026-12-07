@@ -1,0 +1,298 @@
+use std::path::PathBuf;
+
+use agent_ai_proxy_app_manager::antigravity::ClientSwitchStatus;
+use agent_ai_proxy_app_manager::external_proxies::DiscoveredExternalProxy;
+use agent_ai_proxy_app_manager::recovery::{RecoveryOptions, RecoveryReport, recover_internet};
+use agent_ai_proxy_app_manager::updater::UpdateStatus;
+use agent_ai_proxy_app_manager::{
+    AppFamily, apply_app_overrides, load_app_overrides_file, load_custom_apps_file,
+    scan_installed_apps,
+};
+use agent_ai_proxy_core::{
+    AntigravityAccount, AppPaths, DpiStrategy, RoutingConfig, SidecarKind, ThemeMode,
+};
+use agent_ai_proxy_net_engine::autoroute::AutoRouteAttempt;
+use agent_ai_proxy_net_engine::dpi_probe::{DpiProbeReport, DpiStrategyProbeResult};
+use agent_ai_proxy_net_engine::probe::ServiceProbeResult;
+use serde::{Deserialize, Serialize};
+
+use crate::{DesktopError, Result};
+
+/// Tauri event channel names emitted to the frontend.
+pub const EVENT_LOG_ENTRY: &str = "log-entry";
+pub const EVENT_AUTOROUTE_PROGRESS: &str = "autoroute-progress";
+pub const EVENT_TUNNEL_SCAN_PROGRESS: &str = "tunnel-scan-progress";
+pub const EVENT_DNS_BENCH_PROGRESS: &str = "dns-bench-progress";
+pub const EVENT_ROUTE_STATE_CHANGED: &str = "route-state-changed";
+pub const EVENT_UPDATE_STATUS: &str = "update-status";
+pub const EVENT_TRAFFIC_EVENT: &str = "traffic-event";
+
+/// Parsed startup CLI mode handled before constructing the Tauri GUI window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliCommand {
+    RunGui { minimized: bool },
+    Recover { dry_run: bool },
+}
+
+/// Parses `AgentAIProxy.exe` CLI flags (`--minimized`, `--recover [--dry-run]`).
+pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
+    let mut minimized = false;
+    let mut recover = false;
+    let mut dry_run = false;
+
+    for raw in args {
+        match raw.as_str() {
+            "--minimized" => minimized = true,
+            "--recover" => recover = true,
+            "--dry-run" => dry_run = true,
+            other => {
+                return Err(DesktopError::InvalidInput(format!(
+                    "unknown CLI flag `{other}` (supported: --minimized, --recover [--dry-run])"
+                )));
+            }
+        }
+    }
+
+    if dry_run && !recover {
+        return Err(DesktopError::InvalidInput(
+            "`--dry-run` may only be combined with `--recover`".to_string(),
+        ));
+    }
+
+    if recover {
+        Ok(CliCommand::Recover { dry_run })
+    } else {
+        Ok(CliCommand::RunGui { minimized })
+    }
+}
+
+/// Executes offline recovery without starting the GUI or acquiring the single-instance mutex.
+pub fn run_cli_recover(dry_run: bool) -> RecoveryReport {
+    let backup_dir = AppPaths::resolve()
+        .map(|p| p.app_backups_dir())
+        .unwrap_or_else(|_| PathBuf::from("app-backups"));
+    let custom_apps = AppPaths::resolve()
+        .map(|p| load_custom_apps_file(&p.config_dir.join("custom-apps.json")))
+        .unwrap_or_default();
+    let overrides = AppPaths::resolve()
+        .map(|p| load_app_overrides_file(&p.config_dir.join("app-overrides.json")))
+        .unwrap_or_default();
+    let app_entries = apply_app_overrides(scan_installed_apps(&custom_apps), &overrides);
+
+    recover_internet(RecoveryOptions {
+        dry_run,
+        gui_pid: None,
+        backup_dir,
+        app_entries,
+    })
+}
+
+/// Secret-free proxy profile summary returned to the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyProfileView {
+    pub id: String,
+    pub name: String,
+    pub kind_label: String,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub transport: Option<String>,
+    pub security: Option<String>,
+    pub sni: Option<String>,
+    pub has_secret: bool,
+    pub enabled: bool,
+    pub active: bool,
+    pub last_latency_ms: Option<u32>,
+    pub last_country: Option<String>,
+}
+
+/// Live routing/connection snapshot emitted via `route-state-changed` and returned on changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteStateSnapshot {
+    pub active_profile_id: Option<String>,
+    pub active_profile_name: String,
+    pub target_label: String,
+    pub bridge_port: u16,
+    pub socks_port: Option<u16>,
+    pub dpi_strategy: DpiStrategy,
+    pub exit_ip: Option<String>,
+    pub exit_country: Option<String>,
+    pub last_latency_ms: Option<u32>,
+    pub windows_pac_enabled: bool,
+    pub split_wintun_enabled: bool,
+    pub windows_proxy_env_enabled: bool,
+    pub system_nrpt_enabled: bool,
+    pub public_pool_enabled: bool,
+}
+
+/// Verification and presence status for a pinned sidecar binary (`xray.exe`, `wintun.dll`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarStatus {
+    pub id: String,
+    pub kind: SidecarKind,
+    pub version: String,
+    pub file_name: String,
+    pub installed: bool,
+    pub verified: bool,
+    pub path: PathBuf,
+}
+
+/// Aggregate application state returned by `get_app_state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppStateSnapshot {
+    pub version: String,
+    pub theme: ThemeMode,
+    pub check_prereleases: bool,
+    pub github_pat_configured: bool,
+    pub route: RouteStateSnapshot,
+    pub routing: RoutingConfig,
+    pub active_dns_id: Option<String>,
+    pub public_sources: Vec<String>,
+    pub blocked_countries: Vec<String>,
+    pub wintun_allowed_exes: Option<Vec<String>>,
+    pub sidecars: Vec<SidecarStatus>,
+    pub latest_update: Option<UpdateStatus>,
+    pub preferred_bridge_port: Option<u16>,
+    pub preferred_socks_port: Option<u16>,
+    pub antigravity_accounts: Vec<AntigravityAccount>,
+    pub active_antigravity_account_id: Option<String>,
+    pub antigravity_classic_running: bool,
+    pub antigravity_ide_running: bool,
+    pub antigravity_oauth_configured: bool,
+}
+
+/// Result of switching the active Antigravity account in Classic and/or IDE.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntigravitySwitchResult {
+    pub account_id: String,
+    pub email: String,
+    pub target: String,
+    pub classic: Option<ClientSwitchStatus>,
+    pub ide: Option<ClientSwitchStatus>,
+}
+
+/// Result of scanning local Windows external VPN/proxy clients (`v2rayN`, `Hiddify`, `Clash`, `sing-box`, `Happ`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalProxyScanResult {
+    pub discovered: Vec<DiscoveredExternalProxy>,
+    pub added_count: usize,
+    pub updated_count: usize,
+    pub profiles: Vec<ProxyProfileView>,
+}
+
+/// Secret-free subscription metadata returned to the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionView {
+    pub id: String,
+    pub name: String,
+    pub url_preview: String,
+    pub enabled: bool,
+    pub last_updated_unix: Option<u64>,
+    pub last_node_count: usize,
+    pub last_error: Option<String>,
+}
+
+/// Result of adding or refreshing a remote proxy subscription.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionRefreshResult {
+    pub subscription: SubscriptionView,
+    pub imported_count: usize,
+    pub skipped_count: usize,
+}
+
+/// Result of a parallel TCP reachability check for a saved profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfilePingResult {
+    pub profile_id: String,
+    pub ok: bool,
+    pub latency_ms: Option<u32>,
+    pub detail: String,
+}
+
+/// Input payload for creating or updating a proxy profile from the UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveProfileInput {
+    pub id: Option<String>,
+    pub name: String,
+    /// Protocol kind: `"http"`, `"https"`, `"socks4"`, `"socks4a"`, `"socks5"`, `"socks5h"`,
+    /// `"socks5s"`, `"vless"`, `"vmess"`, `"trojan"`, `"ss"`, `"direct"`, `"smart_dns_only"`, `"public_pool"`.
+    pub protocol: String,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    /// Optional raw Xray/proxy URI (stored encrypted in DPAPI for Xray profiles).
+    pub raw_uri: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+/// Input payload for registering a user-defined application entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomAppInput {
+    pub id: Option<String>,
+    pub display_name: String,
+    pub family: Option<AppFamily>,
+    pub exe_path: String,
+    pub config_path: Option<String>,
+    pub is_cli: bool,
+}
+
+/// Serializable DTO for a single DPI strategy probe result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DpiStrategyProbeResultView {
+    pub strategy: DpiStrategy,
+    pub label: String,
+    pub success: bool,
+    pub latency_ms: Option<u32>,
+    pub error: Option<String>,
+}
+
+/// Serializable DTO for a DPI probe report across strategies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DpiProbeReportView {
+    pub host: String,
+    pub ip: String,
+    pub best_strategy: Option<DpiStrategy>,
+    pub results: Vec<DpiStrategyProbeResultView>,
+}
+
+impl From<DpiProbeReport> for DpiProbeReportView {
+    fn from(rep: DpiProbeReport) -> Self {
+        Self {
+            host: rep.host,
+            ip: rep.ip.to_string(),
+            best_strategy: rep.best_strategy,
+            results: rep
+                .results
+                .into_iter()
+                .map(|r: DpiStrategyProbeResult| DpiStrategyProbeResultView {
+                    strategy: r.strategy,
+                    label: r.label,
+                    success: r.success,
+                    latency_ms: r.latency_ms,
+                    error: r.error,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Summary of Windows PAC and client-app launch preparation applied after a route check passes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchPrepSummary {
+    pub pac_enabled: bool,
+    pub pac_note: Option<String>,
+    pub configured_apps: Vec<String>,
+    pub failed_apps: Vec<String>,
+    pub running_app_warnings: Vec<String>,
+}
+
+/// Unified outcome for profile activation, DPI strategy scans, and auto-route preparation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionRouteResult {
+    pub route: RouteStateSnapshot,
+    pub probe: ServiceProbeResult,
+    pub attempts: Vec<AutoRouteAttempt>,
+    pub dpi_report: Option<DpiProbeReportView>,
+    pub launch_prep: Option<LaunchPrepSummary>,
+    pub summary_message: String,
+}

@@ -1,0 +1,1097 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime};
+
+use agent_ai_proxy_app_manager::antigravity::{
+    AntigravityProcessStatus, list_antigravity_process_status,
+};
+use agent_ai_proxy_app_manager::updater::UpdateStatus;
+use agent_ai_proxy_app_manager::windows_pac;
+use agent_ai_proxy_core::{
+    AntigravityAccount, AppConfig, AppPaths, ConfigStore, DpiStrategy, LogLevel, LogRingBuffer,
+    ProfileKind, RoutingConfig, SecretStore, SidecarKind, ThemeMode, redact_secrets,
+};
+use agent_ai_proxy_dns_engine::DomainDnsRouter;
+use agent_ai_proxy_elevated_helper::{ElevatedClient, HelperError, HelperRequest, HelperResponse};
+use agent_ai_proxy_net_engine::bridge::{AsyncDomainLookup, LocalProxyBridge};
+use agent_ai_proxy_net_engine::finder::{TunnelCache, parse_proxy_uri_to_upstream};
+use agent_ai_proxy_net_engine::upstream::UpstreamTarget;
+use agent_ai_proxy_net_engine::xray_supervisor::XraySupervisor;
+use agent_ai_proxy_net_engine::xray_uri::parse_share_uri;
+use base64::Engine as _;
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{Mutex as AsyncMutex, watch};
+
+use crate::{DesktopError, Result};
+
+mod accounts;
+mod apps;
+mod dns_diag;
+mod helpers;
+mod profiles;
+mod routing;
+mod types;
+mod updater_sidecars;
+
+use helpers::*;
+pub use helpers::{
+    derive_release_asset_name, is_trusted_release_url, ordered_dns_servers_for_helper,
+};
+pub use types::*;
+
+static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const DEFAULT_BRIDGE_PORT: u16 = 18080;
+const DEFAULT_SOCKS_PORT: u16 = 18081;
+const MAX_SUBSCRIPTION_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SUBSCRIPTION_NODES: usize = 200;
+const SUBSCRIPTION_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+const LOG_RING_CAPACITY: usize = 2000;
+const AUTO_ROUTE_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const DPI_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const SIDECAR_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_SIDECAR_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_EXTRACTED_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 2048;
+const ELEVATED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const GITHUB_PAT_SECRET_KEY: &str = "github:pat";
+const ANTIGRAVITY_OAUTH_CLIENT_ID_KEY: &str = "antigravity:oauth:client_id";
+const ANTIGRAVITY_OAUTH_CLIENT_SECRET_KEY: &str = "antigravity:oauth:client_secret";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Adapter connecting `DomainDnsRouter` to `LocalProxyBridge`'s `AsyncDomainLookup` trait.
+struct RouterDomainLookup {
+    router: Arc<DomainDnsRouter>,
+}
+
+impl AsyncDomainLookup for RouterDomainLookup {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> Pin<Box<dyn Future<Output = agent_ai_proxy_net_engine::Result<Vec<IpAddr>>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            self.router
+                .resolve_a(host)
+                .await
+                .map_err(|e| agent_ai_proxy_net_engine::NetError::DnsFailed(format!("{host}: {e}")))
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct RuntimeFlags {
+    effective_active_profile_id: Option<String>,
+    target_label: String,
+    exit_ip: Option<String>,
+    exit_country: Option<String>,
+    last_latency_ms: Option<u32>,
+    windows_pac_enabled: bool,
+    split_wintun_enabled: bool,
+    windows_proxy_env_enabled: bool,
+    system_nrpt_enabled: bool,
+    winws_active: bool,
+    latest_update: Option<UpdateStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SidecarHashCacheEntry {
+    file_len: u64,
+    modified: Option<SystemTime>,
+    verified: bool,
+}
+
+/// Central desktop backend coordinator owning config, secrets, local bridge, DNS router,
+/// Xray sidecar, elevated helper connection, and Tauri event emitter.
+pub struct AppCoordinator {
+    paths: AppPaths,
+    config_store: ConfigStore,
+    config: RwLock<AppConfig>,
+    config_persist_lock: Mutex<()>,
+    secrets: Arc<SecretStore>,
+    routing: Arc<RwLock<RoutingConfig>>,
+    dns_router: Arc<DomainDnsRouter>,
+    dns_lookup: Arc<dyn AsyncDomainLookup>,
+    bridge: Arc<LocalProxyBridge>,
+    xray_slot: Arc<Mutex<Option<XraySupervisor>>>,
+    sidecar_hash_cache: Mutex<HashMap<SidecarKind, SidecarHashCacheEntry>>,
+    sidecar_download_locks: [AsyncMutex<()>; 2],
+    route_op_lock: AsyncMutex<()>,
+    elevated_client: AsyncMutex<Option<ElevatedClient>>,
+    logger: Arc<LogRingBuffer>,
+    app_handle: RwLock<Option<AppHandle>>,
+    flags: RwLock<RuntimeFlags>,
+    log_forward_stop: watch::Sender<bool>,
+    is_test: bool,
+}
+
+impl AppCoordinator {
+    /// Initializes the production desktop coordinator using standard Windows `%APPDATA%` /
+    /// `%LOCALAPPDATA%` / `%ProgramData%` paths and binds `127.0.0.1`.
+    pub async fn new(app_handle: Option<AppHandle>) -> Result<Self> {
+        let logger = Arc::new(LogRingBuffer::new(LOG_RING_CAPACITY));
+        Self::new_with_logger(app_handle, logger).await
+    }
+
+    /// Initializes the production desktop coordinator with a pre-created shared `LogRingBuffer`
+    /// (typically wired into `tracing_subscriber`'s `RedactingLogLayer`).
+    pub async fn new_with_logger(
+        app_handle: Option<AppHandle>,
+        logger: Arc<LogRingBuffer>,
+    ) -> Result<Self> {
+        let paths = AppPaths::resolve()?;
+        paths.ensure_user_dirs()?;
+        let coord = Self::init_internal(paths, app_handle, logger, false).await?;
+        coord.write_runtime_discovery_files();
+        Ok(coord)
+    }
+
+    /// Initializes an isolated coordinator rooted under `data_dir` for integration tests.
+    ///
+    /// Never reads or writes real `%APPDATA%`, Windows Registry, or system tray state.
+    pub async fn new_for_test(data_dir: PathBuf) -> Result<Self> {
+        let paths = AppPaths::from_roots(
+            data_dir.join("config"),
+            data_dir.join("local"),
+            data_dir.join("programdata"),
+        );
+        paths.ensure_user_dirs()?;
+        let logger = Arc::new(LogRingBuffer::new(LOG_RING_CAPACITY));
+        Self::init_internal(paths, None, logger, true).await
+    }
+
+    pub(super) async fn init_internal(
+        paths: AppPaths,
+        app_handle: Option<AppHandle>,
+        logger: Arc<LogRingBuffer>,
+        is_test: bool,
+    ) -> Result<Self> {
+        let config_store = ConfigStore::new(paths.config_dir.clone());
+        let cfg = config_store.load_or_default()?;
+        let secrets = Arc::new(SecretStore::open(paths.secrets_file())?);
+        let routing = Arc::new(RwLock::new(cfg.routing.clone()));
+
+        let dns_router = Arc::new(DomainDnsRouter::new(
+            Arc::clone(&routing),
+            cfg.dns_servers.clone(),
+            cfg.active_dns_id.clone(),
+            cfg.dpi_strategy.clone(),
+            Some(Arc::clone(&logger)),
+        ));
+        let dns_lookup: Arc<dyn AsyncDomainLookup> = Arc::new(RouterDomainLookup {
+            router: Arc::clone(&dns_router),
+        });
+
+        let (
+            initial_upstream,
+            initial_dpi,
+            initial_label,
+            effective_active_profile_id,
+            initial_xray,
+        ) = Self::resolve_initial_upstream(&cfg, &secrets, &paths, &logger, is_test).await;
+
+        let bridge = if is_test {
+            LocalProxyBridge::start(
+                0,
+                Some(0),
+                initial_upstream,
+                Arc::clone(&routing),
+                initial_dpi,
+                Some(Arc::clone(&dns_lookup)),
+                Some(Arc::clone(&logger)),
+            )
+            .await?
+        } else {
+            let pref_http = cfg.preferred_bridge_port.unwrap_or(DEFAULT_BRIDGE_PORT);
+            let pref_socks = cfg.preferred_socks_port.unwrap_or(DEFAULT_SOCKS_PORT);
+            LocalProxyBridge::start_with_fallback(
+                pref_http,
+                Some(pref_socks),
+                initial_upstream,
+                Arc::clone(&routing),
+                initial_dpi,
+                Some(Arc::clone(&dns_lookup)),
+                Some(Arc::clone(&logger)),
+            )
+            .await?
+        };
+
+        let (windows_pac_enabled, windows_proxy_env_enabled) = if is_test {
+            (false, false)
+        } else {
+            (
+                windows_pac::active_owned_pac().ok().flatten().is_some(),
+                windows_pac::has_owned_proxy_env().unwrap_or(false),
+            )
+        };
+
+        let (log_forward_stop, log_stop_rx) = watch::channel(false);
+        let app_handle_lock = RwLock::new(app_handle);
+
+        let prev_wintun_enabled = cfg.wintun_enabled;
+        let coord = Self {
+            paths,
+            config_store,
+            config: RwLock::new(cfg),
+            config_persist_lock: Mutex::new(()),
+            secrets,
+            routing,
+            dns_router,
+            dns_lookup,
+            bridge: Arc::new(bridge),
+            xray_slot: Arc::new(Mutex::new(initial_xray)),
+            sidecar_hash_cache: Mutex::new(HashMap::new()),
+            sidecar_download_locks: [AsyncMutex::new(()), AsyncMutex::new(())],
+            route_op_lock: AsyncMutex::new(()),
+            elevated_client: AsyncMutex::new(None),
+            logger,
+            app_handle: app_handle_lock,
+            flags: RwLock::new(RuntimeFlags {
+                effective_active_profile_id,
+                target_label: initial_label,
+                windows_pac_enabled,
+                windows_proxy_env_enabled,
+                ..RuntimeFlags::default()
+            }),
+            log_forward_stop,
+            is_test,
+        };
+
+        if !is_test && prev_wintun_enabled {
+            coord.logger.push(
+                LogLevel::Warn,
+                "Wintun",
+                "Split-tunnel Wintun was enabled in previous session; re-enable it to start the elevated helper",
+            );
+        }
+
+        if let Some(handle) = coord.current_app_handle() {
+            coord.spawn_log_forwarder(handle.clone(), log_stop_rx.clone());
+            coord.spawn_traffic_forwarder(handle, log_stop_rx);
+        }
+
+        Ok(coord)
+    }
+
+    /// Attaches a Tauri `AppHandle` after builder setup and starts forwarding live log & traffic events.
+    pub fn attach_app_handle(&self, handle: AppHandle) {
+        *self.app_handle.write().unwrap_or_else(|p| p.into_inner()) = Some(handle.clone());
+        let rx = self.log_forward_stop.subscribe();
+        self.spawn_log_forwarder(handle.clone(), rx.clone());
+        self.spawn_traffic_forwarder(handle, rx);
+    }
+
+    pub(super) fn spawn_traffic_forwarder(
+        &self,
+        handle: AppHandle,
+        mut stop_rx: watch::Receiver<bool>,
+    ) {
+        let mut traffic_rx = self.bridge.subscribe_traffic();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    ev = traffic_rx.recv() => {
+                        match ev {
+                            Ok(item) => {
+                                let _ = handle.emit(EVENT_TRAFFIC_EVENT, &item);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn spawn_log_forwarder(
+        &self,
+        handle: AppHandle,
+        mut stop_rx: watch::Receiver<bool>,
+    ) {
+        let mut log_rx = self.logger.subscribe();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    entry = log_rx.recv() => {
+                        match entry {
+                            Ok(item) => {
+                                let _ = handle.emit(EVENT_LOG_ENTRY, &item);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn write_runtime_discovery_files(&self) {
+        if self.is_test {
+            return;
+        }
+        if let Ok(exe_path) = std::env::current_exe() {
+            let text = exe_path.to_string_lossy();
+            let _ = write_atomic_bytes(&self.paths.install_path_file(), text.as_bytes());
+        }
+        let port_str = self.bridge.bound_port().to_string();
+        let _ = write_atomic_bytes(
+            &self.paths.config_dir.join("bridge-port.txt"),
+            port_str.as_bytes(),
+        );
+    }
+
+    pub(super) fn current_app_handle(&self) -> Option<AppHandle> {
+        self.app_handle
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(super) fn emit_event<T: Serialize>(&self, event: &str, payload: &T) {
+        if let Some(handle) = self.current_app_handle() {
+            let _ = handle.emit(event, payload);
+        }
+    }
+
+    pub(super) fn refresh_tray_now(&self) {
+        if let Some(handle) = self.current_app_handle() {
+            let snap = self.route_state_snapshot();
+            let cfg = self.snapshot_config();
+            crate::tray::refresh_tray(
+                &handle,
+                &snap,
+                &self.list_profiles(),
+                &cfg.antigravity_accounts,
+                cfg.active_antigravity_account_id.as_deref(),
+            );
+        }
+    }
+
+    pub(super) fn emit_route_state(&self) {
+        let snap = self.route_state_snapshot();
+        self.emit_event(EVENT_ROUTE_STATE_CHANGED, &snap);
+        self.refresh_tray_now();
+    }
+
+    pub(super) fn persist_config(&self, _cfg: &AppConfig) -> Result<()> {
+        let _persist_guard = self
+            .config_persist_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let latest = self.snapshot_config();
+        self.config_store.save_atomic(&latest)?;
+        Ok(())
+    }
+
+    pub(super) fn snapshot_config(&self) -> AppConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn paths(&self) -> &AppPaths {
+        &self.paths
+    }
+
+    pub fn logger(&self) -> Arc<LogRingBuffer> {
+        Arc::clone(&self.logger)
+    }
+
+    pub fn bridge_port(&self) -> u16 {
+        self.bridge.bound_port()
+    }
+
+    pub fn socks_port(&self) -> Option<u16> {
+        self.bridge.socks_port()
+    }
+
+    pub fn theme(&self) -> ThemeMode {
+        self.config.read().unwrap_or_else(|p| p.into_inner()).theme
+    }
+
+    pub fn push_log(&self, subsystem: &str, message: &str) {
+        self.logger.push(LogLevel::Info, subsystem, message);
+    }
+
+    pub fn antigravity_tray_snapshot(&self) -> (Vec<AntigravityAccount>, Option<String>) {
+        let cfg = self.snapshot_config();
+        (cfg.antigravity_accounts, cfg.active_antigravity_account_id)
+    }
+
+    // -------------------------------------------------------------------------
+    // General & Updates
+    // -------------------------------------------------------------------------
+
+    pub fn route_state_snapshot(&self) -> RouteStateSnapshot {
+        let cfg = self.snapshot_config();
+        let flags = self.flags.read().unwrap_or_else(|p| p.into_inner());
+        let active_id = flags.effective_active_profile_id.clone();
+        let active_name = active_id
+            .as_deref()
+            .and_then(|id| cfg.profiles.iter().find(|p| p.id == id))
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Direct + DPI Desync".to_string());
+        let target_label = if flags.target_label.is_empty() {
+            Self::label_for_profile_id(&cfg, active_id.as_deref())
+        } else {
+            flags.target_label.clone()
+        };
+
+        RouteStateSnapshot {
+            active_profile_id: active_id,
+            active_profile_name: active_name,
+            target_label,
+            bridge_port: self.bridge.bound_port(),
+            socks_port: self.bridge.socks_port(),
+            dpi_strategy: cfg.dpi_strategy.clone(),
+            exit_ip: flags.exit_ip.clone(),
+            exit_country: flags.exit_country.clone(),
+            last_latency_ms: flags.last_latency_ms,
+            windows_pac_enabled: flags.windows_pac_enabled,
+            split_wintun_enabled: flags.split_wintun_enabled,
+            windows_proxy_env_enabled: flags.windows_proxy_env_enabled,
+            system_nrpt_enabled: flags.system_nrpt_enabled,
+            public_pool_enabled: cfg.public_pool_enabled,
+        }
+    }
+
+    pub async fn get_app_state(&self) -> AppStateSnapshot {
+        let cfg = self.snapshot_config();
+        let route = self.route_state_snapshot();
+        let latest_update = self
+            .flags
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .latest_update
+            .clone();
+        let sidecars = self.sidecar_statuses().await;
+        let proc_status = if self.is_test {
+            AntigravityProcessStatus::default()
+        } else {
+            tokio::task::spawn_blocking(list_antigravity_process_status)
+                .await
+                .unwrap_or_default()
+        };
+        let oauth_configured = self
+            .secrets
+            .get(ANTIGRAVITY_OAUTH_CLIENT_ID_KEY)
+            .ok()
+            .flatten()
+            .is_some_and(|v| !v.trim().is_empty());
+
+        AppStateSnapshot {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            theme: cfg.theme,
+            check_prereleases: cfg.check_prereleases,
+            github_pat_configured: cfg.github_pat_secret_ref.is_some(),
+            route,
+            routing: cfg.routing,
+            active_dns_id: cfg.active_dns_id,
+            public_sources: cfg.public_sources,
+            blocked_countries: cfg.blocked_countries,
+            wintun_allowed_exes: cfg.wintun_allowed_exes,
+            sidecars,
+            latest_update,
+            preferred_bridge_port: cfg.preferred_bridge_port,
+            preferred_socks_port: cfg.preferred_socks_port,
+            antigravity_accounts: cfg.antigravity_accounts,
+            active_antigravity_account_id: cfg.active_antigravity_account_id,
+            antigravity_classic_running: !proc_status.classic_pids.is_empty(),
+            antigravity_ide_running: !proc_status.ide_pids.is_empty(),
+            antigravity_oauth_configured: oauth_configured,
+        }
+    }
+
+    pub async fn save_bridge_ports(
+        &self,
+        bridge_port: Option<u16>,
+        socks_port: Option<u16>,
+    ) -> Result<AppStateSnapshot> {
+        if let Some(p) = bridge_port
+            && p < 1024
+        {
+            return Err(DesktopError::InvalidInput(
+                "HTTP bridge port must be between 1024 and 65535".to_string(),
+            ));
+        }
+        if let Some(p) = socks_port
+            && p < 1024
+        {
+            return Err(DesktopError::InvalidInput(
+                "SOCKS5 bridge port must be between 1024 and 65535".to_string(),
+            ));
+        }
+        let eff_http = bridge_port.unwrap_or(DEFAULT_BRIDGE_PORT);
+        let eff_socks = socks_port.unwrap_or(DEFAULT_SOCKS_PORT);
+        if eff_http == eff_socks {
+            return Err(DesktopError::InvalidInput(format!(
+                "HTTP and SOCKS5 bridge ports must differ (both resolved to {eff_http})"
+            )));
+        }
+
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.preferred_bridge_port = bridge_port;
+            cfg.preferred_socks_port = socks_port;
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        self.logger.push(
+            LogLevel::Info,
+            "Routing",
+            format!(
+                "Saved preferred bridge ports HTTP={} SOCKS5={} (takes effect on restart)",
+                bridge_port.map_or_else(|| "auto (18080)".to_string(), |p| p.to_string()),
+                socks_port.map_or_else(|| "auto (18081)".to_string(), |p| p.to_string())
+            ),
+        );
+        Ok(self.get_app_state().await)
+    }
+
+    pub fn set_theme(&self, theme: ThemeMode) -> Result<ThemeMode> {
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.theme = theme;
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        Ok(theme)
+    }
+
+    /// Cleanly terminates `XraySupervisor`, requests graceful `elevated-helper` teardown,
+    /// clears owned Windows PAC/proxy environment settings, stops the local bridge listener,
+    /// and halts the log event forwarder.
+    pub async fn shutdown(&self) {
+        let _ = self.log_forward_stop.send(true);
+        self.stop_xray_sidecar().await;
+
+        let maybe_client = {
+            let mut guard = self.elevated_client.lock().await;
+            guard.take()
+        };
+        if let Some(client) = maybe_client
+            && client.is_alive()
+        {
+            let _ = tokio::time::timeout(ELEVATED_SHUTDOWN_TIMEOUT, client.shutdown()).await;
+        }
+
+        if !self.is_test {
+            match tokio::task::spawn_blocking(|| {
+                let pac_res = windows_pac::disable_owned_pac();
+                let env_res = windows_pac::clear_owned_proxy_env();
+                (pac_res, env_res)
+            })
+            .await
+            {
+                Ok((pac_res, env_res)) => {
+                    if let Err(err) = pac_res {
+                        self.logger.push(
+                            LogLevel::Warn,
+                            "Shutdown",
+                            format!("Failed to disable owned Windows PAC on exit: {err}"),
+                        );
+                    }
+                    if let Err(err) = env_res {
+                        self.logger.push(
+                            LogLevel::Warn,
+                            "Shutdown",
+                            format!("Failed to clear owned Windows proxy env on exit: {err}"),
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.logger.push(
+                        LogLevel::Warn,
+                        "Shutdown",
+                        format!("PAC/proxy env shutdown cleanup task failed: {err}"),
+                    );
+                }
+            }
+        }
+
+        {
+            let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            flags.windows_pac_enabled = false;
+            flags.windows_proxy_env_enabled = false;
+            flags.split_wintun_enabled = false;
+            flags.system_nrpt_enabled = false;
+            flags.winws_active = false;
+        }
+
+        self.bridge.shutdown();
+    }
+
+    pub(super) async fn replace_xray_sidecar(&self, new_xray: Option<XraySupervisor>) {
+        let old = {
+            let mut guard = self.xray_slot.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::replace(&mut *guard, new_xray)
+        };
+        if let Some(mut sup) = old {
+            let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
+        }
+    }
+
+    pub(super) async fn stop_xray_sidecar(&self) {
+        self.replace_xray_sidecar(None).await;
+    }
+
+    pub(super) async fn send_elevated(&self, req: HelperRequest) -> Result<HelperResponse> {
+        let mut guard = self.elevated_client.lock().await;
+        if let Some(client) = guard.as_ref()
+            && client.is_alive()
+        {
+            match client.send(req.clone()).await {
+                Ok(resp) => return Ok(resp),
+                Err(_) => {
+                    *guard = None;
+                }
+            }
+        }
+
+        let helper_exe = self.resolve_elevated_helper_exe()?;
+        let client = ElevatedClient::ensure_running(&helper_exe, std::process::id()).await?;
+        let resp = client.send(req).await?;
+        *guard = Some(client);
+        Ok(resp)
+    }
+
+    pub(super) async fn send_elevated_if_running(
+        &self,
+        req: HelperRequest,
+    ) -> Result<Option<HelperResponse>> {
+        let mut guard = self.elevated_client.lock().await;
+        let Some(client) = guard.as_ref() else {
+            return Ok(None);
+        };
+        if !client.is_alive() {
+            *guard = None;
+            return Err(DesktopError::Helper(HelperError::Ipc(
+                "elevated helper process exited unexpectedly".to_string(),
+            )));
+        }
+        match client.send(req).await {
+            Ok(resp) => Ok(Some(resp)),
+            Err(err) => {
+                *guard = None;
+                Err(DesktopError::Helper(err))
+            }
+        }
+    }
+
+    pub(super) fn clear_split_wintun_state_if_active(&self) {
+        let was_wintun = {
+            let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            let prev = flags.split_wintun_enabled;
+            flags.split_wintun_enabled = false;
+            prev
+        };
+        if was_wintun {
+            let updated = {
+                let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+                cfg.wintun_enabled = false;
+                cfg.clone()
+            };
+            let _ = self.persist_config(&updated);
+        }
+    }
+
+    pub(super) async fn sync_elevated_runtime_if_active(&self) {
+        if self.is_test {
+            return;
+        }
+        let (split_wintun, system_nrpt) = {
+            let flags = self.flags.read().unwrap_or_else(|p| p.into_inner());
+            (flags.split_wintun_enabled, flags.system_nrpt_enabled)
+        };
+        if !split_wintun && !system_nrpt {
+            return;
+        }
+
+        let cfg = self.snapshot_config();
+        let domains = collect_routing_domains(&cfg.routing);
+        let dns_servers = ordered_dns_servers_for_helper(&cfg);
+        let req = if split_wintun {
+            HelperRequest::StartSplitTun {
+                bridge_port: self.bridge.bound_port(),
+                domains,
+                dns_servers,
+                active_dns_id: cfg.active_dns_id.clone(),
+                routing: cfg.routing,
+                dpi: cfg.dpi_strategy,
+                allowed_exes: cfg.wintun_allowed_exes,
+            }
+        } else {
+            HelperRequest::EnableSessionNrpt {
+                domains,
+                dns_servers,
+                active_dns_id: cfg.active_dns_id.clone(),
+                routing: cfg.routing,
+                dpi: cfg.dpi_strategy,
+            }
+        };
+
+        match self.send_elevated_if_running(req).await {
+            Ok(Some(HelperResponse::Ok { .. })) => {}
+            Ok(Some(HelperResponse::Err { message })) => {
+                self.logger.push(
+                    LogLevel::Warn,
+                    "Elevated",
+                    format!("Live elevated helper config reload rejected: {message}"),
+                );
+                self.flags
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .system_nrpt_enabled = false;
+                self.clear_split_wintun_state_if_active();
+                self.emit_route_state();
+            }
+            Ok(None) => {
+                self.logger.push(
+                    LogLevel::Warn,
+                    "Elevated",
+                    "Elevated helper is not running; cleared active Wintun/NRPT flags",
+                );
+                self.flags
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .system_nrpt_enabled = false;
+                self.clear_split_wintun_state_if_active();
+                self.emit_route_state();
+            }
+            Err(err) => {
+                self.logger.push(
+                    LogLevel::Warn,
+                    "Elevated",
+                    format!("Live elevated helper config reload failed: {err}"),
+                );
+                self.flags
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .system_nrpt_enabled = false;
+                self.clear_split_wintun_state_if_active();
+                self.emit_route_state();
+            }
+        }
+    }
+
+    pub(super) fn resolve_install_dir(&self) -> Result<PathBuf> {
+        let exe = std::env::current_exe()?;
+        exe.parent().map(PathBuf::from).ok_or_else(|| {
+            DesktopError::NotFound("unable to determine installation directory".to_string())
+        })
+    }
+
+    pub(super) fn resolve_shim_exe(&self) -> Result<PathBuf> {
+        let dir = self.resolve_install_dir()?;
+        let direct = dir.join("agent-ai-shim.exe");
+        if direct.is_file() {
+            return Ok(direct);
+        }
+        let local = self.paths.local_bin_dir().join("agent-ai-shim.exe");
+        if local.is_file() {
+            return Ok(local);
+        }
+        Err(DesktopError::NotFound(format!(
+            "agent-ai-shim.exe not found in `{}` or `{}`",
+            dir.display(),
+            self.paths.local_bin_dir().display()
+        )))
+    }
+
+    pub(super) fn resolve_elevated_helper_exe(&self) -> Result<PathBuf> {
+        let dir = self.resolve_install_dir()?;
+        let direct = dir.join("agent-ai-elevated-helper.exe");
+        if direct.is_file() {
+            return Ok(direct);
+        }
+        let local = self
+            .paths
+            .local_bin_dir()
+            .join("agent-ai-elevated-helper.exe");
+        if local.is_file() {
+            return Ok(local);
+        }
+        Err(DesktopError::NotFound(format!(
+            "agent-ai-elevated-helper.exe not found in `{}`",
+            dir.display()
+        )))
+    }
+
+    pub(super) async fn resolve_initial_upstream(
+        cfg: &AppConfig,
+        secrets: &Arc<SecretStore>,
+        paths: &AppPaths,
+        logger: &Arc<LogRingBuffer>,
+        is_test: bool,
+    ) -> (
+        UpstreamTarget,
+        DpiStrategy,
+        String,
+        Option<String>,
+        Option<XraySupervisor>,
+    ) {
+        let direct_fallback = || {
+            (
+                UpstreamTarget::Direct,
+                cfg.dpi_strategy.clone(),
+                "direct".to_string(),
+                fallback_direct_id(cfg),
+                None,
+            )
+        };
+
+        let Some(active_id) = cfg.active_profile_id.as_deref() else {
+            return direct_fallback();
+        };
+        let Some(profile) = cfg.profiles.iter().find(|p| p.id == active_id) else {
+            logger.push(
+                LogLevel::Warn,
+                "Startup",
+                format!(
+                    "Persisted active profile `{active_id}` was not found; falling back to Direct + DPI Desync"
+                ),
+            );
+            return direct_fallback();
+        };
+
+        match &profile.kind {
+            ProfileKind::Direct => (
+                UpstreamTarget::Direct,
+                cfg.dpi_strategy.clone(),
+                "direct".to_string(),
+                Some(profile.id.clone()),
+                None,
+            ),
+            ProfileKind::SmartDnsOnly => (
+                UpstreamTarget::SmartDnsDirect {
+                    resolved_ips: Vec::new(),
+                },
+                cfg.dpi_strategy.clone(),
+                "smart-dns".to_string(),
+                Some(profile.id.clone()),
+                None,
+            ),
+            ProfileKind::Http {
+                host,
+                port,
+                tls,
+                secret_ref,
+            } => {
+                let auth = load_secret_credentials(secrets, secret_ref.as_deref())
+                    .ok()
+                    .flatten();
+                let scheme = if *tls { "https" } else { "http" };
+                let up = if *tls {
+                    UpstreamTarget::Https {
+                        host: host.clone(),
+                        port: *port,
+                        sni: None,
+                        auth,
+                        allow_insecure: false,
+                    }
+                } else {
+                    UpstreamTarget::Http {
+                        host: host.clone(),
+                        port: *port,
+                        auth,
+                    }
+                };
+                (
+                    up,
+                    DpiStrategy::Off,
+                    format!("{scheme}://{host}:{port}"),
+                    Some(profile.id.clone()),
+                    None,
+                )
+            }
+            ProfileKind::Socks {
+                version,
+                host,
+                port,
+                secret_ref,
+            } => {
+                let auth = load_secret_credentials(secrets, secret_ref.as_deref())
+                    .ok()
+                    .flatten();
+                let (scheme, up) = build_socks_upstream(*version, host, *port, auth);
+                (
+                    up,
+                    DpiStrategy::Off,
+                    format!("{scheme}://{host}:{port}"),
+                    Some(profile.id.clone()),
+                    None,
+                )
+            }
+            ProfileKind::Xray {
+                raw_uri_secret_ref,
+                summary,
+                ..
+            } => {
+                if is_test {
+                    logger.push(
+                        LogLevel::Warn,
+                        "Startup",
+                        format!(
+                            "Skipping Xray startup for persisted profile `{}` in test mode; falling back to Direct + DPI Desync",
+                            profile.id
+                        ),
+                    );
+                    return direct_fallback();
+                }
+
+                let raw_uri = match secrets.get(raw_uri_secret_ref) {
+                    Ok(Some(uri)) => uri,
+                    Ok(None) => {
+                        logger.push(
+                            LogLevel::Warn,
+                            "Startup",
+                            format!(
+                                "Persisted Xray profile `{}` secret is missing; falling back to Direct + DPI Desync",
+                                profile.id
+                            ),
+                        );
+                        return direct_fallback();
+                    }
+                    Err(err) => {
+                        logger.push(
+                            LogLevel::Warn,
+                            "Startup",
+                            format!(
+                                "Failed to read secret for persisted Xray profile `{}` ({}); falling back to Direct + DPI Desync",
+                                profile.id,
+                                redact_secrets(&err.to_string())
+                            ),
+                        );
+                        return direct_fallback();
+                    }
+                };
+
+                let outbound = match parse_share_uri(&raw_uri) {
+                    Ok(o) => o,
+                    Err(err) => {
+                        logger.push(
+                            LogLevel::Warn,
+                            "Startup",
+                            format!(
+                                "Failed to parse persisted Xray profile `{}` ({}); falling back to Direct + DPI Desync",
+                                profile.id,
+                                redact_secrets(&err.to_string())
+                            ),
+                        );
+                        return direct_fallback();
+                    }
+                };
+
+                let xray_bin = paths.local_bin_dir().join("xray.exe");
+                let logger_clone = Arc::clone(logger);
+                let started = tokio::task::spawn_blocking(move || {
+                    XraySupervisor::start(&xray_bin, &outbound, false, Some(logger_clone))
+                })
+                .await;
+
+                match started {
+                    Ok(Ok(sup)) => {
+                        let socks_port = sup.socks_port();
+                        (
+                            UpstreamTarget::Xray { socks_port },
+                            DpiStrategy::Off,
+                            format!("xray://{}:{}", summary.host, summary.port),
+                            Some(profile.id.clone()),
+                            Some(sup),
+                        )
+                    }
+                    Ok(Err(err)) => {
+                        logger.push(
+                            LogLevel::Warn,
+                            "Startup",
+                            format!(
+                                "Could not start Xray for persisted profile `{}` ({}); falling back to Direct + DPI Desync",
+                                profile.id,
+                                redact_secrets(&err.to_string())
+                            ),
+                        );
+                        direct_fallback()
+                    }
+                    Err(err) => {
+                        logger.push(
+                            LogLevel::Warn,
+                            "Startup",
+                            format!(
+                                "Xray startup task failed for persisted profile `{}` ({err}); falling back to Direct + DPI Desync",
+                                profile.id
+                            ),
+                        );
+                        direct_fallback()
+                    }
+                }
+            }
+            ProfileKind::PublicPool => {
+                if !is_test {
+                    let cache = TunnelCache::load(&paths.tunnel_cache_file()).unwrap_or_default();
+                    if let Some(best) = cache.ranked_fresh(1800).into_iter().next()
+                        && let Ok((up, _, _, _)) = parse_proxy_uri_to_upstream(&best.uri)
+                    {
+                        return (
+                            up,
+                            DpiStrategy::Off,
+                            redact_secrets(&best.uri),
+                            Some(profile.id.clone()),
+                            None,
+                        );
+                    }
+                }
+                logger.push(
+                    LogLevel::Warn,
+                    "Startup",
+                    "Persisted PublicPool profile has no fresh cached tunnel on startup; falling back to Direct + DPI Desync",
+                );
+                direct_fallback()
+            }
+        }
+    }
+
+    pub(super) fn label_for_profile_id(cfg: &AppConfig, profile_id: Option<&str>) -> String {
+        let Some(active_id) = profile_id else {
+            return "direct".to_string();
+        };
+        let Some(profile) = cfg.profiles.iter().find(|p| p.id == active_id) else {
+            return "direct".to_string();
+        };
+        match &profile.kind {
+            ProfileKind::Direct => "direct".to_string(),
+            ProfileKind::SmartDnsOnly => "smart-dns".to_string(),
+            ProfileKind::PublicPool => "public-pool".to_string(),
+            ProfileKind::Http {
+                host, port, tls, ..
+            } => format!("{}://{host}:{port}", if *tls { "https" } else { "http" }),
+            ProfileKind::Socks {
+                version,
+                host,
+                port,
+                ..
+            } => format!("{}://{host}:{port}", socks_scheme(*version)),
+            ProfileKind::Xray { summary, .. } => {
+                format!("xray://{}:{}", summary.host, summary.port)
+            }
+        }
+    }
+}

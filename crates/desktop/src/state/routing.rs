@@ -1,0 +1,1150 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agent_ai_proxy_app_manager::{
+    export_browser_extension, find_running_desktop_apps, setup_app, verify_and_repair_app,
+    windows_pac,
+};
+use agent_ai_proxy_core::{
+    AiService, DpiStrategy, LogLevel, ProfileKind, RoutingConfig, SidecarKind, pinned_artifacts,
+    redact_secrets, verify_file_sha256,
+};
+use agent_ai_proxy_elevated_helper::HelperRequest;
+use agent_ai_proxy_net_engine::autoroute::{
+    AutoRouteAttempt, AutoRouteProgress, AutoRouteRequest, AutoRouteResult, AutoRouter, RouteTier,
+};
+use agent_ai_proxy_net_engine::dpi_probe::probe_userspace_strategies;
+use agent_ai_proxy_net_engine::finder::{
+    ScanProgress, TunnelCache, TunnelFinder, VerifiedTunnel, default_public_proxy_sources,
+    parse_proxy_uri_to_upstream,
+};
+use agent_ai_proxy_net_engine::pac::generate_pac;
+use agent_ai_proxy_net_engine::probe::{
+    ServiceProbeResult, primary_target_host, probe_tcp_endpoint,
+};
+use agent_ai_proxy_net_engine::upstream::UpstreamTarget;
+use agent_ai_proxy_net_engine::xray_supervisor::XraySupervisor;
+use agent_ai_proxy_net_engine::xray_uri::parse_share_uri;
+use tauri::Emitter;
+
+use crate::{DesktopError, Result};
+
+use super::helpers::*;
+use super::types::*;
+use super::*;
+
+impl AppCoordinator {
+    pub async fn activate_profile(&self, profile_id: &str) -> Result<RouteStateSnapshot> {
+        let _route_guard = self.route_op_lock.lock().await;
+        let (snap, old_xray) = self.activate_profile_with_prev_xray(profile_id).await?;
+        if let Some(mut sup) = old_xray {
+            let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
+        }
+        Ok(snap)
+    }
+
+    pub(super) async fn activate_profile_with_prev_xray(
+        &self,
+        profile_id: &str,
+    ) -> Result<(RouteStateSnapshot, Option<XraySupervisor>)> {
+        let cfg = self.snapshot_config();
+        let profile = cfg
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+            .ok_or_else(|| DesktopError::NotFound(format!("profile `{profile_id}` not found")))?;
+
+        let (upstream, target_label, new_xray, dpi_for_bridge) = match &profile.kind {
+            ProfileKind::Direct => (
+                UpstreamTarget::Direct,
+                "direct".to_string(),
+                None,
+                cfg.dpi_strategy.clone(),
+            ),
+            ProfileKind::SmartDnsOnly => (
+                UpstreamTarget::SmartDnsDirect {
+                    resolved_ips: Vec::new(),
+                },
+                "smart-dns".to_string(),
+                None,
+                cfg.dpi_strategy.clone(),
+            ),
+            ProfileKind::Http {
+                host,
+                port,
+                tls,
+                secret_ref,
+            } => {
+                let auth = load_secret_credentials(&self.secrets, secret_ref.as_deref())?;
+                let scheme = if *tls { "https" } else { "http" };
+                let up = if *tls {
+                    UpstreamTarget::Https {
+                        host: host.clone(),
+                        port: *port,
+                        sni: None,
+                        auth,
+                        allow_insecure: false,
+                    }
+                } else {
+                    UpstreamTarget::Http {
+                        host: host.clone(),
+                        port: *port,
+                        auth,
+                    }
+                };
+                (
+                    up,
+                    format!("{scheme}://{host}:{port}"),
+                    None,
+                    DpiStrategy::Off,
+                )
+            }
+            ProfileKind::Socks {
+                version,
+                host,
+                port,
+                secret_ref,
+            } => {
+                let auth = load_secret_credentials(&self.secrets, secret_ref.as_deref())?;
+                let (scheme, up) = build_socks_upstream(*version, host, *port, auth);
+                (
+                    up,
+                    format!("{scheme}://{host}:{port}"),
+                    None,
+                    DpiStrategy::Off,
+                )
+            }
+            ProfileKind::Xray {
+                raw_uri_secret_ref,
+                summary,
+                ..
+            } => {
+                let raw_uri = self.secrets.get(raw_uri_secret_ref)?.ok_or_else(|| {
+                    DesktopError::NotFound("Xray profile URI secret missing".into())
+                })?;
+                let outbound = parse_share_uri(&raw_uri)?;
+                let xray_bin = self.ensure_sidecar_ready(SidecarKind::Xray).await?;
+                let logger = Arc::clone(&self.logger);
+                let supervisor = tokio::task::spawn_blocking(move || {
+                    XraySupervisor::start(&xray_bin, &outbound, false, Some(logger))
+                })
+                .await
+                .map_err(|e| {
+                    DesktopError::InvalidInput(format!("Xray start task failed: {e}"))
+                })??;
+                let port = supervisor.socks_port();
+                (
+                    UpstreamTarget::Xray { socks_port: port },
+                    format!("xray://{}:{}", summary.host, summary.port),
+                    Some(supervisor),
+                    DpiStrategy::Off,
+                )
+            }
+            ProfileKind::PublicPool => {
+                let cache = TunnelCache::load(&self.paths.tunnel_cache_file()).unwrap_or_default();
+                if let Some(best) = cache.ranked_fresh(1800).into_iter().next() {
+                    let (up, _, _, _) = parse_proxy_uri_to_upstream(&best.uri)?;
+                    let label = redact_secrets(&best.uri);
+                    (up, label, None, DpiStrategy::Off)
+                } else {
+                    (
+                        UpstreamTarget::Direct,
+                        "public-pool (no cached tunnel; run auto-route)".to_string(),
+                        None,
+                        cfg.dpi_strategy.clone(),
+                    )
+                }
+            }
+        };
+
+        self.bridge.swap_upstream(upstream);
+        self.bridge.swap_dpi(dpi_for_bridge);
+        let old_xray = {
+            let mut guard = self.xray_slot.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::replace(&mut *guard, new_xray)
+        };
+
+        let updated_cfg = {
+            let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
+            c.active_profile_id = Some(profile.id.clone());
+            c.clone()
+        };
+        self.persist_config(&updated_cfg)?;
+
+        {
+            let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            flags.effective_active_profile_id = Some(profile.id.clone());
+            flags.target_label = target_label;
+            flags.last_latency_ms = profile.last_latency_ms;
+            flags.exit_country = profile.last_country.clone();
+            flags.exit_ip = None;
+        }
+
+        let snap = self.route_state_snapshot();
+        self.emit_event(EVENT_ROUTE_STATE_CHANGED, &snap);
+        self.logger.push(
+            LogLevel::Info,
+            "Profiles",
+            format!("Activated profile `{}` ({})", profile.name, profile.id),
+        );
+        Ok((snap, old_xray))
+    }
+
+    pub async fn run_auto_route(
+        &self,
+        service: AiService,
+        public_pool_enabled: Option<bool>,
+    ) -> Result<AutoRouteResult> {
+        let _route_guard = self.route_op_lock.lock().await;
+        self.run_auto_route_locked(service, public_pool_enabled, false, true)
+            .await
+    }
+
+    pub async fn run_auto_route_and_prepare(
+        &self,
+        service: AiService,
+        public_pool_enabled: Option<bool>,
+        auto_apply_launch: bool,
+    ) -> Result<ActionRouteResult> {
+        let _route_guard = self.route_op_lock.lock().await;
+        let res = self
+            .run_auto_route_locked(service, public_pool_enabled, false, false)
+            .await?;
+        let launch_prep = if res.probe.ok && auto_apply_launch {
+            Some(self.prepare_route_for_launch(true).await)
+        } else {
+            None
+        };
+        let route = self.route_state_snapshot();
+        let summary_message =
+            build_action_summary_message(&res.target_label, &res.probe, launch_prep.as_ref());
+        Ok(ActionRouteResult {
+            route,
+            probe: res.probe,
+            attempts: res.attempts,
+            dpi_report: None,
+            launch_prep,
+            summary_message,
+        })
+    }
+
+    pub async fn activate_and_verify_profile(
+        &self,
+        profile_id: &str,
+        service: AiService,
+        auto_apply_launch: bool,
+    ) -> Result<ActionRouteResult> {
+        let _route_guard = self.route_op_lock.lock().await;
+        let prev_cfg = self.snapshot_config();
+        let profile = prev_cfg
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+            .ok_or_else(|| DesktopError::NotFound(format!("profile `{profile_id}` not found")))?;
+
+        let remote = profile_remote_endpoint(&profile.kind);
+        // Fast TCP pre-check BEFORE mutating active route/bridge or downloading/starting Xray.
+        if let Some((host, port)) = &remote {
+            let is_local = is_loopback_host(host);
+            if !self.is_test || is_local {
+                let tcp_start = std::time::Instant::now();
+                if let Err(tcp_err) =
+                    probe_tcp_endpoint(host, *port, Duration::from_millis(2500)).await
+                {
+                    let elapsed =
+                        u32::try_from(tcp_start.elapsed().as_millis()).unwrap_or(u32::MAX);
+                    let failure_msg = format!(
+                        "Удалённый сервер {host}:{port} не отвечает ({tcp_err}) — узел недоступен или заблокирован"
+                    );
+                    let probe = ServiceProbeResult {
+                        ok: false,
+                        latency_ms: elapsed,
+                        exit_ip: None,
+                        exit_country: None,
+                        details: Vec::new(),
+                        failure: Some(failure_msg.clone()),
+                    };
+                    let route = self.route_state_snapshot();
+                    let summary_message = build_action_summary_message(&profile.name, &probe, None);
+                    return Ok(ActionRouteResult {
+                        route,
+                        probe,
+                        attempts: vec![AutoRouteAttempt {
+                            tier: RouteTier::Current,
+                            candidate_label: profile.name.clone(),
+                            ok: false,
+                            rolled_back: false,
+                            detail: failure_msg,
+                        }],
+                        dpi_report: None,
+                        launch_prep: None,
+                        summary_message,
+                    });
+                }
+            }
+        }
+
+        let prev_active_profile_id = prev_cfg.active_profile_id.clone();
+        let prev_upstream = self.bridge.current_upstream();
+        let prev_dpi = self.bridge.current_dpi();
+        let prev_flags = self.flags.read().unwrap_or_else(|p| p.into_inner()).clone();
+
+        let (_route_after_activate, prev_xray) =
+            self.activate_profile_with_prev_xray(profile_id).await?;
+
+        let probe = if let Some((host, _)) = &remote {
+            let is_local = is_loopback_host(host);
+            if !self.is_test {
+                match self.run_service_diagnostics_cmd(service).await {
+                    Ok(p) => p,
+                    Err(err) => ServiceProbeResult {
+                        ok: false,
+                        latency_ms: 0,
+                        exit_ip: None,
+                        exit_country: None,
+                        details: Vec::new(),
+                        failure: Some(redact_secrets(&err.to_string())),
+                    },
+                }
+            } else if is_local {
+                ServiceProbeResult {
+                    ok: false,
+                    latency_ms: 0,
+                    exit_ip: None,
+                    exit_country: None,
+                    details: Vec::new(),
+                    failure: Some("Offline test mode: endpoint HTTP probe skipped".to_string()),
+                }
+            } else {
+                ServiceProbeResult {
+                    ok: false,
+                    latency_ms: 0,
+                    exit_ip: None,
+                    exit_country: None,
+                    details: Vec::new(),
+                    failure: Some("Offline test mode: live probe skipped".to_string()),
+                }
+            }
+        } else if !self.is_test {
+            match self.run_service_diagnostics_cmd(service).await {
+                Ok(p) => p,
+                Err(err) => ServiceProbeResult {
+                    ok: false,
+                    latency_ms: 0,
+                    exit_ip: None,
+                    exit_country: None,
+                    details: Vec::new(),
+                    failure: Some(redact_secrets(&err.to_string())),
+                },
+            }
+        } else {
+            ServiceProbeResult {
+                ok: true,
+                latency_ms: 1,
+                exit_ip: None,
+                exit_country: None,
+                details: Vec::new(),
+                failure: None,
+            }
+        };
+
+        if probe.ok {
+            if let Some(mut sup) = prev_xray {
+                let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
+            }
+            let updated_cfg = {
+                let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
+                if let Some(p) = c.profiles.iter_mut().find(|p| p.id == profile_id) {
+                    p.last_latency_ms = Some(probe.latency_ms);
+                    p.last_country = probe.exit_country.clone();
+                }
+                c.clone()
+            };
+            self.persist_config(&updated_cfg)?;
+
+            {
+                let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+                flags.exit_ip = probe.exit_ip.clone();
+                flags.exit_country = probe.exit_country.clone();
+                flags.last_latency_ms = Some(probe.latency_ms);
+            }
+            self.emit_route_state();
+
+            let launch_prep = if auto_apply_launch {
+                Some(self.prepare_route_for_launch(true).await)
+            } else {
+                None
+            };
+            let route = self.route_state_snapshot();
+            let attempt = AutoRouteAttempt {
+                tier: RouteTier::Current,
+                candidate_label: profile.name.clone(),
+                ok: true,
+                rolled_back: false,
+                detail: format!("Работает ({} мс)", probe.latency_ms),
+            };
+            let summary_message =
+                build_action_summary_message(&profile.name, &probe, launch_prep.as_ref());
+            return Ok(ActionRouteResult {
+                route,
+                probe,
+                attempts: vec![attempt],
+                dpi_report: None,
+                launch_prep,
+                summary_message,
+            });
+        }
+
+        // Verification failed: restore prior upstream, DPI, Xray sidecar, active profile, and flags.
+        self.bridge.swap_upstream(prev_upstream);
+        self.bridge.swap_dpi(prev_dpi);
+        self.replace_xray_sidecar(prev_xray).await;
+
+        let reverted_cfg = {
+            let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
+            c.active_profile_id = prev_active_profile_id;
+            if let Some(p) = c.profiles.iter_mut().find(|p| p.id == profile_id) {
+                p.last_latency_ms = None;
+                p.last_country = None;
+            }
+            c.clone()
+        };
+        let _ = self.persist_config(&reverted_cfg);
+
+        {
+            let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            *flags = prev_flags;
+        }
+        self.emit_route_state();
+
+        let reason = probe
+            .failure
+            .clone()
+            .unwrap_or_else(|| "проверка не пройдена".to_string());
+        let route = self.route_state_snapshot();
+        let attempt = AutoRouteAttempt {
+            tier: RouteTier::Current,
+            candidate_label: profile.name.clone(),
+            ok: false,
+            rolled_back: true,
+            detail: format!("Не прошёл проверку (откат): {reason}"),
+        };
+        let summary_message = build_action_summary_message(&profile.name, &probe, None);
+        Ok(ActionRouteResult {
+            route,
+            probe,
+            attempts: vec![attempt],
+            dpi_report: None,
+            launch_prep: None,
+            summary_message,
+        })
+    }
+
+    pub async fn apply_strategy_and_scan(
+        &self,
+        strategy: DpiStrategy,
+        service: AiService,
+        auto_apply_launch: bool,
+    ) -> Result<ActionRouteResult> {
+        let _route_guard = self.route_op_lock.lock().await;
+        let prev_strategy = self.snapshot_config().dpi_strategy;
+        let applied = self.set_dpi_strategy_locked(strategy).await?;
+
+        if self.is_test {
+            let launch_prep = if auto_apply_launch {
+                Some(self.prepare_route_for_launch(false).await)
+            } else {
+                None
+            };
+            let route = self.route_state_snapshot();
+            let probe = ServiceProbeResult {
+                ok: true,
+                latency_ms: 1,
+                exit_ip: None,
+                exit_country: None,
+                details: Vec::new(),
+                failure: None,
+            };
+            let summary_message =
+                build_action_summary_message(&route.target_label, &probe, launch_prep.as_ref());
+            return Ok(ActionRouteResult {
+                route,
+                probe,
+                attempts: vec![AutoRouteAttempt {
+                    tier: RouteTier::DirectDpi,
+                    candidate_label: format!("{applied:?}"),
+                    ok: true,
+                    rolled_back: false,
+                    detail: "Стратегия применена (test mode)".to_string(),
+                }],
+                dpi_report: None,
+                launch_prep,
+                summary_message,
+            });
+        }
+
+        let res = match self.run_auto_route_locked(service, None, true, false).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self.set_dpi_strategy_locked(prev_strategy).await;
+                return Err(e);
+            }
+        };
+        if !res.probe.ok {
+            let _ = self.set_dpi_strategy_locked(prev_strategy).await;
+        }
+        let launch_prep = if res.probe.ok && auto_apply_launch {
+            Some(self.prepare_route_for_launch(true).await)
+        } else {
+            None
+        };
+        let route = self.route_state_snapshot();
+        let summary_message =
+            build_action_summary_message(&res.target_label, &res.probe, launch_prep.as_ref());
+        Ok(ActionRouteResult {
+            route,
+            probe: res.probe,
+            attempts: res.attempts,
+            dpi_report: None,
+            launch_prep,
+            summary_message,
+        })
+    }
+
+    pub async fn probe_and_apply_dpi(
+        &self,
+        service: AiService,
+        auto_apply_launch: bool,
+    ) -> Result<ActionRouteResult> {
+        let _route_guard = self.route_op_lock.lock().await;
+        if self.is_test {
+            let launch_prep = if auto_apply_launch {
+                Some(self.prepare_route_for_launch(false).await)
+            } else {
+                None
+            };
+            let route = self.route_state_snapshot();
+            let probe = ServiceProbeResult {
+                ok: true,
+                latency_ms: 1,
+                exit_ip: None,
+                exit_country: None,
+                details: Vec::new(),
+                failure: None,
+            };
+            return Ok(ActionRouteResult {
+                route,
+                probe,
+                attempts: Vec::new(),
+                dpi_report: None,
+                launch_prep,
+                summary_message: "Подбор DPI завершён (test mode)".to_string(),
+            });
+        }
+
+        let prev_strategy = self.snapshot_config().dpi_strategy;
+        let target_host = primary_target_host(service).to_string();
+        let dpi_report = self.probe_dpi_strategies(Some(target_host)).await.ok();
+        let mut applied_best = false;
+        if let Some(best) = dpi_report.as_ref().and_then(|r| r.best_strategy.clone()) {
+            self.set_dpi_strategy_locked(best).await?;
+            applied_best = true;
+        }
+
+        let res = match self
+            .run_auto_route_locked(service, None, applied_best, false)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if applied_best {
+                    let _ = self.set_dpi_strategy_locked(prev_strategy).await;
+                }
+                return Err(e);
+            }
+        };
+        if applied_best && !res.probe.ok {
+            let _ = self.set_dpi_strategy_locked(prev_strategy).await;
+        }
+        let launch_prep = if res.probe.ok && auto_apply_launch {
+            Some(self.prepare_route_for_launch(true).await)
+        } else {
+            None
+        };
+        let route = self.route_state_snapshot();
+        let summary_message =
+            build_action_summary_message(&res.target_label, &res.probe, launch_prep.as_ref());
+        Ok(ActionRouteResult {
+            route,
+            probe: res.probe,
+            attempts: res.attempts,
+            dpi_report,
+            launch_prep,
+            summary_message,
+        })
+    }
+
+    pub(super) async fn prepare_route_for_launch(
+        &self,
+        setup_installed_apps: bool,
+    ) -> LaunchPrepSummary {
+        let mut summary = LaunchPrepSummary::default();
+
+        if self.is_test {
+            summary.pac_enabled = self.toggle_windows_pac(true).await.is_ok();
+            return summary;
+        }
+
+        match self.toggle_windows_pac(true).await {
+            Ok(enabled) => summary.pac_enabled = enabled,
+            Err(err) => {
+                summary.pac_enabled = self.route_state_snapshot().windows_pac_enabled;
+                summary.pac_note = Some(redact_secrets(&err.to_string()));
+            }
+        }
+
+        let apps = self.scan_apps().await.unwrap_or_default();
+        let shim_res = self.resolve_shim_exe();
+        let port = self.bridge.bound_port();
+        let backup_dir = self.paths.app_backups_dir();
+
+        let (configured_apps, failed_apps, running_app_warnings) =
+            tokio::task::spawn_blocking(move || {
+                let mut configured = Vec::new();
+                let mut failed = Vec::new();
+                let running = find_running_desktop_apps(&apps);
+
+                let shim_exe = match shim_res {
+                    Ok(p) => p,
+                    Err(err) => {
+                        failed.push(redact_secrets(&format!(
+                            "Настройка ярлыков пропущена: {err}"
+                        )));
+                        return (configured, failed, running);
+                    }
+                };
+
+                for app in &apps {
+                    if !app.installed || app.exe_path.is_none() {
+                        continue;
+                    }
+                    if app.configured {
+                        match verify_and_repair_app(app, &shim_exe, port, &backup_dir, true) {
+                            Ok(rep) if rep.ok => {
+                                if rep.repaired {
+                                    configured.push(app.display_name.clone());
+                                }
+                            }
+                            Ok(_) | Err(_) => match setup_app(app, &shim_exe, port, &backup_dir) {
+                                Ok(_) => configured.push(app.display_name.clone()),
+                                Err(err) => failed.push(format!(
+                                    "{}: {}",
+                                    app.display_name,
+                                    redact_secrets(&err.to_string())
+                                )),
+                            },
+                        }
+                    } else if setup_installed_apps {
+                        match setup_app(app, &shim_exe, port, &backup_dir) {
+                            Ok(_) => configured.push(app.display_name.clone()),
+                            Err(err) => failed.push(format!(
+                                "{}: {}",
+                                app.display_name,
+                                redact_secrets(&err.to_string())
+                            )),
+                        }
+                    }
+                }
+
+                (configured, failed, running)
+            })
+            .await
+            .unwrap_or_default();
+
+        summary.configured_apps = configured_apps;
+        summary.failed_apps = failed_apps;
+        summary.running_app_warnings = running_app_warnings;
+        summary
+    }
+
+    pub(super) async fn run_auto_route_locked(
+        &self,
+        service: AiService,
+        public_pool_enabled: Option<bool>,
+        prefer_dpi_first: bool,
+        fail_on_all_failed: bool,
+    ) -> Result<AutoRouteResult> {
+        let cfg = {
+            let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(flag) = public_pool_enabled {
+                c.public_pool_enabled = flag;
+            }
+            c.clone()
+        };
+        if public_pool_enabled.is_some() {
+            self.persist_config(&cfg)?;
+        }
+
+        let has_enabled_xray = cfg
+            .profiles
+            .iter()
+            .any(|p| p.enabled && matches!(p.kind, ProfileKind::Xray { .. }));
+        let xray_bin = if has_enabled_xray {
+            match self.ensure_sidecar_ready(SidecarKind::Xray).await {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    self.logger.push(
+                        LogLevel::Warn,
+                        "AutoRoute",
+                        format!(
+                            "Failed to prepare xray.exe sidecar; Xray profiles will be skipped: {err}"
+                        ),
+                    );
+                    None
+                }
+            }
+        } else {
+            let p = self.paths.local_bin_dir().join("xray.exe");
+            p.is_file().then_some(p)
+        };
+        // Use a dedicated temporary slot so `AutoRouter` never drops an old `XraySupervisor`
+        // while holding `self.xray_slot` on a Tokio worker thread.
+        let temp_xray_slot: Arc<Mutex<Option<XraySupervisor>>> = Arc::new(Mutex::new(None));
+        let req = AutoRouteRequest {
+            service,
+            current_profile_id: cfg.active_profile_id.clone(),
+            profiles: cfg.profiles.clone(),
+            dpi_strategy: cfg.dpi_strategy.clone(),
+            blocked_countries: cfg.blocked_countries.clone(),
+            public_pool_enabled: cfg.public_pool_enabled,
+            public_sources: cfg.public_sources.clone(),
+            cache_path: Some(self.paths.tunnel_cache_file()),
+            cache_max_age_secs: 1800,
+            probe_timeout: AUTO_ROUTE_PROBE_TIMEOUT,
+            xray_bin,
+            allow_unpinned_xray: false,
+            secrets: Some(Arc::clone(&self.secrets)),
+            routing: Arc::clone(&self.routing),
+            dns_lookup: Some(Arc::clone(&self.dns_lookup)),
+            bridge: Some(Arc::clone(&self.bridge)),
+            xray_slot: Some(Arc::clone(&temp_xray_slot)),
+            prefer_dpi_first,
+        };
+
+        let app_handle = self.current_app_handle();
+        let on_progress = move |progress: AutoRouteProgress| {
+            if let Some(h) = &app_handle {
+                let _ = h.emit(EVENT_AUTOROUTE_PROGRESS, &progress);
+            }
+        };
+        let mut res = if fail_on_all_failed {
+            AutoRouter::select_and_verify(req, on_progress).await?
+        } else {
+            AutoRouter::select_and_verify_outcome(req, on_progress).await?
+        };
+
+        if res.probe.ok {
+            let new_xray = temp_xray_slot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            self.replace_xray_sidecar(new_xray).await;
+
+            if let Some(tunnel) = res.selected_tunnel.as_mut() {
+                tunnel.uri = redact_secrets(&tunnel.uri);
+            }
+
+            let updated_cfg = {
+                let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
+                if let Some(sel_id) = &res.selected_profile_id {
+                    c.active_profile_id = Some(sel_id.clone());
+                    if let Some(p) = c.profiles.iter_mut().find(|p| &p.id == sel_id) {
+                        p.last_latency_ms = Some(res.probe.latency_ms);
+                        p.last_country = res.probe.exit_country.clone();
+                    }
+                }
+                c.clone()
+            };
+            self.persist_config(&updated_cfg)?;
+
+            {
+                let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+                if let Some(sel_id) = &res.selected_profile_id {
+                    flags.effective_active_profile_id = Some(sel_id.clone());
+                }
+                flags.target_label = res.target_label.clone();
+                flags.exit_ip = res.probe.exit_ip.clone();
+                flags.exit_country = res.probe.exit_country.clone();
+                flags.last_latency_ms = Some(res.probe.latency_ms);
+            }
+            self.emit_route_state();
+        } else {
+            let stale_xray = temp_xray_slot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if let Some(mut sup) = stale_xray {
+                let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
+            }
+            self.emit_route_state();
+        }
+        Ok(res)
+    }
+
+    pub async fn scan_public_tunnels(
+        &self,
+        service: AiService,
+        force_fresh: bool,
+    ) -> Result<Vec<VerifiedTunnel>> {
+        let cfg = self.snapshot_config();
+        let sources = if cfg.public_sources.is_empty() {
+            default_public_proxy_sources()
+        } else {
+            cfg.public_sources
+        };
+        let cache_path = self.paths.tunnel_cache_file();
+        let mut cache = TunnelCache::load(&cache_path).unwrap_or_default();
+        let app_handle = self.current_app_handle();
+
+        let on_progress = move |progress: ScanProgress| {
+            if let Some(h) = &app_handle {
+                let _ = h.emit(EVENT_TUNNEL_SCAN_PROGRESS, &progress);
+            }
+        };
+
+        let mut tunnels = if force_fresh {
+            TunnelFinder::scan_fresh(
+                &sources,
+                service,
+                &mut cache,
+                &cfg.blocked_countries,
+                on_progress,
+            )
+            .await?
+        } else {
+            TunnelFinder::scan(
+                &sources,
+                service,
+                &mut cache,
+                &cfg.blocked_countries,
+                on_progress,
+            )
+            .await?
+        };
+        let _ = cache.save_atomic(&cache_path);
+        for t in &mut tunnels {
+            t.uri = redact_secrets(&t.uri);
+        }
+        Ok(tunnels)
+    }
+
+    pub async fn set_dpi_strategy(&self, strategy: DpiStrategy) -> Result<DpiStrategy> {
+        let _route_guard = self.route_op_lock.lock().await;
+        self.set_dpi_strategy_locked(strategy).await
+    }
+
+    pub(super) async fn set_dpi_strategy_locked(
+        &self,
+        strategy: DpiStrategy,
+    ) -> Result<DpiStrategy> {
+        let current_cfg = self.snapshot_config();
+
+        match &strategy {
+            DpiStrategy::ExternalPacketEngine { preset } => {
+                if self.is_test {
+                    return Err(DesktopError::InvalidInput(
+                        "ExternalPacketEngine requires elevated helper (unavailable in test mode)"
+                            .to_string(),
+                    ));
+                }
+                let hosts = collect_routing_domains(&current_cfg.routing);
+                let resp = self
+                    .send_elevated(HelperRequest::StartWinws {
+                        preset: preset.clone(),
+                        hosts,
+                    })
+                    .await?;
+                ensure_helper_ok(resp)?;
+                self.flags
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .winws_active = true;
+            }
+            _ => {
+                let was_winws = self
+                    .flags
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .winws_active;
+                if was_winws && !self.is_test {
+                    if let Some(resp) = self
+                        .send_elevated_if_running(HelperRequest::StopWinws)
+                        .await?
+                    {
+                        ensure_helper_ok(resp)?;
+                    }
+                    self.flags
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .winws_active = false;
+                }
+            }
+        }
+
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.dpi_strategy = strategy.clone();
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        self.bridge.swap_dpi(strategy.clone());
+        self.dns_router.update_dpi(strategy.clone());
+        self.sync_elevated_runtime_if_active().await;
+
+        self.emit_route_state();
+        Ok(strategy)
+    }
+
+    pub async fn probe_dpi_strategies(&self, host: Option<String>) -> Result<DpiProbeReportView> {
+        let target_host = host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("cloudcode-pa.googleapis.com")
+            .to_string();
+
+        let ip = match self.dns_router.resolve_a(&target_host).await {
+            Ok(ips) if !ips.is_empty() => ips[0],
+            _ => tokio::net::lookup_host((target_host.as_str(), 443))
+                .await
+                .map_err(|e| {
+                    DesktopError::InvalidInput(format!(
+                        "failed to resolve `{target_host}` for DPI probe: {e}"
+                    ))
+                })?
+                .next()
+                .map(|a| a.ip())
+                .ok_or_else(|| {
+                    DesktopError::InvalidInput(format!(
+                        "no IP addresses resolved for `{target_host}`"
+                    ))
+                })?,
+        };
+
+        let report = probe_userspace_strategies(&target_host, ip, DPI_PROBE_TIMEOUT).await;
+        Ok(DpiProbeReportView::from(report))
+    }
+
+    pub async fn toggle_windows_pac(&self, enabled: bool) -> Result<bool> {
+        if self.is_test {
+            self.flags
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .windows_pac_enabled = enabled;
+            return Ok(enabled);
+        }
+
+        let port = self.bridge.bound_port();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if enabled {
+                windows_pac::enable_selective_pac(port)?;
+            } else {
+                let _ = windows_pac::disable_owned_pac()?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| DesktopError::InvalidInput(format!("PAC toggle task failed: {e}")))??;
+
+        self.flags
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .windows_pac_enabled = enabled;
+        self.emit_route_state();
+        Ok(enabled)
+    }
+
+    pub async fn toggle_windows_proxy_env(&self, enabled: bool) -> Result<bool> {
+        if self.is_test {
+            self.flags
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .windows_proxy_env_enabled = enabled;
+            return Ok(enabled);
+        }
+
+        let port = self.bridge.bound_port();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if enabled {
+                windows_pac::set_user_proxy_env(port)?;
+            } else {
+                let _ = windows_pac::clear_owned_proxy_env()?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| DesktopError::InvalidInput(format!("proxy env toggle task failed: {e}")))??;
+
+        self.flags
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .windows_proxy_env_enabled = enabled;
+        self.emit_route_state();
+        Ok(enabled)
+    }
+
+    pub async fn toggle_split_wintun(&self, enabled: bool) -> Result<bool> {
+        if self.is_test {
+            let updated = {
+                let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+                cfg.wintun_enabled = enabled;
+                cfg.clone()
+            };
+            self.persist_config(&updated)?;
+            self.flags
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .split_wintun_enabled = enabled;
+            return Ok(enabled);
+        }
+
+        if enabled {
+            let elevated_wintun = self.paths.elevated_bin_dir().join("wintun.dll");
+            let expected_sha = pinned_artifacts()
+                .iter()
+                .find(|a| a.kind == SidecarKind::Wintun)
+                .map(|a| a.sha256);
+            let staged_valid = if let Some(sha) = expected_sha {
+                let check_path = elevated_wintun.clone();
+                tokio::task::spawn_blocking(move || {
+                    check_path.is_file() && verify_file_sha256(&check_path, sha).unwrap_or(false)
+                })
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            };
+            if !staged_valid {
+                let local_wintun = self.ensure_sidecar_ready(SidecarKind::Wintun).await?;
+                let stage_resp = self
+                    .send_elevated(HelperRequest::StageBinary {
+                        kind: SidecarKind::Wintun,
+                        source_path: local_wintun,
+                    })
+                    .await?;
+                ensure_helper_ok(stage_resp)?;
+            }
+
+            let cfg = self.snapshot_config();
+            let domains = collect_routing_domains(&cfg.routing);
+            let dns_servers = ordered_dns_servers_for_helper(&cfg);
+            let resp = self
+                .send_elevated(HelperRequest::StartSplitTun {
+                    bridge_port: self.bridge.bound_port(),
+                    domains,
+                    dns_servers,
+                    active_dns_id: cfg.active_dns_id.clone(),
+                    routing: cfg.routing,
+                    dpi: cfg.dpi_strategy,
+                    allowed_exes: cfg.wintun_allowed_exes,
+                })
+                .await?;
+            ensure_helper_ok(resp)?;
+        } else if let Some(resp) = self
+            .send_elevated_if_running(HelperRequest::StopSplitTun)
+            .await?
+        {
+            ensure_helper_ok(resp)?;
+        }
+
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.wintun_enabled = enabled;
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        {
+            let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            flags.split_wintun_enabled = enabled;
+            flags.system_nrpt_enabled = enabled;
+        }
+        self.emit_route_state();
+        Ok(enabled)
+    }
+
+    pub fn export_browser_extension_cmd(&self, dest_dir: Option<String>) -> Result<PathBuf> {
+        let target_dir = dest_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.paths.data_dir.join("browser-extension"));
+
+        let routing = self
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let port = self.bridge.bound_port();
+        let pac_script = generate_pac(&routing, port, true);
+        export_browser_extension(&target_dir, port, &pac_script)?;
+        self.logger.push(
+            LogLevel::Info,
+            "Extension",
+            format!(
+                "Exported browser extension bundle to {}",
+                target_dir.display()
+            ),
+        );
+        Ok(target_dir)
+    }
+
+    pub async fn save_routing_rules(
+        &self,
+        routing: RoutingConfig,
+        public_sources: Option<Vec<String>>,
+        blocked_countries: Option<Vec<String>>,
+        wintun_allowed_exes: Option<Vec<String>>,
+        public_pool_enabled: Option<bool>,
+    ) -> Result<RoutingConfig> {
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.routing = routing.clone();
+            if let Some(sources) = public_sources {
+                cfg.public_sources = sources;
+            }
+            if let Some(blocked) = blocked_countries {
+                cfg.blocked_countries = blocked;
+            }
+            if let Some(allowed) = wintun_allowed_exes {
+                let cleaned: Vec<String> = allowed
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                cfg.wintun_allowed_exes = if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                };
+            }
+            if let Some(pool) = public_pool_enabled {
+                cfg.public_pool_enabled = pool;
+            }
+            cfg.clone()
+        };
+        *self.routing.write().unwrap_or_else(|p| p.into_inner()) = routing.clone();
+        self.dns_router.clear_cache();
+        self.persist_config(&updated)?;
+        self.sync_elevated_runtime_if_active().await;
+        self.emit_route_state();
+        Ok(routing)
+    }
+
+    // -------------------------------------------------------------------------
+    // DNS (Tab 3)
+    // -------------------------------------------------------------------------
+}
