@@ -1,12 +1,11 @@
 use std::cmp::Ordering;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_ai_proxy_core::{redact_secrets, verify_file_sha256};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 
 use crate::{AppManagerError, Result};
 
@@ -234,12 +233,24 @@ pub async fn check_github_release(
     include_prerelease: bool,
     pat: Option<&str>,
 ) -> UpdateStatus {
-    check_github_release_with_base(
+    check_github_release_with_proxy(repo, current_version, include_prerelease, pat, None).await
+}
+
+/// Queries GitHub Releases using direct connection first, falling back to `proxy_url` on transport error.
+pub async fn check_github_release_with_proxy(
+    repo: &str,
+    current_version: &str,
+    include_prerelease: bool,
+    pat: Option<&str>,
+    proxy_url: Option<&str>,
+) -> UpdateStatus {
+    check_github_release_inner(
         DEFAULT_GITHUB_API_BASE,
         repo,
         current_version,
         include_prerelease,
         pat,
+        proxy_url,
     )
     .await
 }
@@ -251,6 +262,25 @@ pub async fn check_github_release_with_base(
     current_version: &str,
     include_prerelease: bool,
     pat: Option<&str>,
+) -> UpdateStatus {
+    check_github_release_inner(
+        base_url,
+        repo,
+        current_version,
+        include_prerelease,
+        pat,
+        None,
+    )
+    .await
+}
+
+async fn check_github_release_inner(
+    base_url: &str,
+    repo: &str,
+    current_version: &str,
+    include_prerelease: bool,
+    pat: Option<&str>,
+    proxy_url: Option<&str>,
 ) -> UpdateStatus {
     let checked_at_unix = unix_seconds_i64();
     let mut status = UpdateStatus {
@@ -286,31 +316,21 @@ pub async fn check_github_release_with_base(
         return status;
     }
 
-    let client = match build_updater_client() {
-        Ok(c) => c,
-        Err(err) => {
-            status.error = Some(err.to_string());
-            return status;
-        }
-    };
-
-    let mut req = client
-        .get(&endpoint)
-        .timeout(REQUEST_TIMEOUT)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json");
-    if is_github_api_host(&endpoint) {
-        req = req.header("X-GitHub-Api-Version", GITHUB_API_VERSION);
-    }
-    if let Some(token) = sanitize_pat(pat)
-        && is_github_auth_host(&endpoint)
+    let mut prefer_proxy = false;
+    let resp = match send_get_with_proxy_fallback(
+        &endpoint,
+        REQUEST_TIMEOUT,
+        "application/vnd.github+json",
+        pat,
+        proxy_url,
+        &mut prefer_proxy,
+        "GitHub API request failed",
+    )
+    .await
     {
-        req = req.bearer_auth(token);
-    }
-
-    let resp = match req.send().await {
         Ok(r) => r,
         Err(err) => {
-            status.error = Some(format_reqwest_err("GitHub API request failed", &err));
+            status.error = Some(err.to_string());
             return status;
         }
     };
@@ -379,29 +399,41 @@ pub async fn download_and_verify_release(
     dest_dir: &Path,
     pat: Option<&str>,
 ) -> Result<PathBuf> {
+    download_and_verify_release_with_proxy(
+        asset_url,
+        checksums_url,
+        asset_name,
+        dest_dir,
+        pat,
+        None,
+    )
+    .await
+}
+
+/// Variant of `download_and_verify_release` that falls back to `proxy_url` when direct transport fails.
+pub async fn download_and_verify_release_with_proxy(
+    asset_url: &str,
+    checksums_url: &str,
+    asset_name: &str,
+    dest_dir: &Path,
+    pat: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<PathBuf> {
     let clean_name = validate_asset_name(asset_name)?;
     validate_http_url(asset_url)?;
     validate_http_url(checksums_url)?;
 
-    let client = build_updater_client()?;
-    let token = sanitize_pat(pat);
-
-    let mut sums_req = client
-        .get(checksums_url)
-        .timeout(REQUEST_TIMEOUT)
-        .header(reqwest::header::ACCEPT, "application/octet-stream");
-    if is_github_api_host(checksums_url) {
-        sums_req = sums_req.header("X-GitHub-Api-Version", GITHUB_API_VERSION);
-    }
-    if let Some(t) = token
-        && is_github_auth_host(checksums_url)
-    {
-        sums_req = sums_req.bearer_auth(t);
-    }
-    let sums_resp = sums_req
-        .send()
-        .await
-        .map_err(|e| AppManagerError::Http(format_reqwest_err("checksum fetch failed", &e)))?;
+    let mut prefer_proxy = false;
+    let sums_resp = send_get_with_proxy_fallback(
+        checksums_url,
+        REQUEST_TIMEOUT,
+        "application/octet-stream",
+        pat,
+        proxy_url,
+        &mut prefer_proxy,
+        "checksum fetch failed",
+    )
+    .await?;
     if !sums_resp.status().is_success() {
         return Err(AppManagerError::Http(format!(
             "checksum download returned HTTP {}",
@@ -417,26 +449,20 @@ pub async fn download_and_verify_release(
         ))
     })?;
 
-    std::fs::create_dir_all(dest_dir)?;
+    tokio::fs::create_dir_all(dest_dir).await?;
     let seq = DOWNLOAD_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
     let tmp_path = dest_dir.join(format!(".{clean_name}.part.{}.{seq}", std::process::id()));
 
-    let mut asset_req = client
-        .get(asset_url)
-        .timeout(ASSET_DOWNLOAD_TIMEOUT)
-        .header(reqwest::header::ACCEPT, "application/octet-stream");
-    if is_github_api_host(asset_url) {
-        asset_req = asset_req.header("X-GitHub-Api-Version", GITHUB_API_VERSION);
-    }
-    if let Some(t) = token
-        && is_github_auth_host(asset_url)
-    {
-        asset_req = asset_req.bearer_auth(t);
-    }
-    let asset_resp = asset_req
-        .send()
-        .await
-        .map_err(|e| AppManagerError::Http(format_reqwest_err("asset fetch failed", &e)))?;
+    let asset_resp = send_get_with_proxy_fallback(
+        asset_url,
+        ASSET_DOWNLOAD_TIMEOUT,
+        "application/octet-stream",
+        pat,
+        proxy_url,
+        &mut prefer_proxy,
+        "asset fetch failed",
+    )
+    .await?;
     if !asset_resp.status().is_success() {
         return Err(AppManagerError::Http(format!(
             "asset download returned HTTP {}",
@@ -445,27 +471,36 @@ pub async fn download_and_verify_release(
     }
 
     if let Err(err) = stream_response_to_file(asset_resp, &tmp_path, MAX_ASSET_BYTES).await {
-        let _ = std::fs::remove_file(&tmp_path);
+        let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(err);
     }
 
-    let verified = match verify_file_sha256(&tmp_path, &expected_hash) {
+    let verify_path = tmp_path.clone();
+    let expected_for_hash = expected_hash.clone();
+    let verify_res =
+        tokio::task::spawn_blocking(move || verify_file_sha256(&verify_path, &expected_for_hash))
+            .await
+            .map_err(|e| {
+                AppManagerError::Update(format!("SHA-256 verification task failed: {e}"))
+            })?;
+
+    let verified = match verify_res {
         Ok(ok) => ok,
         Err(err) => {
-            let _ = std::fs::remove_file(&tmp_path);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
             return Err(AppManagerError::Core(err));
         }
     };
     if !verified {
-        let _ = std::fs::remove_file(&tmp_path);
+        let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(AppManagerError::Update(format!(
             "SHA-256 checksum mismatch for `{clean_name}`"
         )));
     }
 
     let final_path = dest_dir.join(clean_name);
-    if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
-        let _ = std::fs::remove_file(&tmp_path);
+    if let Err(err) = tokio::fs::rename(&tmp_path, &final_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(AppManagerError::Io(err));
     }
     Ok(final_path)
@@ -512,7 +547,7 @@ fn pick_release_assets(
 
     let selected_asset = assets
         .iter()
-        .filter(|a| !is_checksums_asset_name(&a.name))
+        .filter(|a| !is_checksums_asset_name(&a.name) && score_release_asset(&a.name) > 0)
         .max_by_key(|a| score_release_asset(&a.name));
 
     let asset_url = selected_asset.and_then(pick_url);
@@ -536,17 +571,15 @@ fn score_release_asset(name: &str) -> u8 {
     let lower = name.trim().to_ascii_lowercase();
     let is_windows = lower.contains("windows") || lower.contains("win64") || lower.contains("x64");
     if lower.ends_with(".zip") && is_windows {
-        4
-    } else if lower.ends_with(".msi") || lower.ends_with(".exe") {
-        3
-    } else if lower.ends_with(".zip") {
         2
-    } else {
+    } else if lower.ends_with(".zip") {
         1
+    } else {
+        0
     }
 }
 
-fn build_updater_client() -> Result<reqwest::Client> {
+fn build_updater_client(proxy_url: Option<&str>) -> Result<reqwest::Client> {
     let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= MAX_REDIRECT_HOPS {
             return attempt.error(AppManagerError::Http(format!(
@@ -559,13 +592,78 @@ fn build_updater_client() -> Result<reqwest::Client> {
         attempt.follow()
     });
 
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(REQUEST_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
-        .redirect(redirect_policy)
+        .redirect(redirect_policy);
+
+    if let Some(proxy_raw) = proxy_url {
+        let proxy = reqwest::Proxy::all(proxy_raw).map_err(|e| {
+            AppManagerError::Http(format!("invalid updater proxy `{proxy_raw}`: {e}"))
+        })?;
+        builder = builder.proxy(proxy);
+    }
+
+    builder
         .build()
         .map_err(|e| AppManagerError::Http(format!("failed to construct HTTP client: {e}")))
+}
+
+fn prepare_updater_get(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    accept: &str,
+    pat: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let mut req = client
+        .get(url)
+        .timeout(timeout)
+        .header(reqwest::header::ACCEPT, accept);
+    if is_github_api_host(url) {
+        req = req.header("X-GitHub-Api-Version", GITHUB_API_VERSION);
+    }
+    if let Some(token) = sanitize_pat(pat)
+        && is_github_auth_host(url)
+    {
+        req = req.bearer_auth(token);
+    }
+    req
+}
+
+async fn send_get_with_proxy_fallback(
+    url: &str,
+    timeout: Duration,
+    accept: &str,
+    pat: Option<&str>,
+    proxy_url: Option<&str>,
+    prefer_proxy: &mut bool,
+    err_context: &str,
+) -> Result<reqwest::Response> {
+    let initial_proxy = (*prefer_proxy).then_some(proxy_url).flatten();
+    let client = build_updater_client(initial_proxy)?;
+    match prepare_updater_get(&client, url, timeout, accept, pat)
+        .send()
+        .await
+    {
+        Ok(resp) => Ok(resp),
+        Err(direct_err) if !*prefer_proxy && proxy_url.is_some() => {
+            *prefer_proxy = true;
+            let proxied_client = build_updater_client(proxy_url)?;
+            prepare_updater_get(&proxied_client, url, timeout, accept, pat)
+                .send()
+                .await
+                .map_err(|proxy_err| {
+                    let direct_msg = format_reqwest_err("direct", &direct_err);
+                    AppManagerError::Http(format_reqwest_err(
+                        &format!("{err_context} ({direct_msg}; via local bridge)"),
+                        &proxy_err,
+                    ))
+                })
+        }
+        Err(err) => Err(AppManagerError::Http(format_reqwest_err(err_context, &err))),
+    }
 }
 
 async fn read_capped_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
@@ -590,7 +688,11 @@ async fn stream_response_to_file(
     path: &Path,
     max_bytes: usize,
 ) -> Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await?;
     let mut total: usize = 0;
 
     while let Some(chunk) = resp
@@ -604,10 +706,10 @@ async fn stream_response_to_file(
                 "release asset exceeded maximum size ({max_bytes} bytes)"
             )));
         }
-        file.write_all(&chunk)?;
+        file.write_all(&chunk).await?;
     }
 
-    file.sync_all()?;
+    file.sync_all().await?;
     Ok(())
 }
 

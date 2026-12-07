@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::windows::io::AsRawSocket;
+use std::os::windows::io::AsSocket;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -814,7 +814,7 @@ async fn run_direct_bypass_relay(
 ) -> std::result::Result<(), String> {
     let real_ip = resolve_real_ipv4(domain).await?;
     let sock = TokioTcpSocket::new_v4().map_err(|e| format!("TcpSocket::new_v4 failed: {e}"))?;
-    bind_ipv4_socket_to_physical_nic(sock.as_raw_socket(), real_ip, tun_if_index)
+    bind_ipv4_socket_to_physical_nic(sock.as_socket(), real_ip, tun_if_index)
         .map_err(|e| format!("physical NIC socket bind failed: {e}"))?;
 
     let stream = timeout(
@@ -829,6 +829,71 @@ async fn run_direct_bypass_relay(
     relay_stream_bidirectional(stream, to_upstream_rx, from_upstream_tx).await
 }
 
+fn bypass_dns_servers() -> Vec<DnsServerConfig> {
+    vec![
+        DnsServerConfig {
+            id: "wintun-bypass-udp-cf".into(),
+            name: "Bypass Direct UDP Cloudflare".into(),
+            protocol: DnsProtocol::Udp,
+            endpoint: "1.1.1.1:53".into(),
+            bootstrap_ips: vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))],
+            port: Some(53),
+            sni_override: None,
+            use_dpi_desync: false,
+            routing_scope: DnsRoutingScope::FallbackOnly,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "wintun-bypass-udp-google".into(),
+            name: "Bypass Direct UDP Google".into(),
+            protocol: DnsProtocol::Udp,
+            endpoint: "8.8.8.8:53".into(),
+            bootstrap_ips: vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))],
+            port: Some(53),
+            sni_override: None,
+            use_dpi_desync: false,
+            routing_scope: DnsRoutingScope::FallbackOnly,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "wintun-bypass-doh-cf".into(),
+            name: "Bypass Direct DoH Cloudflare".into(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://1.1.1.1/dns-query".into(),
+            bootstrap_ips: vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))],
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: false,
+            routing_scope: DnsRoutingScope::FallbackOnly,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "wintun-bypass-doh-google".into(),
+            name: "Bypass Direct DoH Google".into(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://8.8.8.8/dns-query".into(),
+            bootstrap_ips: vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))],
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: false,
+            routing_scope: DnsRoutingScope::FallbackOnly,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "wintun-bypass-doh-quad9".into(),
+            name: "Bypass Direct DoH Quad9".into(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://dns.quad9.net/dns-query".into(),
+            bootstrap_ips: vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))],
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: false,
+            routing_scope: DnsRoutingScope::FallbackOnly,
+            built_in: true,
+        },
+    ]
+}
+
 async fn resolve_real_ipv4(domain: &str) -> std::result::Result<Ipv4Addr, String> {
     if let Ok(ip) = domain.parse::<Ipv4Addr>() {
         if !is_fake_ip(ip) {
@@ -839,19 +904,7 @@ async fn resolve_real_ipv4(domain: &str) -> std::result::Result<Ipv4Addr, String
 
     let query = build_dns_a_query(domain)?;
 
-    for dns_ip in [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)] {
-        let srv = DnsServerConfig {
-            id: "wintun-bypass-dns".into(),
-            name: "Bypass Direct UDP DNS".into(),
-            protocol: DnsProtocol::Udp,
-            endpoint: format!("{dns_ip}:53"),
-            bootstrap_ips: vec![IpAddr::V4(dns_ip)],
-            port: Some(53),
-            sni_override: None,
-            use_dpi_desync: false,
-            routing_scope: DnsRoutingScope::FallbackOnly,
-            built_in: true,
-        };
+    for srv in bypass_dns_servers() {
         if let Ok(resp) = exchange_dns(&srv, &query, &DpiStrategy::Off, DNS_BYPASS_TIMEOUT).await
             && let Ok((ips, _)) = parse_a_aaaa_answers(&resp)
             && let Some(v4) = ips.into_iter().find_map(|ip| match ip {
@@ -939,5 +992,41 @@ async fn relay_stream_bidirectional(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bypass_dns_servers_include_udp_and_doh_with_bootstrap_ips() {
+        let servers = bypass_dns_servers();
+        assert!(servers.iter().any(|s| s.protocol == DnsProtocol::Udp));
+        assert!(servers.iter().any(|s| s.protocol == DnsProtocol::Doh));
+        for srv in &servers {
+            assert!(
+                !srv.bootstrap_ips.is_empty(),
+                "server `{}` must have bootstrap IPs",
+                srv.id
+            );
+            for &ip in &srv.bootstrap_ips {
+                if let IpAddr::V4(v4) = ip {
+                    assert!(
+                        !is_fake_ip(v4),
+                        "bootstrap IP `{v4}` must not be in Fake-IP range"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_real_ipv4_rejects_fake_ip_and_accepts_public_literal() {
+        assert!(resolve_real_ipv4("198.18.0.5").await.is_err());
+        assert_eq!(
+            resolve_real_ipv4("93.184.216.34").await,
+            Ok(Ipv4Addr::new(93, 184, 216, 34))
+        );
     }
 }

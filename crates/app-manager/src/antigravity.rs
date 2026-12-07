@@ -317,7 +317,7 @@ fn query_process_full_path_lower(pid: u32) -> Option<String> {
     if ok == 0 || len == 0 {
         return None;
     }
-    let os = OsString::from_wide(&buf[..len as usize]);
+    let os = OsString::from_wide(&buf[..(len as usize).min(buf.len())]);
     Some(os.to_string_lossy().to_ascii_lowercase())
 }
 
@@ -522,7 +522,13 @@ pub fn hot_switch_classic(
     for &pid in &current.classic_pids {
         let _ = terminate_pid(pid);
     }
-    let _ = wait_until_pids_gone(&current.classic_pids, SWITCH_TIMEOUT);
+    if !current.classic_pids.is_empty()
+        && !wait_until_pids_gone(&current.classic_pids, SWITCH_TIMEOUT)
+    {
+        return Err(AppManagerError::Process(
+            "Antigravity Classic did not exit in time; close it manually and retry".to_string(),
+        ));
+    }
     write_classic_credential(payload)?;
 
     if let Some(app) = classic_app
@@ -1849,10 +1855,10 @@ pub async fn fetch_quota_with_base(
     })))
 }
 
-/// Returns `true` if `expiry_iso` is missing or expires within the next 120 seconds.
+/// Returns `true` if `expiry_iso` is missing/unparseable or expires within the next 120 seconds.
 pub fn is_token_expiring_soon(expiry_iso: Option<&str>) -> bool {
     let Some(secs) = expiry_iso.and_then(parse_iso_to_unix_secs) else {
-        return false;
+        return true;
     };
     let now = unix_now_secs() as i64;
     secs <= now + 120

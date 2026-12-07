@@ -42,7 +42,8 @@ pub use scanner::{
 };
 pub use updater::{
     DEFAULT_GITHUB_REPO, UpdateStatus, check_github_release, check_github_release_with_base,
-    download_and_verify_release, is_newer_version, lookup_checksum,
+    check_github_release_with_proxy, download_and_verify_release,
+    download_and_verify_release_with_proxy, is_newer_version, lookup_checksum,
 };
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);

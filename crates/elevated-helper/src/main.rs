@@ -1,11 +1,13 @@
 #![deny(unsafe_code)]
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use agent_ai_proxy_core::{AppPaths, DnsServerConfig, DpiStrategy, RoutingConfig};
+use agent_ai_proxy_core::{
+    AppPaths, DnsProtocol, DnsRoutingScope, DnsServerConfig, DpiStrategy, RoutingConfig,
+};
 use agent_ai_proxy_dns_engine::windows_dns::{self, NrptSnapshot};
 use agent_ai_proxy_dns_engine::{DomainDnsRouter, FakeIpTable, LocalDnsServer};
 use agent_ai_proxy_elevated_helper::pipe_acl::{create_acl_named_pipe_server, validate_sid_string};
@@ -81,6 +83,10 @@ impl HelperState {
             created
         };
 
+        if let Some(snapshot) = &self.dns_snapshot {
+            router.set_bypass_servers(bypass_servers_from_snapshot(snapshot));
+        }
+
         if self.dns_server.is_none() {
             let bind_v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 53));
             let bind_v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 53));
@@ -134,6 +140,80 @@ impl HelperState {
         }
         Ok(())
     }
+}
+
+fn is_disallowed_bypass_dns_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || v6.is_multicast(),
+    }
+}
+
+fn bypass_servers_from_snapshot(snapshot: &NrptSnapshot) -> Vec<DnsServerConfig> {
+    let mut seen: Vec<IpAddr> = Vec::new();
+    let mut servers = Vec::new();
+
+    for adapter in &snapshot.adapters {
+        for raw in adapter
+            .ipv4_servers
+            .iter()
+            .chain(adapter.ipv6_servers.iter())
+        {
+            let Ok(ip) = raw.trim().parse::<IpAddr>() else {
+                continue;
+            };
+            if is_disallowed_bypass_dns_ip(ip) || seen.contains(&ip) {
+                continue;
+            }
+            let idx = seen.len();
+            seen.push(ip);
+            servers.push(DnsServerConfig {
+                id: format!("bypass-adapter-{idx}"),
+                name: format!("Adapter DNS {ip}"),
+                protocol: DnsProtocol::Udp,
+                endpoint: SocketAddr::new(ip, 53).to_string(),
+                bootstrap_ips: vec![ip],
+                port: Some(53),
+                sni_override: None,
+                use_dpi_desync: false,
+                routing_scope: DnsRoutingScope::FallbackOnly,
+                built_in: true,
+            });
+        }
+    }
+
+    servers.push(DnsServerConfig {
+        id: "bypass-doh-cf".into(),
+        name: "Bypass DoH Cloudflare".into(),
+        protocol: DnsProtocol::Doh,
+        endpoint: "https://1.1.1.1/dns-query".into(),
+        bootstrap_ips: vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))],
+        port: Some(443),
+        sni_override: None,
+        use_dpi_desync: false,
+        routing_scope: DnsRoutingScope::FallbackOnly,
+        built_in: true,
+    });
+    servers.push(DnsServerConfig {
+        id: "bypass-doh-google".into(),
+        name: "Bypass DoH Google".into(),
+        protocol: DnsProtocol::Doh,
+        endpoint: "https://8.8.8.8/dns-query".into(),
+        bootstrap_ips: vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))],
+        port: Some(443),
+        sni_override: None,
+        use_dpi_desync: false,
+        routing_scope: DnsRoutingScope::FallbackOnly,
+        built_in: true,
+    });
+
+    servers
 }
 
 fn parse_cli_args() -> Result<CliArgs> {
@@ -436,8 +516,13 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
             }
             state.nrpt_active = true;
 
+            let expected_wintun_sha = agent_ai_proxy_core::pinned_artifacts()
+                .iter()
+                .find(|a| a.kind == agent_ai_proxy_core::SidecarKind::Wintun)
+                .map(|a| a.sha256.to_string());
             let cfg = SplitTunConfig {
                 wintun_dll,
+                expected_sha256: expected_wintun_sha,
                 bridge_port,
                 allowed_exe_names: allowed_exes,
                 allow_non443_udp_socks_port: None,
@@ -649,5 +734,48 @@ mod tests {
         assert!(state.dns_server.is_none());
         assert!(state.dns_router.is_none());
         assert!(!state.manual_dns_active);
+    }
+
+    #[test]
+    fn bypass_servers_from_snapshot_filters_local_and_appends_doh_fallbacks() {
+        let snap = NrptSnapshot {
+            id: "snap-1".into(),
+            created_at_unix_ms: 0,
+            reg_backup_path: None,
+            adapters: vec![
+                windows_dns::AdapterDnsBackup {
+                    interface_alias: "Ethernet".into(),
+                    interface_index: 1,
+                    ipv4_servers: vec![
+                        "127.0.0.1".into(),
+                        "0.0.0.0".into(),
+                        "198.18.0.1".into(),
+                        "192.168.1.1".into(),
+                        "1.1.1.1".into(),
+                    ],
+                    ipv6_servers: vec!["::1".into(), "2606:4700:4700::1111".into()],
+                },
+                windows_dns::AdapterDnsBackup {
+                    interface_alias: "Wi-Fi".into(),
+                    interface_index: 2,
+                    ipv4_servers: vec!["192.168.1.1".into(), "9.9.9.9".into()],
+                    ipv6_servers: Vec::new(),
+                },
+            ],
+        };
+
+        let servers = bypass_servers_from_snapshot(&snap);
+        let endpoints: Vec<&str> = servers.iter().map(|s| s.endpoint.as_str()).collect();
+        assert_eq!(
+            endpoints,
+            vec![
+                "192.168.1.1:53",
+                "1.1.1.1:53",
+                "[2606:4700:4700::1111]:53",
+                "9.9.9.9:53",
+                "https://1.1.1.1/dns-query",
+                "https://8.8.8.8/dns-query",
+            ]
+        );
     }
 }

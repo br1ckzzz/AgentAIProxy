@@ -60,13 +60,18 @@ pub fn find_artifact(id: &str) -> Option<&'static PinnedArtifact> {
 
 /// Streams a file in 64 KiB chunks and returns its lowercase hex SHA-256 digest.
 pub fn file_sha256_hex(path: &Path) -> Result<String> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut file = File::open(path)?;
+    reader_sha256_hex(&mut file)
+}
+
+/// Streams `reader` in 64 KiB chunks and returns its lowercase hex SHA-256 digest.
+pub fn reader_sha256_hex<R: Read>(reader: &mut R) -> Result<String> {
+    let mut buffered = BufReader::with_capacity(64 * 1024, reader);
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
 
     loop {
-        let read = reader.read(&mut buf)?;
+        let read = buffered.read(&mut buf)?;
         if read == 0 {
             break;
         }
@@ -77,14 +82,20 @@ pub fn file_sha256_hex(path: &Path) -> Result<String> {
     Ok(encode_hex_lower(&digest))
 }
 
-/// Verifies a file's SHA-256 digest against `expected_hex` (case-insensitive).
-pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<bool> {
+/// Verifies `reader`'s SHA-256 digest against `expected_hex` (case-insensitive).
+pub fn verify_reader_sha256<R: Read>(reader: &mut R, expected_hex: &str) -> Result<bool> {
     let expected = expected_hex.trim();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(false);
     }
-    let actual = file_sha256_hex(path)?;
+    let actual = reader_sha256_hex(reader)?;
     Ok(actual.eq_ignore_ascii_case(expected))
+}
+
+/// Verifies a file's SHA-256 digest against `expected_hex` (case-insensitive).
+pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<bool> {
+    let mut file = File::open(path)?;
+    verify_reader_sha256(&mut file, expected_hex)
 }
 
 fn encode_hex_lower(bytes: &[u8]) -> String {

@@ -1364,5 +1364,107 @@ fn external_proxy_config_parser_reads_clash_singbox_and_v2rayn_configs() {
     );
 }
 
+#[test]
+fn build_launch_spec_rejects_cmd_injection_metacharacters_for_batch_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let batch = tmp.path().join("tool.cmd");
+    std::fs::write(&batch, "@echo off\r\necho hello\r\n").unwrap();
+
+    let app = AppEntry {
+        id: "test-cli".to_string(),
+        display_name: "Test CLI".to_string(),
+        family: AppFamily::Codex,
+        exe_path: Some(batch),
+        config_path: None,
+        is_cli: true,
+        is_msix: false,
+        installed: true,
+        configured: false,
+        custom: false,
+        chromium_flag_only: false,
+    };
+
+    for bad_arg in ["a&calc", "%TEMP%", "bad\"quote"] {
+        let err = build_launch_spec(&app, 18080, &[bad_arg.to_string()]).unwrap_err();
+        assert!(
+            err.to_string().contains("disallowed cmd.exe"),
+            "expected cmd injection rejection for `{bad_arg}`, got {err}"
+        );
+    }
+}
+
+#[test]
+fn is_token_expiring_soon_treats_missing_or_invalid_expiry_as_expiring() {
+    use agent_ai_proxy_app_manager::antigravity::is_token_expiring_soon;
+
+    assert!(is_token_expiring_soon(None));
+    assert!(is_token_expiring_soon(Some("not-a-timestamp")));
+    assert!(!is_token_expiring_soon(Some("2099-01-01T00:00:00Z")));
+}
+
+#[test]
+fn verify_and_repair_detects_and_fixes_proxy_support_drift() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = tmp.path().join("settings.json");
+    std::fs::write(&settings, r#"{"editor.fontSize": 14}"#).unwrap();
+    let backup_dir = tmp.path().join("backups");
+    let shim_exe = tmp.path().join("agent-ai-shim.exe");
+    let app = fake_vscode_app(&settings);
+
+    setup_app(&app, &shim_exe, 18080, &backup_dir).unwrap();
+
+    // Keep http.proxy identical, only drift http.proxySupport to "off".
+    std::fs::write(
+        &settings,
+        r#"{"editor.fontSize": 14, "http.proxy": "http://127.0.0.1:18080", "http.proxySupport": "off"}"#,
+    )
+    .unwrap();
+
+    let drift_report = verify_and_repair_app(&app, &shim_exe, 18080, &backup_dir, false).unwrap();
+    assert!(!drift_report.ok);
+    assert!(!drift_report.drifted_items.is_empty());
+
+    let repair_report = verify_and_repair_app(&app, &shim_exe, 18080, &backup_dir, true).unwrap();
+    assert!(repair_report.ok);
+    assert!(repair_report.repaired);
+
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(after["http.proxy"], "http://127.0.0.1:18080");
+    assert_eq!(after["http.proxySupport"], "override");
+}
+
+#[test]
+fn setup_app_refuses_empty_manifest_for_msix_without_config_or_shortcuts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup_dir = tmp.path().join("backups");
+    let shim_exe = tmp.path().join("agent-ai-shim.exe");
+    let app = AppEntry {
+        id: "codex-desktop-msix".to_string(),
+        display_name: "Codex Desktop".to_string(),
+        family: AppFamily::Codex,
+        exe_path: None,
+        config_path: None,
+        is_cli: false,
+        is_msix: true,
+        installed: true,
+        configured: false,
+        custom: false,
+        chromium_flag_only: false,
+    };
+
+    let err = setup_app_with_paths(&app, &shim_exe, 18080, &backup_dir, None, &[]).unwrap_err();
+    assert!(
+        err.to_string().contains("MSIX"),
+        "expected MSIX guidance error, got: {err}"
+    );
+    assert!(
+        !backup_dir
+            .join("codex-desktop-msix")
+            .join("manifest.json")
+            .exists()
+    );
+}
+
 #[allow(dead_code)]
 fn _unused(_p: PathBuf) {}

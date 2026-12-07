@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import type { TabId, ThemeMode, UpdateStatus } from "../types/backend";
 
 interface SidebarProps {
@@ -107,6 +107,17 @@ export function Sidebar({
 
   const hasUpdate = Boolean(updateStatus?.update_available);
 
+  useEffect(() => {
+    if (!updateModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !savingPat) {
+        setUpdateModalOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [updateModalOpen, savingPat]);
+
   const handleSavePat = async () => {
     setSavingPat(true);
     try {
@@ -186,6 +197,7 @@ export function Sidebar({
             <button
               type="button"
               className="btn btn-ghost btn-sm"
+              aria-label="Настройки обновлений GitHub"
               onClick={() => setUpdateModalOpen(true)}
               title="Настройки обновлений GitHub (br1ckzzz/AgentAIProxy)"
             >
@@ -252,7 +264,7 @@ export function Sidebar({
           aria-modal="true"
           aria-label="Обновления GitHub"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setUpdateModalOpen(false);
+            if (e.target === e.currentTarget && !savingPat) setUpdateModalOpen(false);
           }}
         >
           <div className="modal">
@@ -261,6 +273,8 @@ export function Sidebar({
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
+                aria-label="Закрыть"
+                disabled={savingPat}
                 onClick={() => setUpdateModalOpen(false)}
               >
                 ✕

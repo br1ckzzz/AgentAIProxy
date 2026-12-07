@@ -32,6 +32,7 @@ const NETSH_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitTunConfig {
     pub wintun_dll: PathBuf,
+    pub expected_sha256: Option<String>,
     pub bridge_port: u16,
     pub allowed_exe_names: Option<Vec<String>>,
     pub allow_non443_udp_socks_port: Option<u16>,
@@ -139,7 +140,7 @@ impl WintunRouter {
             ));
         }
 
-        let lib = WintunLibrary::load(&cfg.wintun_dll)?;
+        let lib = WintunLibrary::load_verified(&cfg.wintun_dll, cfg.expected_sha256.as_deref())?;
         let adapter = WintunAdapter::create(lib, WINTUN_ADAPTER_NAME, WINTUN_TUNNEL_TYPE)?;
         let tun_if_index = adapter.interface_index().ok();
 
@@ -233,7 +234,7 @@ impl Drop for WintunRouter {
 }
 
 fn run_router_loop(
-    session: WintunSession,
+    mut session: WintunSession,
     cfg: SplitTunConfig,
     fake_ip: Arc<FakeIpTable>,
     tun_if_index: Option<u32>,

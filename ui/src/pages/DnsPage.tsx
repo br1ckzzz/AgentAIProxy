@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   applyManualAdapterDns,
   deleteCustomDns,
@@ -272,6 +272,18 @@ export function DnsPage({
     }
   };
 
+  useEffect(() => {
+    if (!dnsModalOpen && !manualModalOpen && !resetModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || busyKey !== null) return;
+      if (dnsModalOpen) setDnsModalOpen(false);
+      if (manualModalOpen) setManualModalOpen(false);
+      if (resetModalOpen) setResetModalOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [dnsModalOpen, manualModalOpen, resetModalOpen, busyKey]);
+
   return (
     <div className="page-scroll">
       {/* Unified DNS + Inline Benchmark Section */}
@@ -394,7 +406,19 @@ export function DnsPage({
               {orderedServers.map((srv) => {
                 const isActive = activeDnsId === srv.id;
                 const row = benchRows[srv.id];
-                return (
+                useEffect(() => {
+    if (!dnsModalOpen && !manualModalOpen && !resetModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || busyKey !== null) return;
+      if (dnsModalOpen) setDnsModalOpen(false);
+      if (manualModalOpen) setManualModalOpen(false);
+      if (resetModalOpen) setResetModalOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [dnsModalOpen, manualModalOpen, resetModalOpen, busyKey]);
+
+  return (
                   <tr key={srv.id} className={isActive ? "active-row" : undefined}>
                     <td>
                       <input
@@ -625,7 +649,7 @@ export function DnsPage({
           aria-modal="true"
           aria-label="Настройка своего DNS"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setDnsModalOpen(false);
+            if (e.target === e.currentTarget && busyKey === null) setDnsModalOpen(false);
           }}
         >
           <div className="modal">
@@ -636,6 +660,8 @@ export function DnsPage({
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
+                aria-label="Закрыть"
+                disabled={busyKey !== null}
                 onClick={() => setDnsModalOpen(false)}
               >
                 ✕
@@ -803,7 +829,7 @@ export function DnsPage({
           aria-modal="true"
           aria-label="Ручная настройка DNS адаптеров"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setManualModalOpen(false);
+            if (e.target === e.currentTarget && busyKey === null) setManualModalOpen(false);
           }}
         >
           <div className="modal">
@@ -812,6 +838,8 @@ export function DnsPage({
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
+                aria-label="Закрыть"
+                disabled={busyKey !== null}
                 onClick={() => setManualModalOpen(false)}
               >
                 ✕
@@ -890,7 +918,7 @@ export function DnsPage({
           aria-modal="true"
           aria-label="Подтверждение полного сброса DNS и NRPT"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setResetModalOpen(false);
+            if (e.target === e.currentTarget && busyKey === null) setResetModalOpen(false);
           }}
         >
           <div className="modal">
@@ -899,6 +927,8 @@ export function DnsPage({
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
+                aria-label="Закрыть"
+                disabled={busyKey !== null}
                 onClick={() => setResetModalOpen(false)}
               >
                 ✕

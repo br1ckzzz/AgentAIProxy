@@ -349,6 +349,17 @@ export function AppsPage({
     }
   };
 
+  useEffect(() => {
+    if (!addModalOpen && !recoveryPreview) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (addModalOpen && busyAction === null) setAddModalOpen(false);
+      if (recoveryPreview && !recoveryBusy) setRecoveryPreview(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [addModalOpen, busyAction, recoveryPreview, recoveryBusy]);
+
   return (
     <div className="page-fixed">
       <RouteBanner
@@ -412,6 +423,7 @@ export function AppsPage({
           <input
             type="search"
             className="input"
+            aria-label="Поиск приложения"
             style={{ width: 200 }}
             placeholder="Поиск приложения…"
             value={search}
@@ -849,6 +861,7 @@ export function AppsPage({
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
+                aria-label="Закрыть"
                 disabled={busyAction !== null}
                 onClick={() => setAddModalOpen(false)}
               >
@@ -975,6 +988,7 @@ export function AppsPage({
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
+                aria-label="Закрыть"
                 disabled={recoveryBusy}
                 onClick={() => setRecoveryPreview(null)}
               >

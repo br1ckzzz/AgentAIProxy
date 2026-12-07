@@ -194,25 +194,7 @@ impl TunnelCache {
 
 /// Default multi-source public HTTP/HTTPS/SOCKS4/SOCKS5 proxy feeds.
 pub fn default_public_proxy_sources() -> Vec<String> {
-    [
-        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country=all&ssl=all&anonymity=all",
-        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks4&timeout=5000&country=all",
-        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=5000&country=all",
-        "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt",
-        "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/https/data.txt",
-        "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks4/data.txt",
-        "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt",
-        "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
-        "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks4.txt",
-        "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
-        "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
-        "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks4.txt",
-        "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt",
-        "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect()
+    agent_ai_proxy_core::default_public_proxy_sources()
 }
 
 /// Parses, normalizes, deduplicates, and filters non-public/bogon/loopback proxy lines.
@@ -1016,6 +998,9 @@ fn is_bogon_or_private_v4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_bogon_or_private_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_bogon_or_private_v4(v4);
+    }
     let seg0 = ip.segments()[0];
     ip.is_unspecified()
         || ip.is_loopback()

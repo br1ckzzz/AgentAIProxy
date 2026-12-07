@@ -78,7 +78,7 @@ fn geo_policy_rejects_blocked_exit_country_even_if_api_returns_401() {
 
 #[test]
 fn parser_deduplicates_multi_protocol_public_feeds_and_drops_bogon_ips() {
-    let raw = "127.0.0.1:8080\n10.0.0.1:1080\nsocks5://198.51.100.2:1080\n198.51.100.2:8080\nsocks5://198.51.100.2:1080\n";
+    let raw = "127.0.0.1:8080\n[::ffff:127.0.0.1]:1080\n[::ffff:169.254.169.254]:8080\n10.0.0.1:1080\nsocks5://198.51.100.2:1080\n198.51.100.2:8080\nsocks5://198.51.100.2:1080\n";
     let parsed = parse_proxy_feed(raw, "http");
     assert_eq!(parsed.len(), 2);
     assert_eq!(

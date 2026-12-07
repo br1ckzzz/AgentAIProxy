@@ -29,7 +29,8 @@ use agent_ai_proxy_app_manager::external_proxies::{
 };
 use agent_ai_proxy_app_manager::recovery::{RecoveryOptions, RecoveryReport, recover_internet};
 use agent_ai_proxy_app_manager::updater::{
-    DEFAULT_GITHUB_REPO, UpdateStatus, check_github_release, download_and_verify_release,
+    DEFAULT_GITHUB_REPO, UpdateStatus, check_github_release_with_proxy,
+    download_and_verify_release_with_proxy,
 };
 use agent_ai_proxy_app_manager::{
     AppEntry, AppFamily, AppPathOverride, RollbackReport, SetupReport, VerifyReport,
@@ -46,7 +47,7 @@ use agent_ai_proxy_core::{
 use agent_ai_proxy_dns_engine::{
     DnsBenchRow, DomainDnsRouter, parse_mobileconfig, run_dns_benchmark, windows_dns,
 };
-use agent_ai_proxy_elevated_helper::{ElevatedClient, HelperRequest, HelperResponse};
+use agent_ai_proxy_elevated_helper::{ElevatedClient, HelperError, HelperRequest, HelperResponse};
 use agent_ai_proxy_net_engine::TrafficEvent;
 use agent_ai_proxy_net_engine::autoroute::{
     AutoRouteAttempt, AutoRouteProgress, AutoRouteRequest, AutoRouteResult, AutoRouter, RouteTier,
@@ -424,6 +425,7 @@ pub struct AppCoordinator {
     paths: AppPaths,
     config_store: ConfigStore,
     config: RwLock<AppConfig>,
+    config_persist_lock: Mutex<()>,
     secrets: Arc<SecretStore>,
     routing: Arc<RwLock<RoutingConfig>>,
     dns_router: Arc<DomainDnsRouter>,
@@ -544,10 +546,12 @@ impl AppCoordinator {
         let (log_forward_stop, log_stop_rx) = watch::channel(false);
         let app_handle_lock = RwLock::new(app_handle);
 
+        let prev_wintun_enabled = cfg.wintun_enabled;
         let coord = Self {
             paths,
             config_store,
             config: RwLock::new(cfg),
+            config_persist_lock: Mutex::new(()),
             secrets,
             routing,
             dns_router,
@@ -570,6 +574,14 @@ impl AppCoordinator {
             log_forward_stop,
             is_test,
         };
+
+        if !is_test && prev_wintun_enabled {
+            coord.logger.push(
+                LogLevel::Warn,
+                "Wintun",
+                "Split-tunnel Wintun was enabled in previous session; re-enable it to start the elevated helper",
+            );
+        }
 
         if let Some(handle) = coord.current_app_handle() {
             coord.spawn_log_forwarder(handle.clone(), log_stop_rx.clone());
@@ -683,8 +695,13 @@ impl AppCoordinator {
         self.refresh_tray_now();
     }
 
-    fn persist_config(&self, cfg: &AppConfig) -> Result<()> {
-        self.config_store.save_atomic(cfg)?;
+    fn persist_config(&self, _cfg: &AppConfig) -> Result<()> {
+        let _persist_guard = self
+            .config_persist_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let latest = self.snapshot_config();
+        self.config_store.save_atomic(&latest)?;
         Ok(())
     }
 
@@ -935,11 +952,14 @@ impl AppCoordinator {
             None => None,
         };
 
-        let status = check_github_release(
+        let local_proxy =
+            (!self.is_test).then(|| format!("http://127.0.0.1:{}", self.bridge.bound_port()));
+        let status = check_github_release_with_proxy(
             DEFAULT_GITHUB_REPO,
             env!("CARGO_PKG_VERSION"),
             check_pre,
             pat.as_deref(),
+            local_proxy.as_deref(),
         )
         .await;
 
@@ -1051,12 +1071,15 @@ impl AppCoordinator {
             format!("Downloading verified update asset `{asset_name}`"),
         );
 
-        let downloaded_zip = download_and_verify_release(
+        let local_proxy =
+            (!self.is_test).then(|| format!("http://127.0.0.1:{}", self.bridge.bound_port()));
+        let downloaded_zip = download_and_verify_release_with_proxy(
             &auth_asset_url,
             &auth_checksums_url,
             &asset_name,
             &updates_dir,
             pat.as_deref(),
+            local_proxy.as_deref(),
         )
         .await?;
 
@@ -1066,6 +1089,7 @@ impl AppCoordinator {
         tokio::task::spawn_blocking(move || extract_zip_safely(&zip_clone, &staging_clone))
             .await
             .map_err(|e| DesktopError::Archive(format!("update extraction task failed: {e}")))??;
+        let _ = tokio::fs::remove_file(&downloaded_zip).await;
 
         let effective_staging = unwrap_single_root_dir(&staging_dir);
         let install_dir = self.resolve_install_dir()?;
@@ -1079,13 +1103,22 @@ impl AppCoordinator {
 
         let current_pid = std::process::id();
         let mut cmd = Command::new(&shim_exe);
+        let log_path = self.paths.logs_dir().join("update-apply.log");
+        let (stdout_cfg, stderr_cfg) =
+            match OpenOptions::new().create(true).append(true).open(&log_path) {
+                Ok(out_file) => match out_file.try_clone() {
+                    Ok(err_file) => (Stdio::from(out_file), Stdio::from(err_file)),
+                    Err(_) => (Stdio::from(out_file), Stdio::null()),
+                },
+                Err(_) => (Stdio::null(), Stdio::null()),
+            };
         cmd.arg("--apply-update")
             .arg(&effective_staging)
             .arg(&install_dir)
             .arg(current_pid.to_string())
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(stdout_cfg)
+            .stderr(stderr_cfg)
             .creation_flags(CREATE_NO_WINDOW);
         cmd.spawn()?;
 
@@ -3601,7 +3634,7 @@ impl AppCoordinator {
                 Err(err) => {
                     let mut snap = acc.quota.unwrap_or_default();
                     let raw_msg = redact_secrets(&err.to_string());
-                    if raw_msg.contains("HTTP 401") || raw_msg.contains("HTTP 403") {
+                    if raw_msg.contains("HTTP 401") {
                         // Offline/inactive access tokens expire after 1h and cannot be refreshed
                         // without the originating OAuth client secret; preserve cached tier/models silently.
                         snap.error = None;
@@ -4345,7 +4378,19 @@ impl AppCoordinator {
             .iter()
             .any(|p| p.enabled && matches!(p.kind, ProfileKind::Xray { .. }));
         let xray_bin = if has_enabled_xray {
-            self.ensure_sidecar_ready(SidecarKind::Xray).await.ok()
+            match self.ensure_sidecar_ready(SidecarKind::Xray).await {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    self.logger.push(
+                        LogLevel::Warn,
+                        "AutoRoute",
+                        format!(
+                            "Failed to prepare xray.exe sidecar; Xray profiles will be skipped: {err}"
+                        ),
+                    );
+                    None
+                }
+            }
         } else {
             let p = self.paths.local_bin_dir().join("xray.exe");
             p.is_file().then_some(p)
@@ -4517,9 +4562,12 @@ impl AppCoordinator {
                     .unwrap_or_else(|p| p.into_inner())
                     .winws_active;
                 if was_winws && !self.is_test {
-                    let _ = self
+                    if let Some(resp) = self
                         .send_elevated_if_running(HelperRequest::StopWinws)
-                        .await;
+                        .await?
+                    {
+                        ensure_helper_ok(resp)?;
+                    }
                     self.flags
                         .write()
                         .unwrap_or_else(|p| p.into_inner())
@@ -5066,15 +5114,24 @@ impl AppCoordinator {
             return Ok("system DNS restored (test mode)".to_string());
         }
 
-        let msg = if let Some(resp) = self
+        let resp = match self
             .send_elevated_if_running(HelperRequest::RestoreDns)
-            .await?
+            .await
         {
-            ensure_helper_ok(resp)?
-        } else {
-            let resp = self.send_elevated(HelperRequest::RestoreDns).await?;
-            ensure_helper_ok(resp)?
+            Ok(Some(resp)) => resp,
+            Ok(None) => self.send_elevated(HelperRequest::RestoreDns).await?,
+            Err(err) => {
+                self.logger.push(
+                    LogLevel::Warn,
+                    "Elevated",
+                    format!(
+                        "Running elevated helper unreachable during RestoreDns ({err}); starting a fresh helper"
+                    ),
+                );
+                self.send_elevated(HelperRequest::RestoreDns).await?
+            }
         };
+        let msg = ensure_helper_ok(resp)?;
         self.flags
             .write()
             .unwrap_or_else(|p| p.into_inner())
@@ -5139,7 +5196,12 @@ impl AppCoordinator {
         }
 
         if let Some(path) = dest_path {
-            write_atomic_bytes(&path, text.as_bytes())?;
+            let raw = path.to_string_lossy().into_owned();
+            let validated =
+                validate_user_path_input(Some(raw), "export path", false)?.ok_or_else(|| {
+                    DesktopError::InvalidInput("export path must not be empty".to_string())
+                })?;
+            write_atomic_bytes(&validated, text.as_bytes())?;
         }
         Ok(text)
     }
@@ -5182,7 +5244,8 @@ impl AppCoordinator {
     // -------------------------------------------------------------------------
 
     /// Cleanly terminates `XraySupervisor`, requests graceful `elevated-helper` teardown,
-    /// stops the local bridge listener, and halts the log event forwarder.
+    /// clears owned Windows PAC/proxy environment settings, stops the local bridge listener,
+    /// and halts the log event forwarder.
     pub async fn shutdown(&self) {
         let _ = self.log_forward_stop.send(true);
         self.stop_xray_sidecar().await;
@@ -5195,6 +5258,49 @@ impl AppCoordinator {
             && client.is_alive()
         {
             let _ = tokio::time::timeout(ELEVATED_SHUTDOWN_TIMEOUT, client.shutdown()).await;
+        }
+
+        if !self.is_test {
+            match tokio::task::spawn_blocking(|| {
+                let pac_res = windows_pac::disable_owned_pac();
+                let env_res = windows_pac::clear_owned_proxy_env();
+                (pac_res, env_res)
+            })
+            .await
+            {
+                Ok((pac_res, env_res)) => {
+                    if let Err(err) = pac_res {
+                        self.logger.push(
+                            LogLevel::Warn,
+                            "Shutdown",
+                            format!("Failed to disable owned Windows PAC on exit: {err}"),
+                        );
+                    }
+                    if let Err(err) = env_res {
+                        self.logger.push(
+                            LogLevel::Warn,
+                            "Shutdown",
+                            format!("Failed to clear owned Windows proxy env on exit: {err}"),
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.logger.push(
+                        LogLevel::Warn,
+                        "Shutdown",
+                        format!("PAC/proxy env shutdown cleanup task failed: {err}"),
+                    );
+                }
+            }
+        }
+
+        {
+            let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            flags.windows_pac_enabled = false;
+            flags.windows_proxy_env_enabled = false;
+            flags.split_wintun_enabled = false;
+            flags.system_nrpt_enabled = false;
+            flags.winws_active = false;
         }
 
         self.bridge.shutdown();
@@ -5241,13 +5347,15 @@ impl AppCoordinator {
         };
         if !client.is_alive() {
             *guard = None;
-            return Ok(None);
+            return Err(DesktopError::Helper(HelperError::Ipc(
+                "elevated helper process exited unexpectedly".to_string(),
+            )));
         }
         match client.send(req).await {
             Ok(resp) => Ok(Some(resp)),
-            Err(_) => {
+            Err(err) => {
                 *guard = None;
-                Ok(None)
+                Err(DesktopError::Helper(err))
             }
         }
     }
@@ -5312,13 +5420,25 @@ impl AppCoordinator {
                     "Elevated",
                     format!("Live elevated helper config reload rejected: {message}"),
                 );
+                self.flags
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .system_nrpt_enabled = false;
+                self.clear_split_wintun_state_if_active();
+                self.emit_route_state();
             }
             Ok(None) => {
                 self.logger.push(
                     LogLevel::Warn,
                     "Elevated",
-                    "Elevated helper is not running; skipped live config reload",
+                    "Elevated helper is not running; cleared active Wintun/NRPT flags",
                 );
+                self.flags
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .system_nrpt_enabled = false;
+                self.clear_split_wintun_state_if_active();
+                self.emit_route_state();
             }
             Err(err) => {
                 self.logger.push(
@@ -5326,6 +5446,12 @@ impl AppCoordinator {
                     "Elevated",
                     format!("Live elevated helper config reload failed: {err}"),
                 );
+                self.flags
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .system_nrpt_enabled = false;
+                self.clear_split_wintun_state_if_active();
+                self.emit_route_state();
             }
         }
     }

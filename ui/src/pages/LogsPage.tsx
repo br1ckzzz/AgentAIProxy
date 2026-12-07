@@ -11,7 +11,7 @@ interface LogsPageProps {
   onNotify: (kind: "info" | "success" | "warn" | "error", text: string) => void;
 }
 
-const LEVELS: Array<LogLevel | "ALL"> = ["ALL", "ERROR", "WARN", "INFO", "DEBUG"];
+const LEVELS: Array<LogLevel | "ALL"> = ["ALL", "ERROR", "WARN", "INFO", "DEBUG", "TRACE"];
 const TRAFFIC_ACTIONS: Array<RouteAction | "ALL"> = [
   "ALL",
   "proxy",
@@ -104,14 +104,15 @@ export function LogsPage({
     () => filterLogs(logs, { level, subsystem, query }),
     [logs, level, subsystem, query],
   );
+  const lastFilteredId = filtered.length > 0 ? filtered[filtered.length - 1].id : 0;
 
   useEffect(() => {
-    if (!autoScroll) return;
+    if (!autoScroll || viewMode !== "logs") return;
     const el = viewerRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [filtered.length, autoScroll]);
+  }, [lastFilteredId, filtered.length, autoScroll, viewMode]);
 
   const handleCopyRedacted = async () => {
     const text = filtered
@@ -257,6 +258,7 @@ export function LogsPage({
               <input
                 type="search"
                 className="input"
+                aria-label="Поиск по сообщениям журнала"
                 style={{ width: 220 }}
                 placeholder="Поиск по сообщениям…"
                 value={query}
@@ -317,6 +319,7 @@ export function LogsPage({
               <input
                 type="search"
                 className="input"
+                aria-label="Фильтр трафика по домену"
                 style={{ width: 220 }}
                 placeholder="Фильтр по домену…"
                 value={trafficQuery}

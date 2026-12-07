@@ -52,7 +52,7 @@ pub use config::{
     AntigravityAccount, AntigravityModelQuota, AntigravityQuotaGroup, AntigravityQuotaSnapshot,
     AppConfig, CONFIG_FILE_NAME, CONFIG_VERSION, ConfigStore, DnsProtocol, DnsRoutingScope,
     DnsServerConfig, DpiStrategy, ProfileKind, ProfileSubscription, ProxyProfile, SocksVersion,
-    ThemeMode, XrayProtocol, XraySummary,
+    ThemeMode, XrayProtocol, XraySummary, default_public_proxy_sources,
 };
 pub use dpapi::SecretStore;
 pub use job_object::KillOnDropJob;
@@ -61,4 +61,5 @@ pub use paths::AppPaths;
 pub use routing::{AiService, DomainMatchKind, DomainRule, RouteAction, RoutingConfig};
 pub use sidecars::{
     PinnedArtifact, SidecarKind, find_artifact, pinned_artifacts, verify_file_sha256,
+    verify_reader_sha256,
 };

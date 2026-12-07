@@ -61,6 +61,7 @@ interface ConnectionPageProps {
   autoRouteProgress: AutoRouteProgress | null;
   onClearAutoRouteProgress: () => void;
   tunnelScanProgress: ScanProgress | null;
+  onClearTunnelScanProgress?: () => void;
   onRefreshApps: () => Promise<void>;
   onRefreshAll: () => Promise<void>;
   onNotify: (kind: "info" | "success" | "warn" | "error", text: string) => void;
@@ -114,6 +115,7 @@ export function ConnectionPage({
   autoRouteProgress,
   onClearAutoRouteProgress,
   tunnelScanProgress,
+  onClearTunnelScanProgress,
   onRefreshApps,
   onRefreshAll,
   onNotify,
@@ -171,6 +173,7 @@ export function ConnectionPage({
 
   // Collapsible Advanced settings
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [advancedDirty, setAdvancedDirty] = useState(false);
   const [prefHttpPort, setPrefHttpPort] = useState(
     String(state.preferred_bridge_port ?? 18080),
   );
@@ -197,6 +200,7 @@ export function ConnectionPage({
   }, [state.route.dpi_strategy]);
 
   useEffect(() => {
+    if (advancedDirty) return;
     setAiDomainsText(formatDomainRulesText(state.routing.ai_domains));
     setCustomProxyDomainsText(formatDomainRulesText(state.routing.custom_proxy_domains));
     setSmartDnsDomainsText(formatDomainRulesText(state.routing.smart_dns_domains));
@@ -207,6 +211,7 @@ export function ConnectionPage({
     setPrefHttpPort(String(state.preferred_bridge_port ?? 18080));
     setPrefSocksPort(String(state.preferred_socks_port ?? 18081));
   }, [
+    advancedDirty,
     state.routing,
     state.blocked_countries,
     state.wintun_allowed_exes,
@@ -214,6 +219,17 @@ export function ConnectionPage({
     state.preferred_bridge_port,
     state.preferred_socks_port,
   ]);
+
+  useEffect(() => {
+    if (!editorOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && busyKey === null) {
+        setEditorOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [editorOpen, busyKey]);
 
   useEffect(() => {
     let cancelled = false;
@@ -311,7 +327,11 @@ export function ConnectionPage({
         `Подписка «${res.subscription.name}» обновлена (узлов: ${res.imported_count}).`,
       );
     } catch (err) {
-      setSubscriptions(await listSubscriptions().catch(() => subscriptions));
+      try {
+        setSubscriptions(await listSubscriptions());
+      } catch {
+        // Keep current subscriptions if refresh also fails
+      }
       onNotify("error", `Не удалось обновить подписку: ${String(err)}`);
     } finally {
       setBusyKey(null);
@@ -353,6 +373,7 @@ export function ConnectionPage({
     setBusyKey("save_ports");
     try {
       await saveBridgePorts(httpNum, socksNum);
+      setAdvancedDirty(false);
       await onRefreshAll();
       onNotify(
         "success",
@@ -650,6 +671,7 @@ export function ConnectionPage({
       onNotify("error", `Ошибка сканирования публичных туннелей: ${String(err)}`);
     } finally {
       setBusyKey(null);
+      onClearTunnelScanProgress?.();
     }
   };
 
@@ -669,6 +691,7 @@ export function ConnectionPage({
         blockedCountries: parseLinesOrCsv(blockedCountriesText).map((c) => c.toUpperCase()),
         wintunAllowedExes: allowedExes,
       });
+      setAdvancedDirty(false);
       await onRefreshAll();
       onNotify("success", "Правила маршрутизации и списки источников сохранены.");
     } catch (err) {
@@ -814,7 +837,7 @@ export function ConnectionPage({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busyKey !== null || !pasteUri.trim()}
+              disabled={isBusy || !pasteUri.trim()}
               onClick={() => void handleImportPaste()}
             >
               {busyKey === "import" ? "Импорт…" : "Импортировать"}
@@ -1280,7 +1303,7 @@ export function ConnectionPage({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busyKey !== null}
+              disabled={isBusy}
               onClick={() => void handleScanTunnels(false)}
             >
               {busyKey === "scan_tunnels" ? "Поиск…" : "Найти быстрые туннели"}
@@ -1288,7 +1311,7 @@ export function ConnectionPage({
             <button
               type="button"
               className="btn"
-              disabled={busyKey !== null}
+              disabled={isBusy}
               onClick={() => void handleScanTunnels(true)}
             >
               Обновить с нуля
@@ -1360,12 +1383,23 @@ export function ConnectionPage({
                   </tr>
                 </thead>
                 <tbody>
-                  {sortedTunnels.map((t) => (
-                    <tr key={t.uri}>
+                  {sortedTunnels.map((t, idx) => (
+                    <tr key={`${t.uri}-${idx}`}>
                       <td>
                         <span className="pill pill-accent">{t.protocol.toUpperCase()}</span>
                       </td>
-                      <td className="mono">{t.uri}</td>
+                      <td
+                        className="mono"
+                        title={t.uri}
+                        style={{
+                          maxWidth: 260,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {t.uri}
+                      </td>
                       <td>
                         <span className="pill">{formatCountryBadge(t.country)}</span>
                       </td>
@@ -1448,7 +1482,7 @@ export function ConnectionPage({
                     <button
                       type="button"
                       className="btn btn-sm"
-                      disabled={busyKey !== null}
+                      disabled={isBusy}
                       onClick={() => void handleDownloadSidecar(sc.kind)}
                     >
                       {busyKey === `sidecar_${sc.kind}`
@@ -1475,7 +1509,7 @@ export function ConnectionPage({
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={busyKey !== null}
+                  disabled={isBusy}
                   onClick={async () => {
                     setBusyKey("ext");
                     try {
@@ -1507,7 +1541,7 @@ export function ConnectionPage({
                   aria-checked={state.route.windows_proxy_env_enabled}
                   aria-label="Переменные среды прокси Windows"
                   className={`toggle${state.route.windows_proxy_env_enabled ? " on" : ""}`}
-                  disabled={busyKey !== null}
+                  disabled={isBusy}
                   onClick={async () => {
                     setBusyKey("env");
                     try {
@@ -1539,7 +1573,10 @@ export function ConnectionPage({
                   id="rules-ai"
                   className="textarea"
                   value={aiDomainsText}
-                  onChange={(e) => setAiDomainsText(e.target.value)}
+                  onChange={(e) => {
+                    setAiDomainsText(e.target.value);
+                    setAdvancedDirty(true);
+                  }}
                 />
               </div>
               <div className="field">
@@ -1550,7 +1587,10 @@ export function ConnectionPage({
                   id="rules-direct"
                   className="textarea"
                   value={directBypassText}
-                  onChange={(e) => setDirectBypassText(e.target.value)}
+                  onChange={(e) => {
+                    setDirectBypassText(e.target.value);
+                    setAdvancedDirty(true);
+                  }}
                 />
               </div>
               <div className="field">
@@ -1561,7 +1601,10 @@ export function ConnectionPage({
                   id="rules-custom-proxy"
                   className="textarea"
                   value={customProxyDomainsText}
-                  onChange={(e) => setCustomProxyDomainsText(e.target.value)}
+                  onChange={(e) => {
+                    setCustomProxyDomainsText(e.target.value);
+                    setAdvancedDirty(true);
+                  }}
                 />
               </div>
               <div className="field">
@@ -1570,7 +1613,10 @@ export function ConnectionPage({
                   id="rules-smart-dns"
                   className="textarea"
                   value={smartDnsDomainsText}
-                  onChange={(e) => setSmartDnsDomainsText(e.target.value)}
+                  onChange={(e) => {
+                    setSmartDnsDomainsText(e.target.value);
+                    setAdvancedDirty(true);
+                  }}
                 />
               </div>
               <div className="field">
@@ -1581,7 +1627,10 @@ export function ConnectionPage({
                   id="rules-countries"
                   className="input mono"
                   value={blockedCountriesText}
-                  onChange={(e) => setBlockedCountriesText(e.target.value)}
+                  onChange={(e) => {
+                    setBlockedCountriesText(e.target.value);
+                    setAdvancedDirty(true);
+                  }}
                 />
               </div>
               <div className="field">
@@ -1593,7 +1642,10 @@ export function ConnectionPage({
                   className="textarea"
                   placeholder="codex.exe&#10;claude.exe"
                   value={wintunExesText}
-                  onChange={(e) => setWintunExesText(e.target.value)}
+                  onChange={(e) => {
+                    setWintunExesText(e.target.value);
+                    setAdvancedDirty(true);
+                  }}
                 />
               </div>
             </div>
@@ -1617,7 +1669,10 @@ export function ConnectionPage({
                       max={65535}
                       className="input mono"
                       value={prefHttpPort}
-                      onChange={(e) => setPrefHttpPort(e.target.value)}
+                      onChange={(e) => {
+                        setPrefHttpPort(e.target.value);
+                        setAdvancedDirty(true);
+                      }}
                     />
                   </label>
                   <label className="field" style={{ maxWidth: 140 }}>
@@ -1629,7 +1684,10 @@ export function ConnectionPage({
                       max={65535}
                       className="input mono"
                       value={prefSocksPort}
-                      onChange={(e) => setPrefSocksPort(e.target.value)}
+                      onChange={(e) => {
+                        setPrefSocksPort(e.target.value);
+                        setAdvancedDirty(true);
+                      }}
                     />
                   </label>
                 </div>
@@ -1650,7 +1708,10 @@ export function ConnectionPage({
                 id="rules-public-sources"
                 className="textarea"
                 value={publicSourcesText}
-                onChange={(e) => setPublicSourcesText(e.target.value)}
+                onChange={(e) => {
+                  setPublicSourcesText(e.target.value);
+                  setAdvancedDirty(true);
+                }}
               />
             </div>
 
@@ -1658,7 +1719,7 @@ export function ConnectionPage({
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={busyKey !== null}
+                disabled={isBusy}
                 onClick={() => void handleSaveAdvanced()}
               >
                 {busyKey === "save_rules" ? "Сохранение…" : "Сохранить правила маршрутизации"}
@@ -1676,7 +1737,7 @@ export function ConnectionPage({
           aria-modal="true"
           aria-label="Редактор профиля прокси"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setEditorOpen(false);
+            if (e.target === e.currentTarget && busyKey === null) setEditorOpen(false);
           }}
         >
           <div className="modal" style={{ width: "min(640px, 100%)" }}>
@@ -1687,6 +1748,8 @@ export function ConnectionPage({
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
+                aria-label="Закрыть"
+                disabled={busyKey !== null}
                 onClick={() => setEditorOpen(false)}
               >
                 ✕

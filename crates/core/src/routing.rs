@@ -238,6 +238,9 @@ fn is_non_public_v4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_non_public_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_non_public_v4(v4);
+    }
     let seg0 = ip.segments()[0];
     ip.is_loopback()
         || ip.is_unspecified()

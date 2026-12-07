@@ -320,8 +320,8 @@ function renderModelChip(m: AntigravityModelQuota) {
       className="pill"
       title={m.model_id}
       style={{
-        background: "var(--bg-elevated, rgba(255,255,255,0.04))",
-        border: "1px solid var(--border-subtle, rgba(255,255,255,0.1))",
+        background: "var(--surface-elevated)",
+        border: "1px solid var(--border)",
         color: "inherit",
         fontWeight: 500,
       }}
@@ -521,7 +521,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
             </button>
             <button
               type="button"
-              className="btn btn-secondary"
+              className="btn"
               disabled={busyKey !== null}
               onClick={() => void handlePickFolderImport()}
             >
@@ -529,7 +529,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
             </button>
             <button
               type="button"
-              className="btn btn-secondary"
+              className="btn"
               disabled={busyKey !== null}
               onClick={() => void handleCapture()}
             >
@@ -537,7 +537,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
             </button>
             <button
               type="button"
-              className="btn btn-secondary"
+              className="btn"
               disabled={busyKey !== null || accounts.length === 0}
               onClick={() => void handleRefreshModels()}
             >
@@ -616,9 +616,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
             );
             const isExpanded = Boolean(expandedModels[acc.id]);
             const visibleError =
-              info?.error && !info.error.includes("401") && !info.error.includes("403")
-                ? info.error
-                : null;
+              info?.error && !info.error.includes("401") ? info.error : null;
 
             return (
               <section
@@ -672,7 +670,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                     </button>
                     <button
                       type="button"
-                      className="btn btn-secondary btn-sm"
+                      className="btn btn-sm"
                       disabled={busyKey !== null}
                       title="Проверить уровень подписки и список доступных моделей для этого аккаунта"
                       onClick={() => void handleRefreshModels(acc.id)}
@@ -691,7 +689,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                 </div>
 
                 {visibleError && (
-                  <p className="card-subtitle" style={{ color: "#f59e0b", marginTop: "8px" }}>
+                  <p className="card-subtitle" style={{ color: "var(--warn)", marginTop: "8px" }}>
                     Примечание: {visibleError}
                   </p>
                 )}
@@ -711,6 +709,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
+                          aria-expanded={isExpanded}
                           onClick={() =>
                             setExpandedModels((prev) => ({
                               ...prev,

@@ -90,6 +90,21 @@ impl Drop for LocalDnsServer {
     }
 }
 
+pub(crate) fn is_transient_socket_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::NotConnected
+    ) {
+        return true;
+    }
+    matches!(err.raw_os_error(), Some(10054 | 10040))
+}
+
 fn spawn_udp_loop(
     socket: Arc<UdpSocket>,
     router: Arc<DomainDnsRouter>,
@@ -100,14 +115,29 @@ fn spawn_udp_loop(
         let mut buf = vec![0u8; MAX_UDP_QUERY_BYTES];
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
                 recv = socket.recv_from(&mut buf) => {
-                    let Ok((len, peer)) = recv else {
-                        break;
+                    let (len, peer) = match recv {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            tracing::warn!("local DNS UDP recv_from error: {err}");
+                            if is_transient_socket_error(&err) {
+                                continue;
+                            }
+                            tokio::select! {
+                                changed = shutdown_rx.changed() => {
+                                    if changed.is_err() || *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            }
+                            continue;
+                        }
                     };
                     let packet = buf[..len].to_vec();
                     let sock = socket.clone();
@@ -136,14 +166,29 @@ fn spawn_tcp_loop(
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
                 accepted = listener.accept() => {
-                    let Ok((stream, _peer)) = accepted else {
-                        break;
+                    let (stream, _peer) = match accepted {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            tracing::warn!("local DNS TCP accept error: {err}");
+                            if is_transient_socket_error(&err) {
+                                continue;
+                            }
+                            tokio::select! {
+                                changed = shutdown_rx.changed() => {
+                                    if changed.is_err() || *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            }
+                            continue;
+                        }
                     };
                     let rtr = router.clone();
                     let Ok(permit) = sem.clone().try_acquire_owned() else {
@@ -201,5 +246,25 @@ async fn handle_dns_packet(router: &DomainDnsRouter, packet: &[u8]) -> Option<Ve
     match router.forward_raw(packet).await {
         Ok(resp) => Some(resp),
         Err(_) => synthesize_status_response(packet, ResponseCode::ServFail),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_transient_socket_error;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn classifies_transient_windows_socket_errors() {
+        assert!(is_transient_socket_error(&Error::from(
+            ErrorKind::ConnectionReset
+        )));
+        assert!(is_transient_socket_error(&Error::from(
+            ErrorKind::WouldBlock
+        )));
+        assert!(is_transient_socket_error(&Error::from_raw_os_error(10054)));
+        assert!(!is_transient_socket_error(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
     }
 }

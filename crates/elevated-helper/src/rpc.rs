@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -185,6 +186,7 @@ impl ElevatedClient {
 
         let addr = pipe_name(gui_pid);
         let pipe = open_pipe_with_busy_retry(&addr).await?;
+        pipe_acl::verify_pipe_server_elevated_or_self(pipe.as_raw_handle())?;
         let (r, w) = tokio::io::split(pipe);
         let client = Self {
             gui_pid,

@@ -355,8 +355,19 @@ fn spawn_http_accept_loop(
                             });
                         }
                         Err(err) => {
-                            state.log(LogLevel::Warn, format!("HTTP accept error: {err}"));
-                            break;
+                            state.log(
+                                LogLevel::Warn,
+                                format!("HTTP accept error (retrying): {err}"),
+                            );
+                            tokio::select! {
+                                changed = shutdown_rx.changed() => {
+                                    if changed.is_err() || *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            }
+                            continue;
                         }
                     }
                 }
@@ -391,8 +402,19 @@ fn spawn_socks_accept_loop(
                             });
                         }
                         Err(err) => {
-                            state.log(LogLevel::Warn, format!("SOCKS5 accept error: {err}"));
-                            break;
+                            state.log(
+                                LogLevel::Warn,
+                                format!("SOCKS5 accept error (retrying): {err}"),
+                            );
+                            tokio::select! {
+                                changed = shutdown_rx.changed() => {
+                                    if changed.is_err() || *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            }
+                            continue;
                         }
                     }
                 }
@@ -436,6 +458,14 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
             send_http_error(&mut client, 400, "Bad Request").await;
             return Ok(());
         };
+        if is_self_loop_target(state, &dest_host, dest_port) {
+            state.log(
+                LogLevel::Warn,
+                format!("Rejected self-loop CONNECT target {dest_host}:{dest_port}"),
+            );
+            send_http_error(&mut client, 400, "Bad Request").await;
+            return Ok(());
+        }
         let mut action = state.classify(&dest_host);
         if action == RouteAction::Direct
             && ((has_geo_probe_header(&header_lines) && is_geo_probe_host(&dest_host))
@@ -508,6 +538,14 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
         send_http_error(&mut client, 400, "Bad Request").await;
         return Ok(());
     };
+    if is_self_loop_target(state, &dest_host, dest_port) {
+        state.log(
+            LogLevel::Warn,
+            format!("Rejected self-loop HTTP proxy target {dest_host}:{dest_port}"),
+        );
+        send_http_error(&mut client, 400, "Bad Request").await;
+        return Ok(());
+    }
 
     let action = state.classify(&dest_host);
     if action == RouteAction::BlockUpdater {
@@ -644,6 +682,16 @@ async fn handle_socks5_client(mut client: TcpStream, state: &BridgeState) -> Res
             .await;
         return Err(NetError::SocksError(format!("unsupported CMD 0x{cmd:02x}")));
     }
+    if is_self_loop_target(state, &dest_host, dest_port) {
+        state.log(
+            LogLevel::Warn,
+            format!("Rejected self-loop SOCKS5 target {dest_host}:{dest_port}"),
+        );
+        let _ = client
+            .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        return Ok(());
+    }
 
     let action = state.classify(&dest_host);
     if action == RouteAction::BlockUpdater {
@@ -723,7 +771,7 @@ async fn dial_for_action(
         }
         RouteAction::SmartDns => {
             let dpi = state.current_dpi();
-            let resolved_ips = resolve_smart_dns(state, dest_host).await;
+            let resolved_ips = resolve_smart_dns(state, dest_host).await?;
             dial_upstream(
                 &UpstreamTarget::SmartDnsDirect { resolved_ips },
                 dest_host,
@@ -739,7 +787,7 @@ async fn dial_for_action(
             if let UpstreamTarget::SmartDnsDirect { resolved_ips } = &upstream
                 && resolved_ips.is_empty()
             {
-                let ips = resolve_smart_dns(state, dest_host).await;
+                let ips = resolve_smart_dns(state, dest_host).await?;
                 upstream = UpstreamTarget::SmartDnsDirect { resolved_ips: ips };
             }
             dial_upstream(&upstream, dest_host, dest_port, &dpi, UPSTREAM_DIAL_TIMEOUT).await
@@ -751,19 +799,27 @@ async fn dial_for_action(
     }
 }
 
-async fn resolve_smart_dns(state: &BridgeState, host: &str) -> Vec<IpAddr> {
-    if let Some(lookup) = &state.dns_lookup {
-        match lookup.resolve(host).await {
-            Ok(ips) => return ips,
-            Err(err) => {
-                state.log(
-                    LogLevel::Warn,
-                    format!("Smart DNS lookup failed for {host}: {err}"),
-                );
-            }
+async fn resolve_smart_dns(state: &BridgeState, host: &str) -> Result<Vec<IpAddr>> {
+    let Some(lookup) = &state.dns_lookup else {
+        return Err(NetError::InvalidTarget(format!(
+            "Smart DNS resolver is not configured for {host}"
+        )));
+    };
+    match lookup.resolve(host).await {
+        Ok(ips) if !ips.is_empty() => Ok(ips),
+        Ok(_) => {
+            let msg = format!("Smart DNS returned no IP addresses for {host}");
+            state.log(LogLevel::Warn, &msg);
+            Err(NetError::InvalidTarget(msg))
+        }
+        Err(err) => {
+            state.log(
+                LogLevel::Warn,
+                format!("Smart DNS lookup failed for {host}: {err}"),
+            );
+            Err(err)
         }
     }
-    Vec::new()
 }
 
 async fn send_http_error(client: &mut TcpStream, status: u16, reason: &str) {
@@ -899,6 +955,28 @@ fn rewrite_http_request(
     }
     out.push_str("Connection: close\r\n\r\n");
     out
+}
+
+fn is_self_loop_target(state: &BridgeState, dest_host: &str, dest_port: u16) -> bool {
+    if dest_port != state.bound_port && state.socks_port != Some(dest_port) {
+        return false;
+    }
+    let clean = dest_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean == "localhost" || clean.ends_with(".localhost") {
+        return true;
+    }
+    match clean.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
 }
 
 fn has_geo_probe_header(headers: &[&str]) -> bool {

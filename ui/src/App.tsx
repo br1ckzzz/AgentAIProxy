@@ -99,6 +99,7 @@ function applyDocumentTheme(mode: ThemeMode) {
 export function App() {
   const [activeTab, setActiveTab] = useState<TabId>("apps");
   const [state, setState] = useState<AppStateSnapshot | null>(null);
+  const [initError, setInitError] = useState<string | null>(null);
   const [apps, setApps] = useState<AppEntry[]>([]);
   const [profiles, setProfiles] = useState<ProxyProfileView[]>([]);
   const [dnsServers, setDnsServers] = useState<DnsServerConfig[]>([]);
@@ -108,6 +109,9 @@ export function App() {
   const [autoApplyLaunch, setAutoApplyLaunch] = useState<boolean>(readAutoApplyPreference);
 
   const [scanningApps, setScanningApps] = useState(false);
+  const scanSeqRef = useRef(0);
+  const pendingLogsRef = useRef<LogEntry[]>([]);
+  const pendingTrafficRef = useRef<TrafficEvent[]>([]);
   const [autoRouting, setAutoRouting] = useState(false);
   const [autoRouteProgress, setAutoRouteProgress] = useState<AutoRouteProgress | null>(null);
   const [tunnelScanProgress, setTunnelScanProgress] = useState<ScanProgress | null>(null);
@@ -140,14 +144,21 @@ export function App() {
   }, []);
 
   const refreshApps = useCallback(async () => {
+    const seq = ++scanSeqRef.current;
     setScanningApps(true);
     try {
       const list = await scanApps();
-      setApps(list);
+      if (seq === scanSeqRef.current) {
+        setApps(list);
+      }
     } catch (err) {
-      notify("error", `Не удалось просканировать приложения: ${String(err)}`);
+      if (seq === scanSeqRef.current) {
+        notify("error", `Не удалось просканировать приложения: ${String(err)}`);
+      }
     } finally {
-      setScanningApps(false);
+      if (seq === scanSeqRef.current) {
+        setScanningApps(false);
+      }
     }
   }, [notify]);
 
@@ -165,37 +176,44 @@ export function App() {
     await Promise.all([refreshState(), refreshProfiles(), refreshDns()]);
   }, [refreshState, refreshProfiles, refreshDns]);
 
+  const hydrate = useCallback(async (isCancelled: () => boolean) => {
+    setInitError(null);
+    try {
+      const [snap, profs, dns, initialLogs, initialTraffic] = await Promise.all([
+        getAppState(),
+        listProfiles(),
+        listDnsServers(),
+        getLogs(),
+        getTrafficEvents(),
+      ]);
+      if (isCancelled()) return;
+      setState(snap);
+      setIncludePrereleases(snap.check_prereleases);
+      if (snap.latest_update) setUpdateStatus(snap.latest_update);
+      setProfiles(profs);
+      setDnsServers(dns);
+      setLogs((prev) => mergeLogEntries(prev, initialLogs));
+      setTrafficEvents((prev) => mergeTrafficEvents(prev, initialTraffic));
+    } catch (err) {
+      if (!isCancelled()) {
+        const msg = String(err);
+        setInitError(msg);
+        notify("error", `Ошибка загрузки состояния: ${msg}`);
+      }
+    }
+    if (!isCancelled()) {
+      await refreshApps();
+    }
+  }, [notify, refreshApps]);
+
   // Initial hydration
   useEffect(() => {
     let cancelled = false;
-    void (async () => {
-      try {
-        const [snap, profs, dns, initialLogs, initialTraffic] = await Promise.all([
-          getAppState(),
-          listProfiles(),
-          listDnsServers(),
-          getLogs(),
-          getTrafficEvents(),
-        ]);
-        if (cancelled) return;
-        setState(snap);
-        setIncludePrereleases(snap.check_prereleases);
-        if (snap.latest_update) setUpdateStatus(snap.latest_update);
-        setProfiles(profs);
-        setDnsServers(dns);
-        setLogs((prev) => mergeLogEntries(prev, initialLogs));
-        setTrafficEvents((prev) => mergeTrafficEvents(prev, initialTraffic));
-      } catch (err) {
-        if (!cancelled) notify("error", `Ошибка загрузки состояния: ${String(err)}`);
-      }
-      if (!cancelled) {
-        await refreshApps();
-      }
-    })();
+    void hydrate(() => cancelled);
     return () => {
       cancelled = true;
     };
-  }, [notify, refreshApps]);
+  }, [hydrate]);
 
   // Theme application & system preference listener
   useEffect(() => {
@@ -227,9 +245,20 @@ export function App() {
         });
     };
 
+    const flushTimer = window.setInterval(() => {
+      if (pendingLogsRef.current.length > 0) {
+        const batch = pendingLogsRef.current.splice(0, pendingLogsRef.current.length);
+        setLogs((prev) => mergeLogEntries(prev, batch));
+      }
+      if (pendingTrafficRef.current.length > 0) {
+        const batch = pendingTrafficRef.current.splice(0, pendingTrafficRef.current.length);
+        setTrafficEvents((prev) => mergeTrafficEvents(prev, batch));
+      }
+    }, 150);
+
     subscribe(
       onLogEntry((entry) => {
-        setLogs((prev) => mergeLogEntries(prev, [entry]));
+        pendingLogsRef.current.push(entry);
       }),
     );
     subscribe(
@@ -259,12 +288,13 @@ export function App() {
     );
     subscribe(
       onTrafficEvent((ev) => {
-        setTrafficEvents((prev) => mergeTrafficEvents(prev, [ev]));
+        pendingTrafficRef.current.push(ev);
       }),
     );
 
     return () => {
       disposed = true;
+      window.clearInterval(flushTimer);
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -399,11 +429,47 @@ export function App() {
     }
   };
 
+  const toastStack = (
+    <div className="toast-stack" role="status" aria-live="polite">
+      {toasts.map((t) => (
+        <div key={t.id} className={`toast ${t.kind}`} role={t.kind === "error" ? "alert" : undefined}>
+          <span>{t.text}</span>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            aria-label="Закрыть уведомление"
+            onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
+          >
+            ✕
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+
   if (!state) {
     return (
-      <div className="empty-state" style={{ margin: 24 }}>
-        Загрузка AgentAIProxy…
-      </div>
+      <>
+        {initError ? (
+          <div className="empty-state" role="alert" style={{ margin: 24 }}>
+            <div style={{ marginBottom: 12 }}>
+              Не удалось загрузить состояние AgentAIProxy: {initError}
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void hydrate(() => false)}
+            >
+              Повторить
+            </button>
+          </div>
+        ) : (
+          <div className="empty-state" style={{ margin: 24 }}>
+            Загрузка AgentAIProxy…
+          </div>
+        )}
+        {toastStack}
+      </>
     );
   }
 
@@ -458,6 +524,7 @@ export function App() {
             autoRouteProgress={autoRouteProgress}
             onClearAutoRouteProgress={() => setAutoRouteProgress(null)}
             tunnelScanProgress={tunnelScanProgress}
+            onClearTunnelScanProgress={() => setTunnelScanProgress(null)}
             onRefreshApps={refreshApps}
             onRefreshAll={refreshAll}
             onNotify={notify}
@@ -500,22 +567,7 @@ export function App() {
           />
         )}
 
-        {toasts.length > 0 && (
-          <div className="toast-stack" role="status" aria-live="polite">
-            {toasts.map((t) => (
-              <div key={t.id} className={`toast ${t.kind}`}>
-                <span>{t.text}</span>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
-                >
-                  ✕
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
+        {toastStack}
       </main>
     </div>
   );

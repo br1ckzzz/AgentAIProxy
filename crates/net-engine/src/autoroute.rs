@@ -494,7 +494,7 @@ where
     }
 
     // Resolve and start Xray lazily on a blocking thread ONLY when this candidate is reached.
-    let (upstream, xray_guard) = match candidate.upstream {
+    let (upstream, mut xray_guard) = match candidate.upstream {
         CandidateUpstream::Ready(u) => (u, None),
         CandidateUpstream::LazyXray { raw_uri_secret_ref } => {
             let secrets = req.secrets.clone();
@@ -599,12 +599,15 @@ where
     .await;
 
     if post_probe.ok {
-        // Always update `xray_slot`: either install the new supervisor or clear any old one on non-Xray win.
-        if let Some(slot) = &req.xray_slot
+        // Always update `xray_slot`, moving any displaced supervisor out of the mutex before stopping it.
+        let displaced = if let Some(slot) = &req.xray_slot
             && let Ok(mut guard) = slot.lock()
         {
-            *guard = xray_guard;
-        }
+            std::mem::replace(&mut *guard, xray_guard.take())
+        } else {
+            xray_guard.take()
+        };
+        stop_xray_blocking(displaced).await;
         attempts.push(AutoRouteAttempt {
             tier,
             candidate_label: label,

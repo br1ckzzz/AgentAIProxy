@@ -187,6 +187,7 @@ fn router_rejects_bare_or_missing_wintun_dll_path() {
     let table = Arc::new(FakeIpTable::new());
     let bare = SplitTunConfig {
         wintun_dll: PathBuf::from("wintun.dll"),
+        expected_sha256: None,
         bridge_port: 18080,
         allowed_exe_names: None,
         allow_non443_udp_socks_port: None,
@@ -196,6 +197,7 @@ fn router_rejects_bare_or_missing_wintun_dll_path() {
     let dir = tempfile::tempdir().expect("tempdir");
     let missing = SplitTunConfig {
         wintun_dll: dir.path().join("wintun.dll"),
+        expected_sha256: None,
         bridge_port: 18080,
         allowed_exe_names: None,
         allow_non443_udp_socks_port: None,

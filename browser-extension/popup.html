@@ -1,47 +1,298 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="ru">
 <head>
   <meta charset="utf-8" />
   <title>AgentAIProxy</title>
   <style>
+    * {
+      box-sizing: border-box;
+    }
     body {
       font-family: system-ui, -apple-system, Segoe UI, sans-serif;
-      width: 240px;
+      width: 284px;
       margin: 0;
       padding: 12px;
       background: #0f172a;
       color: #e2e8f0;
+      font-size: 12px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
     }
     h1 {
       font-size: 14px;
-      margin: 0 0 8px 0;
+      font-weight: 700;
+      margin: 0;
+      letter-spacing: -0.01em;
     }
-    .status {
-      font-size: 12px;
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: currentColor;
+    }
+    .pill.ok {
+      background: rgba(22, 163, 74, 0.16);
+      color: #4ade80;
+      border-color: rgba(74, 222, 128, 0.35);
+    }
+    .pill.err {
+      background: rgba(220, 38, 38, 0.16);
+      color: #f87171;
+      border-color: rgba(248, 113, 113, 0.35);
+    }
+    .pill.warn {
+      background: rgba(217, 119, 6, 0.18);
+      color: #fbbf24;
+      border-color: rgba(251, 191, 36, 0.35);
+    }
+    .pill.paused {
+      background: rgba(100, 116, 139, 0.2);
+      color: #cbd5e1;
+      border-color: rgba(148, 163, 184, 0.3);
+    }
+    .pill.checking {
+      background: rgba(37, 99, 235, 0.2);
+      color: #60a5fa;
+      border-color: rgba(96, 165, 250, 0.35);
+    }
+    .pill.checking .dot {
+      animation: pulse 0.9s ease-in-out infinite;
+    }
+    .card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 8px 10px;
       margin-bottom: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-height: 18px;
+    }
+    .label {
       color: #94a3b8;
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+    .val {
+      color: #f1f5f9;
+      font-weight: 500;
+      text-align: right;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 180px;
+    }
+    .val.ok {
+      color: #4ade80;
+    }
+    .val.err {
+      color: #f87171;
+    }
+    .val.warn {
+      color: #fbbf24;
+    }
+    .val.muted {
+      color: #94a3b8;
+    }
+    .tab-val {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      max-width: 196px;
+      justify-content: flex-end;
+    }
+    .tab-host {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: #e2e8f0;
+      font-weight: 500;
+    }
+    .route-tag {
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+    .route-tag.bridge {
+      background: rgba(22, 163, 74, 0.2);
+      color: #4ade80;
+    }
+    .route-tag.direct {
+      background: rgba(100, 116, 139, 0.24);
+      color: #cbd5e1;
+    }
+    .route-tag.conflict {
+      background: rgba(217, 119, 6, 0.24);
+      color: #fbbf24;
+    }
+    .route-tag.system {
+      background: rgba(71, 85, 105, 0.25);
+      color: #94a3b8;
+    }
+    .feedback {
+      display: none;
+      padding: 6px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      line-height: 1.35;
+      margin-bottom: 8px;
+      border: 1px solid transparent;
+    }
+    .feedback.visible {
+      display: block;
+    }
+    .feedback.ok {
+      background: rgba(22, 163, 74, 0.14);
+      color: #86efac;
+      border-color: rgba(74, 222, 128, 0.3);
+    }
+    .feedback.warn {
+      background: rgba(217, 119, 6, 0.16);
+      color: #fde68a;
+      border-color: rgba(251, 191, 36, 0.3);
+    }
+    .feedback.err {
+      background: rgba(220, 38, 38, 0.14);
+      color: #fca5a5;
+      border-color: rgba(248, 113, 113, 0.3);
+    }
+    .feedback.neutral {
+      background: rgba(100, 116, 139, 0.2);
+      color: #cbd5e1;
+      border-color: rgba(148, 163, 184, 0.28);
     }
     button {
       width: 100%;
-      padding: 8px;
+      padding: 8px 10px;
       border: 0;
       border-radius: 6px;
       background: #2563eb;
       color: #ffffff;
+      font-size: 12px;
       font-weight: 600;
       cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background 0.15s ease, opacity 0.15s ease;
+    }
+    button:hover:not(:disabled) {
+      background: #1d4ed8;
     }
     button.secondary {
       margin-top: 6px;
       background: #334155;
     }
+    button.secondary:hover:not(:disabled) {
+      background: #475569;
+    }
+    button:disabled {
+      opacity: 0.65;
+      cursor: not-allowed;
+    }
+    button:focus-visible {
+      outline: 2px solid #93c5fd;
+      outline-offset: 2px;
+    }
+    .spinner {
+      display: none;
+      width: 12px;
+      height: 12px;
+      border: 2px solid rgba(255, 255, 255, 0.3);
+      border-top-color: #ffffff;
+      border-radius: 50%;
+      animation: spin 0.7s linear infinite;
+    }
+    button.is-loading .spinner {
+      display: inline-block;
+    }
+    @keyframes spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+    @keyframes pulse {
+      0%, 100% {
+        opacity: 1;
+      }
+      50% {
+        opacity: 0.35;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .spinner,
+      .pill.checking .dot {
+        animation: none;
+      }
+    }
   </style>
 </head>
 <body>
-  <h1>AgentAIProxy</h1>
-  <div id="status" class="status">Checking proxy status...</div>
-  <button id="toggleBtn" type="button">Toggle Selective Proxy</button>
-  <button id="refreshBtn" class="secondary" type="button">Re-check Bridge</button>
+  <div class="header">
+    <h1>AgentAIProxy</h1>
+    <span id="statusPill" class="pill checking">
+      <span class="dot" aria-hidden="true"></span>
+      <span id="statusText">Проверка...</span>
+    </span>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <span class="label">Мост</span>
+      <span id="bridgeVal" class="val muted">127.0.0.1:18080</span>
+    </div>
+    <div class="row">
+      <span class="label">Режим</span>
+      <span id="modeVal" class="val muted">Проверка...</span>
+    </div>
+    <div class="row">
+      <span class="label">Вкладка</span>
+      <span class="tab-val">
+        <span id="tabHost" class="tab-host">—</span>
+        <span id="tabRoute" class="route-tag system">...</span>
+      </span>
+    </div>
+    <div class="row">
+      <span class="label">Проверка</span>
+      <span id="checkedVal" class="val muted">Ещё не проверялось</span>
+    </div>
+  </div>
+
+  <div id="feedback" class="feedback" role="status"></div>
+
+  <button id="toggleBtn" type="button">Поставить на паузу</button>
+  <button id="refreshBtn" class="secondary" type="button">
+    <span class="spinner" aria-hidden="true"></span>
+    <span id="refreshLabel">Перепроверить мост</span>
+  </button>
+
   <script src="popup.js"></script>
 </body>
 </html>

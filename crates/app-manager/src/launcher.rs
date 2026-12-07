@@ -88,13 +88,24 @@ pub fn build_launch_spec(
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
 
     let (program, args) = if is_batch {
-        let comspec = std::env::var_os("ComSpec")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
-        let mut cmd_args = vec!["/c".to_string(), exe.to_string_lossy().into_owned()];
-        cmd_args.extend(target_args);
-        (comspec, cmd_args)
+        if let Some((node_exe, script_path)) = resolve_npm_cmd_to_node(exe) {
+            let mut node_args = Vec::with_capacity(1 + target_args.len());
+            node_args.push(script_path.to_string_lossy().into_owned());
+            node_args.extend(target_args);
+            (node_exe, node_args)
+        } else {
+            validate_cmd_arg(&exe.to_string_lossy(), "batch executable path")?;
+            for arg in &target_args {
+                validate_cmd_arg(arg, "batch CLI argument")?;
+            }
+            let comspec = std::env::var_os("ComSpec")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+            let mut cmd_args = vec!["/c".to_string(), exe.to_string_lossy().into_owned()];
+            cmd_args.extend(target_args);
+            (comspec, cmd_args)
+        }
     } else {
         (exe.clone(), target_args)
     };
@@ -114,23 +125,106 @@ pub fn build_launch_spec(
     })
 }
 
+fn has_unsafe_cmd_chars(value: &str) -> bool {
+    value.chars().any(|c| {
+        matches!(
+            c,
+            '\r' | '\n' | '\0' | '"' | '%' | '!' | '&' | '|' | '<' | '>' | '^'
+        )
+    })
+}
+
+fn validate_cmd_arg(value: &str, label: &str) -> Result<()> {
+    if has_unsafe_cmd_chars(value) {
+        return Err(AppManagerError::InvalidInput(format!(
+            "{label} contains disallowed cmd.exe shell metacharacters or control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn sanitize_cmd_token(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\r' | '\n' | '\0' | '"' | '%' | '!' | '&' | '|' | '<' | '>' | '^'
+            )
+        })
+        .collect()
+}
+
+fn find_exe_in_path(exe_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(exe_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Resolves standard npm-generated `.cmd` shims (`"%dp0%\node_modules\...\cli.js"`) to
+/// `(node.exe, script_path)` so they can be executed directly without `cmd.exe`.
+fn resolve_npm_cmd_to_node(exe: &Path) -> Option<(PathBuf, PathBuf)> {
+    let meta = std::fs::metadata(exe).ok()?;
+    if !meta.is_file() || meta.len() > 16 * 1024 {
+        return None;
+    }
+    let content = std::fs::read_to_string(exe).ok()?;
+    let parent = exe.parent()?;
+
+    let lower = content.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    let mut script_rel: Option<String> = None;
+    while let Some(pos) = lower[search_from..].find("dp0%\\") {
+        let after_marker = search_from + pos + "dp0%\\".len();
+        let rest = &content[after_marker..];
+        let end = rest.find(['"', '\r', '\n']).unwrap_or(rest.len());
+        let candidate = rest[..end].trim();
+        let cand_lower = candidate.to_ascii_lowercase();
+        if (cand_lower.ends_with(".js")
+            || cand_lower.ends_with(".cjs")
+            || cand_lower.ends_with(".mjs"))
+            && !candidate.contains("..")
+            && !candidate.contains('%')
+            && !candidate.chars().any(|c| c.is_control())
+        {
+            script_rel = Some(candidate.to_string());
+            break;
+        }
+        search_from = after_marker;
+    }
+
+    let script_path = parent.join(script_rel?);
+    if !script_path.is_file() {
+        return None;
+    }
+    let local_node = parent.join("node.exe");
+    let node_exe = if local_node.is_file() {
+        local_node
+    } else {
+        find_exe_in_path("node.exe")?
+    };
+    Some((node_exe, script_path))
+}
+
 /// Builds a quoted `cmd.exe /d /k` command string (`"call \"<exe>\" ..."`) so spaces
 /// in paths/args work and the console window stays open if an interactive CLI errors out.
 pub fn build_interactive_cli_console_command(exe: &Path, extra_args: &[String]) -> String {
-    let mut inner = format!("call \"{}\"", exe.to_string_lossy());
+    let clean_exe = sanitize_cmd_token(&exe.to_string_lossy());
+    let mut inner = format!("call \"{clean_exe}\"");
     for arg in extra_args {
+        let clean = sanitize_cmd_token(arg);
         inner.push(' ');
-        if arg.is_empty()
-            || arg
-                .chars()
-                .any(|c| c.is_whitespace() || matches!(c, '"' | '&' | '|' | '<' | '>' | '^'))
-        {
-            let escaped = arg.replace('"', "\\\"");
+        if clean.is_empty() || clean.chars().any(char::is_whitespace) {
             inner.push('"');
-            inner.push_str(&escaped);
+            inner.push_str(&clean);
             inner.push('"');
         } else {
-            inner.push_str(arg);
+            inner.push_str(&clean);
         }
     }
     format!("\"{inner}\"")
@@ -158,6 +252,10 @@ pub fn launch_with_options(
         let exe = app.exe_path.as_ref().ok_or_else(|| {
             AppManagerError::InvalidInput(format!("app `{}` has no executable path", app.id))
         })?;
+        validate_cmd_arg(&exe.to_string_lossy(), "CLI executable path")?;
+        for arg in extra_args {
+            validate_cmd_arg(arg, "CLI argument")?;
+        }
         let comspec = std::env::var_os("ComSpec")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)

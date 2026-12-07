@@ -874,3 +874,52 @@ fn hex_sha256(bytes: &[u8]) -> String {
     }
     out
 }
+
+#[tokio::test]
+async fn updater_ignores_non_zip_assets_and_prefers_windows_zip() {
+    let only_msi_json = serde_json::json!({
+        "tag_name": "v9.9.9",
+        "prerelease": false,
+        "draft": false,
+        "html_url": "https://github.com/br1ckzzz/AgentAIProxy/releases/tag/v9.9.9",
+        "assets": [
+            {
+                "name": "AgentAIProxy-v9.9.9-setup.msi",
+                "browser_download_url": "https://github.com/br1ckzzz/AgentAIProxy/releases/download/v9.9.9/setup.msi",
+                "url": "https://api.github.com/repos/br1ckzzz/AgentAIProxy/releases/assets/1"
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": "https://github.com/br1ckzzz/AgentAIProxy/releases/download/v9.9.9/SHA256SUMS.txt",
+                "url": "https://api.github.com/repos/br1ckzzz/AgentAIProxy/releases/assets/2"
+            }
+        ]
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let body = only_msi_json.to_string();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let status = updater::check_github_release_with_base(
+        &format!("http://{addr}"),
+        "br1ckzzz/AgentAIProxy",
+        "0.5.0",
+        false,
+        None,
+    )
+    .await;
+    assert!(status.update_available);
+    assert!(status.asset_url.is_none());
+    assert!(status.asset_name.is_none());
+}

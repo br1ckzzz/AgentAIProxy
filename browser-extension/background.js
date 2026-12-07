@@ -18,7 +18,25 @@ function activeConfig() {
   return DEFAULT_CONFIG;
 }
 
-async function isBridgeReachable(port) {
+function extractPacRuleArray(pacText, varName) {
+  if (typeof pacText !== "string" || !pacText) {
+    return [];
+  }
+  const re = new RegExp("^var\\s+" + varName + "\\s*=\\s*(\\[.*\\]);\\s*$", "m");
+  const match = pacText.match(re);
+  if (!match) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(match[1]);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (_err) {
+    return [];
+  }
+}
+
+async function probeSinglePort(port) {
+  const startedAt = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 1500);
   try {
@@ -27,52 +45,218 @@ async function isBridgeReachable(port) {
       cache: "no-store",
       signal: controller.signal
     });
-    return resp.ok;
-  } catch (_err) {
-    return false;
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    if (!resp.ok) {
+      return {
+        reachable: false,
+        port,
+        latencyMs,
+        pacText: null,
+        error: `HTTP ${resp.status}`
+      };
+    }
+    const pacText = await resp.text();
+    if (!pacText.includes("FindProxyForURL")) {
+      return {
+        reachable: false,
+        port,
+        latencyMs,
+        pacText: null,
+        error: "Некорректный ответ /proxy.pac"
+      };
+    }
+    return {
+      reachable: true,
+      port,
+      latencyMs,
+      pacText,
+      error: null
+    };
+  } catch (err) {
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    const isAbort = err && err.name === "AbortError";
+    return {
+      reachable: false,
+      port,
+      latencyMs,
+      pacText: null,
+      error: isAbort ? "Таймаут (1.5 с)" : "Мост не запущен"
+    };
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function applyProxyState() {
-  const cfg = activeConfig();
-  const stored = await chrome.storage.local.get({ enabled: true });
-  if (!stored.enabled) {
-    await chrome.proxy.settings.set({
-      value: { mode: "direct" },
-      scope: "regular"
-    });
-    await chrome.storage.local.set({
-      status: "disabled",
-      bridgePort: cfg.bridgePort
-    });
-    return;
+async function probeBridge(preferredPort) {
+  const primary = await probeSinglePort(preferredPort);
+  if (primary.reachable) {
+    return primary;
   }
 
-  const reachable = await isBridgeReachable(cfg.bridgePort);
-  if (reachable) {
+  const fallbackPorts = [];
+  for (let offset = 1; offset <= 9; offset += 1) {
+    const candidate = preferredPort + offset;
+    if (candidate >= 1 && candidate <= 65535) {
+      fallbackPorts.push(candidate);
+    }
+  }
+  if (fallbackPorts.length === 0) {
+    return primary;
+  }
+
+  const results = await Promise.all(fallbackPorts.map((port) => probeSinglePort(port)));
+  const reachableFallback = results.find((res) => res.reachable);
+  return reachableFallback || primary;
+}
+
+async function updateBadge(status, port) {
+  if (!chrome.action) {
+    return;
+  }
+  const badgeMap = {
+    pac_active: {
+      text: "ON",
+      color: "#16a34a",
+      title: `AgentAIProxy — Мост активен (127.0.0.1:${port})`
+    },
+    proxy_conflict: {
+      text: "!",
+      color: "#d97706",
+      title: "AgentAIProxy — Конфликт прокси с другим расширением"
+    },
+    direct_fallback: {
+      text: "OFF",
+      color: "#dc2626",
+      title: "AgentAIProxy — Мост недоступен (напрямую)"
+    },
+    disabled: {
+      text: "||",
+      color: "#64748b",
+      title: "AgentAIProxy — Пауза (напрямую)"
+    },
+    checking: {
+      text: "...",
+      color: "#2563eb",
+      title: "AgentAIProxy — Проверка моста..."
+    }
+  };
+  const cfg = badgeMap[status] || badgeMap.direct_fallback;
+  await chrome.action.setBadgeText({ text: cfg.text });
+  await chrome.action.setBadgeBackgroundColor({ color: cfg.color });
+  if (typeof chrome.action.setBadgeTextColor === "function") {
+    await chrome.action.setBadgeTextColor({ color: "#ffffff" });
+  }
+  await chrome.action.setTitle({ title: cfg.title });
+}
+
+let applyQueue = Promise.resolve();
+let stateVersion = 0;
+
+function applyProxyState() {
+  const targetVersion = stateVersion;
+  const run = applyQueue.then(() => applyProxyStateInner(targetVersion));
+  applyQueue = run.catch(() => {});
+  return run;
+}
+
+async function applyPausedState(cfg) {
+  await chrome.proxy.settings.set({
+    value: { mode: "direct" },
+    scope: "regular"
+  });
+  const nextState = {
+    enabled: false,
+    status: "disabled",
+    bridgePort: cfg.bridgePort,
+    bridgeReachable: null,
+    latencyMs: null,
+    lastCheckedAt: Date.now(),
+    proxyRuleCount: 0,
+    pacSource: "none",
+    levelOfControl: "controlled_by_this_extension",
+    error: null,
+    activePacRules: { direct: [], updater: [], proxy: [] }
+  };
+  await updateBadge("disabled", cfg.bridgePort);
+  await chrome.storage.local.set(nextState);
+  return nextState;
+}
+
+async function applyProxyStateInner(expectedVersion) {
+  const cfg = activeConfig();
+  const stored = await chrome.storage.local.get({ enabled: true });
+
+  if (!stored.enabled) {
+    return applyPausedState(cfg);
+  }
+
+  await updateBadge("checking", cfg.bridgePort);
+  const probe = await probeBridge(cfg.bridgePort);
+
+  const latest = await chrome.storage.local.get({ enabled: true });
+  if (!latest.enabled) {
+    return applyPausedState(cfg);
+  }
+  if (stateVersion !== expectedVersion) {
+    return latest;
+  }
+
+  const effectivePac = probe.pacText || cfg.pacScript;
+  const pacSource = probe.pacText ? "live" : "bundled";
+  const activePacRules = {
+    direct: extractPacRuleArray(effectivePac, "_DIRECT_RULES"),
+    updater: extractPacRuleArray(effectivePac, "_UPDATER_RULES"),
+    proxy: extractPacRuleArray(effectivePac, "_PROXY_RULES")
+  };
+  const proxyRuleCount = activePacRules.proxy.length + activePacRules.updater.length;
+
+  let status;
+  let error = probe.error;
+  let levelOfControl = null;
+
+  if (probe.reachable) {
     await chrome.proxy.settings.set({
       value: {
         mode: "pac_script",
-        pacScript: { data: cfg.pacScript }
+        pacScript: { data: effectivePac }
       },
       scope: "regular"
     });
-    await chrome.storage.local.set({
-      status: "pac_active",
-      bridgePort: cfg.bridgePort
-    });
+    const proxyInfo = await chrome.proxy.settings.get({ incognito: false });
+    levelOfControl = proxyInfo ? proxyInfo.levelOfControl : null;
+    if (levelOfControl && levelOfControl !== "controlled_by_this_extension") {
+      status = "proxy_conflict";
+      error = "Прокси перехвачен другим расширением или политикой";
+    } else {
+      status = "pac_active";
+      error = null;
+    }
   } else {
     await chrome.proxy.settings.set({
       value: { mode: "direct" },
       scope: "regular"
     });
-    await chrome.storage.local.set({
-      status: "direct_fallback",
-      bridgePort: cfg.bridgePort
-    });
+    status = "direct_fallback";
   }
+
+  const resolvedPort = probe.port || cfg.bridgePort;
+  const nextState = {
+    enabled: true,
+    status,
+    bridgePort: resolvedPort,
+    bridgeReachable: probe.reachable,
+    latencyMs: probe.latencyMs,
+    lastCheckedAt: Date.now(),
+    proxyRuleCount,
+    pacSource,
+    levelOfControl,
+    error,
+    activePacRules
+  };
+
+  await updateBadge(status, resolvedPort);
+  await chrome.storage.local.set(nextState);
+  return nextState;
 }
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -93,13 +277,18 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg && msg.type === "refresh") {
-    applyProxyState().then(() => sendResponse({ ok: true }));
+    applyProxyState()
+      .then((state) => sendResponse({ ok: true, state }))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;
   }
   if (msg && msg.type === "toggle") {
-    chrome.storage.local.set({ enabled: Boolean(msg.enabled) }).then(() => {
-      applyProxyState().then(() => sendResponse({ ok: true }));
-    });
+    stateVersion += 1;
+    chrome.storage.local
+      .set({ enabled: Boolean(msg.enabled) })
+      .then(() => applyProxyState())
+      .then((state) => sendResponse({ ok: true, state }))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;
   }
   return false;

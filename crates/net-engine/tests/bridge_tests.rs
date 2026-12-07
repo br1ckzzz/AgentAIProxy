@@ -1063,3 +1063,91 @@ async fn antigravity_preflight_probe_via_proxy_verifies_reachable_and_error_stat
 
     bridge.shutdown();
 }
+
+#[tokio::test]
+async fn bridge_rejects_self_loop_connect_and_plain_http() {
+    let routing = Arc::new(RwLock::new(RoutingConfig::default()));
+    let bridge = LocalProxyBridge::start(
+        0,
+        None,
+        UpstreamTarget::Direct,
+        routing,
+        DpiStrategy::Off,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let port = bridge.bound_port();
+
+    let mut conn1 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let req_connect =
+        format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    conn1.write_all(req_connect.as_bytes()).await.unwrap();
+    let mut buf1 = vec![0u8; 256];
+    let n1 = conn1.read(&mut buf1).await.unwrap();
+    let resp1 = String::from_utf8_lossy(&buf1[..n1]);
+    assert!(resp1.starts_with("HTTP/1.1 400"), "got: {resp1}");
+
+    let mut conn2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let req_http =
+        format!("GET http://localhost:{port}/proxy.pac HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n");
+    conn2.write_all(req_http.as_bytes()).await.unwrap();
+    let mut buf2 = vec![0u8; 256];
+    let n2 = conn2.read(&mut buf2).await.unwrap();
+    let resp2 = String::from_utf8_lossy(&buf2[..n2]);
+    assert!(resp2.starts_with("HTTP/1.1 400"), "got: {resp2}");
+
+    bridge.shutdown();
+}
+
+#[tokio::test]
+async fn bridge_fails_closed_when_smart_dns_fails() {
+    struct FailingLookup;
+    impl AsyncDomainLookup for FailingLookup {
+        fn resolve<'a>(
+            &'a self,
+            host: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = agent_ai_proxy_net_engine::Result<Vec<IpAddr>>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let h = host.to_string();
+            Box::pin(async move {
+                Err(NetError::InvalidTarget(format!(
+                    "smart dns offline for {h}"
+                )))
+            })
+        }
+    }
+
+    let cfg = RoutingConfig {
+        smart_dns_domains: vec![DomainRule::exact("smart.fail.test")],
+        ..Default::default()
+    };
+    let bridge = LocalProxyBridge::start(
+        0,
+        None,
+        UpstreamTarget::Direct,
+        Arc::new(RwLock::new(cfg)),
+        DpiStrategy::Off,
+        Some(Arc::new(FailingLookup)),
+        None,
+    )
+    .await
+    .unwrap();
+    let port = bridge.bound_port();
+
+    let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    conn.write_all(b"CONNECT smart.fail.test:443 HTTP/1.1\r\nHost: smart.fail.test:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = String::new();
+    conn.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 502"), "got: {resp}");
+
+    bridge.shutdown();
+}

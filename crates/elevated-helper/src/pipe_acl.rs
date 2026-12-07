@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::os::windows::io::RawHandle;
 use std::path::Path;
 use std::ptr::null_mut;
 
@@ -14,9 +15,10 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
     TOKEN_USER, TokenElevation, TokenUser,
 };
+use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, INFINITE, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE,
-    WaitForSingleObject,
+    GetCurrentProcess, INFINITE, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -382,6 +384,81 @@ fn wide_ptr_to_string(ptr: *const u16) -> Result<String> {
     Err(HelperError::InvalidInput(
         "SID string exceeded maximum expected length".into(),
     ))
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn verify_pipe_server_elevated_or_self(raw_pipe: RawHandle) -> Result<()> {
+    let pipe_handle = raw_pipe as HANDLE;
+    if pipe_handle.is_null() {
+        return Err(HelperError::Ipc("named pipe handle is null".into()));
+    }
+
+    let mut server_pid: u32 = 0;
+    // SAFETY: `pipe_handle` is a live connected named pipe handle and `server_pid` is writable.
+    let ok = unsafe { GetNamedPipeServerProcessId(pipe_handle, &raw mut server_pid) };
+    if ok == 0 {
+        // SAFETY: Reads thread last Win32 error immediately after failure.
+        let code = unsafe { GetLastError() };
+        return Err(HelperError::Win32 {
+            op: "GetNamedPipeServerProcessId",
+            code,
+        });
+    }
+    if server_pid == 0 {
+        return Err(HelperError::Ipc("named pipe server PID is zero".into()));
+    }
+    if server_pid == std::process::id() {
+        return Ok(());
+    }
+
+    // SAFETY: Process handle is wrapped immediately in `HandleGuard` for deterministic close.
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, server_pid) };
+    if proc_handle.is_null() {
+        let code = unsafe { GetLastError() };
+        return Err(HelperError::Ipc(format!(
+            "refusing untrusted named pipe server PID {server_pid} (OpenProcess error {code})"
+        )));
+    }
+    let _proc_guard = HandleGuard(proc_handle);
+
+    let mut token: HANDLE = null_mut();
+    // SAFETY: `proc_handle` is valid and `token` receives an owned token handle.
+    let ok = unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &raw mut token) };
+    if ok == 0 || token.is_null() {
+        let code = unsafe { GetLastError() };
+        return Err(HelperError::Win32 {
+            op: "OpenProcessToken",
+            code,
+        });
+    }
+    let _token_guard = HandleGuard(token);
+
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut returned: u32 = 0;
+    // SAFETY: `token` is valid for `TOKEN_QUERY`; `elevation` matches `size_of::<TOKEN_ELEVATION>()`.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&raw mut elevation).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &raw mut returned,
+        )
+    };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        return Err(HelperError::Win32 {
+            op: "GetTokenInformation(TokenElevation)",
+            code,
+        });
+    }
+
+    if elevation.TokenIsElevated == 0 {
+        return Err(HelperError::Ipc(format!(
+            "refusing non-elevated named pipe server PID {server_pid}"
+        )));
+    }
+    Ok(())
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {

@@ -1036,3 +1036,34 @@ async fn update_app_paths_persists_overrides_and_resets_cleanly() {
     .await
     .expect("test timed out");
 }
+
+#[tokio::test]
+async fn shutdown_resets_pac_proxy_env_wintun_and_nrpt_flags() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        assert!(coord.toggle_windows_pac(true).await.unwrap());
+        assert!(coord.toggle_windows_proxy_env(true).await.unwrap());
+        assert!(coord.toggle_split_wintun(true).await.unwrap());
+        assert!(coord.toggle_system_nrpt(true).await.unwrap());
+
+        let active = coord.route_state_snapshot();
+        assert!(active.windows_pac_enabled);
+        assert!(active.windows_proxy_env_enabled);
+        assert!(active.split_wintun_enabled);
+        assert!(active.system_nrpt_enabled);
+
+        coord.shutdown().await;
+
+        let after = coord.route_state_snapshot();
+        assert!(!after.windows_pac_enabled);
+        assert!(!after.windows_proxy_env_enabled);
+        assert!(!after.split_wintun_enabled);
+        assert!(!after.system_nrpt_enabled);
+    })
+    .await
+    .expect("test timed out");
+}

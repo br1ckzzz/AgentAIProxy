@@ -18,8 +18,10 @@ jobs:
       - name: Verify tag matches tauri.conf.json version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
         run: |
-          $tagVer = "${{ github.ref_name }}".TrimStart('v')
+          $tagVer = "$env:TAG_NAME".TrimStart('v')
           $confVer = (Get-Content -LiteralPath crates/desktop/tauri.conf.json -Raw | ConvertFrom-Json).version
           if ($tagVer -ne $confVer) {
             throw "Tag version ($tagVer) does not match crates/desktop/tauri.conf.json ($confVer)"

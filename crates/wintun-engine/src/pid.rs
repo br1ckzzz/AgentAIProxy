@@ -1,12 +1,12 @@
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 use std::net::Ipv4Addr;
+use std::os::windows::io::{AsRawSocket, BorrowedSocket};
 use std::path::Path;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetBestInterface, GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
-    TCP_TABLE_OWNER_PID_ALL,
+    GetBestInterface, GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
 };
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, IP_UNICAST_IF, IPPROTO_IP, SOCKET, setsockopt,
@@ -40,7 +40,7 @@ pub fn resolve_tcp_v4_owner_exe(
 /// using `GetBestInterface` + `setsockopt(IPPROTO_IP, IP_UNICAST_IF)` so bypass traffic never
 /// loops back through the Wintun adapter.
 pub fn bind_ipv4_socket_to_physical_nic(
-    raw_socket: u64,
+    socket: BorrowedSocket<'_>,
     remote_ip: Ipv4Addr,
     exclude_if_index: Option<u32>,
 ) -> Result<()> {
@@ -52,7 +52,7 @@ pub fn bind_ipv4_socket_to_physical_nic(
     if if_index == 0 || Some(if_index) == exclude_if_index {
         return Ok(());
     }
-    set_ipv4_unicast_if(raw_socket, if_index)
+    set_ipv4_unicast_if(socket, if_index)
 }
 
 #[allow(unsafe_code)]
@@ -81,8 +81,10 @@ fn find_tcp_v4_owner_pid(
     let mut fallback_pid: Option<u32> = None;
 
     for _ in 0..4 {
-        let cap_bytes =
-            (size as usize).clamp(size_of::<MIB_TCPTABLE_OWNER_PID>(), MAX_TCP_TABLE_BYTES);
+        let cap_bytes = (size as usize).clamp(
+            size_of::<u32>() + size_of::<MIB_TCPROW_OWNER_PID>(),
+            MAX_TCP_TABLE_BYTES,
+        );
         let word_len = cap_bytes.div_ceil(size_of::<u64>());
         let mut buf: Vec<u64> = vec![0; word_len];
         let mut actual_size = u32::try_from(buf.len() * size_of::<u64>()).ok()?;
@@ -116,14 +118,30 @@ fn find_tcp_v4_owner_pid(
             return None;
         }
 
-        // SAFETY: `buf` holds a valid `MIB_TCPTABLE_OWNER_PID` header followed by `dwNumEntries` rows.
-        let table = unsafe { &*(buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>()) };
+        // Read `dwNumEntries` directly without constructing a wide `&MIB_TCPTABLE_OWNER_PID`
+        // reference that would assume a trailing row when `dwNumEntries == 0` or narrow provenance.
+        // SAFETY: `total_bytes >= size_of::<u32>()` and `buf` (`u64`-aligned) contains `dwNumEntries`.
+        let dw_num_entries = unsafe { buf.as_ptr().cast::<u32>().read() } as usize;
         let max_rows =
-            (total_bytes.saturating_sub(size_of::<u32>())) / size_of::<MIB_TCPROW_OWNER_PID>();
-        let count = (table.dwNumEntries as usize).min(max_rows);
-        let rows_ptr = (&raw const table.table).cast::<MIB_TCPROW_OWNER_PID>();
+            (total_bytes.saturating_sub(header_size)) / size_of::<MIB_TCPROW_OWNER_PID>();
+        let count = dw_num_entries.min(max_rows);
+        if count == 0 {
+            return None;
+        }
 
-        // SAFETY: `count <= max_rows`, so every `rows_ptr.add(i)` lies strictly inside `buf`.
+        const { assert!(align_of::<MIB_TCPROW_OWNER_PID>() <= size_of::<u32>()) };
+        // SAFETY: `header_size + count * size_of::<MIB_TCPROW_OWNER_PID>() <= total_bytes <= buf bytes`.
+        let rows_ptr = unsafe {
+            buf.as_ptr()
+                .cast::<u8>()
+                .add(header_size)
+                .cast::<MIB_TCPROW_OWNER_PID>()
+        };
+        if !rows_ptr.is_aligned() {
+            return None;
+        }
+
+        // SAFETY: `rows_ptr` is properly aligned and `count` rows lie strictly within `buf`.
         let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
 
         for row in rows {
@@ -194,19 +212,12 @@ fn get_best_interface_v4(dest_ip: Ipv4Addr) -> Result<u32> {
 }
 
 #[allow(unsafe_code)]
-fn set_ipv4_unicast_if(raw_socket: u64, if_index: u32) -> Result<()> {
+fn set_ipv4_unicast_if(socket: BorrowedSocket<'_>, if_index: u32) -> Result<()> {
     // Windows `IP_UNICAST_IF` expects the IPv4 interface index in network byte order (`htonl`).
     let if_be = if_index.to_be_bytes();
-    // SAFETY: `raw_socket` is an active WinSock IPv4 `SOCKET` and `if_be` is a 4-byte stack buffer.
-    let rc = unsafe {
-        setsockopt(
-            raw_socket as SOCKET,
-            IPPROTO_IP,
-            IP_UNICAST_IF,
-            if_be.as_ptr(),
-            4,
-        )
-    };
+    let raw_socket = socket.as_raw_socket() as SOCKET;
+    // SAFETY: `socket` is a borrowed live WinSock `SOCKET` and `if_be` is a 4-byte stack buffer.
+    let rc = unsafe { setsockopt(raw_socket, IPPROTO_IP, IP_UNICAST_IF, if_be.as_ptr(), 4) };
     if rc != 0 {
         return Err(WintunError::Route(format!(
             "setsockopt(IP_UNICAST_IF={if_index}) failed with status {rc}"

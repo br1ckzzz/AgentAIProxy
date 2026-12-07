@@ -19,14 +19,14 @@
   --surface-elevated: #1c2435;
   --surface-hover: #222c40;
   --border: #263147;
-  --border-strong: #354463;
+  --border-strong: #4e6082;
 
   --text: #eef2fb;
   --text-secondary: #b5c0d4;
   --muted: #7f8da6;
 
-  --accent: #4c8dff;
-  --accent-hover: #367af5;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
   --accent-soft: rgba(76, 141, 255, 0.16);
 
   --success: #2ecc71;
@@ -48,22 +48,22 @@
   --surface-elevated: #f8fafd;
   --surface-hover: #eef3fb;
   --border: #d5deec;
-  --border-strong: #b8c6dc;
+  --border-strong: #7b8ba8;
 
   --text: #141c2c;
   --text-secondary: #394863;
-  --muted: #657592;
+  --muted: #4e5d78;
 
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
-  --accent-soft: rgba(37, 99, 235, 0.12);
+  --accent: #1d4ed8;
+  --accent-hover: #1e40af;
+  --accent-soft: rgba(29, 78, 216, 0.12);
 
-  --success: #15803d;
-  --success-soft: rgba(21, 128, 61, 0.12);
-  --warn: #b45309;
-  --warn-soft: rgba(180, 83, 9, 0.14);
-  --danger: #dc2626;
-  --danger-soft: rgba(220, 38, 38, 0.12);
+  --success: #166534;
+  --success-soft: rgba(22, 101, 52, 0.12);
+  --warn: #9a3412;
+  --warn-soft: rgba(154, 52, 18, 0.14);
+  --danger: #b91c1c;
+  --danger-soft: rgba(185, 28, 28, 0.12);
 
   --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.06);
   --shadow-lg: 0 18px 44px rgba(15, 23, 42, 0.14);
@@ -705,8 +705,8 @@ textarea:focus-visible,
 /* Toggle pill */
 .toggle {
   position: relative;
-  width: 40px;
-  height: 22px;
+  width: 44px;
+  height: 24px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-strong);
   background: var(--bg-subtle);
@@ -721,8 +721,8 @@ textarea:focus-visible,
   position: absolute;
   top: 2px;
   left: 2px;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
   background: var(--muted);
   transition: transform 0.16s ease, background 0.16s ease;
@@ -734,7 +734,7 @@ textarea:focus-visible,
 }
 
 .toggle.on::after {
-  transform: translateX(18px);
+  transform: translateX(20px);
   background: #ffffff;
 }
 
@@ -1245,4 +1245,15 @@ textarea:focus-visible,
 
 .input-with-btn > .input {
   flex: 1 1 auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

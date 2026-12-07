@@ -1,5 +1,6 @@
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -57,10 +58,24 @@ pub fn verify_and_stage_elevated(
         )));
     }
 
+    if let Some(parent) = dest_dir.parent()
+        && parent
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("AgentAIProxy"))
+    {
+        std::fs::create_dir_all(parent)?;
+        reject_reparse_point(parent)?;
+        ensure_admin_write_acl_if_elevated(parent)?;
+    }
+
     std::fs::create_dir_all(dest_dir)?;
+    reject_reparse_point(dest_dir)?;
     ensure_admin_write_acl_if_elevated(dest_dir)?;
 
     let dest_path = dest_dir.join(artifact.file_name);
+    if dest_path.exists() {
+        reject_reparse_point(&dest_path)?;
+    }
     if dest_path.is_file() && verify_file_sha256(&dest_path, artifact.sha256).unwrap_or(false) {
         ensure_admin_write_acl_if_elevated(&dest_path)?;
         return Ok(dest_path);
@@ -68,6 +83,7 @@ pub fn verify_and_stage_elevated(
 
     let bytes = std::fs::read(source_path)?;
     write_atomic_in_dir(&dest_path, &bytes)?;
+    reject_reparse_point(&dest_path)?;
     ensure_admin_write_acl_if_elevated(&dest_path)?;
 
     if !verify_file_sha256(&dest_path, artifact.sha256)? {
@@ -119,7 +135,22 @@ fn find_elevated_artifact_by_kind(kind: SidecarKind) -> Result<&'static PinnedAr
     }
 }
 
+fn reject_reparse_point(path: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(HelperError::Verification(format!(
+            "refusing symlink/junction reparse point at `{}`",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn verify_staged_artifact(artifact: &PinnedArtifact, staged_dir: &Path) -> Result<PathBuf> {
+    if staged_dir.exists() {
+        reject_reparse_point(staged_dir)?;
+    }
     let path = staged_dir.join(artifact.file_name);
     if !path.is_file() {
         return Err(HelperError::Verification(format!(
@@ -128,6 +159,7 @@ fn verify_staged_artifact(artifact: &PinnedArtifact, staged_dir: &Path) -> Resul
             path.display()
         )));
     }
+    reject_reparse_point(&path)?;
     if !verify_file_sha256(&path, artifact.sha256)? {
         return Err(HelperError::Verification(format!(
             "staged elevated binary `{}` failed SHA-256 verification (expected {})",

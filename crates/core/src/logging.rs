@@ -17,7 +17,11 @@ use tracing_subscriber::layer::Context;
 static NEXT_LOG_ID: AtomicU64 = AtomicU64::new(1);
 
 static RE_URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@]+)@")
+    Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/]+)@")
+        .unwrap_or_else(|e| unreachable!("valid static regex: {e}"))
+});
+static RE_SS_BARE_URI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bss://([A-Za-z0-9+/=_-]{8,})(\s|#|\?|$)")
         .unwrap_or_else(|e| unreachable!("valid static regex: {e}"))
 });
 static RE_VMESS_URI: LazyLock<Regex> = LazyLock::new(|| {
@@ -29,7 +33,7 @@ static RE_UUID: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap_or_else(|e| unreachable!("valid static regex: {e}"))
 });
 static RE_SENSITIVE_KV: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(pbk|sid|spx|password|pass|token|secret|auth|api_key|apikey)=([^\s&;"']+)"#)
+    Regex::new(r#"(?i)(^|[?&;\s,"'])(pbk|sid|spx|password|pass|token|access_token|refresh_token|auth_token|id_token|secret|client_secret|auth|api_key|apikey)=([^\s&;"']+)"#)
         .unwrap_or_else(|e| unreachable!("valid static regex: {e}"))
 });
 static RE_AUTH_HEADER: LazyLock<Regex> = LazyLock::new(|| {
@@ -46,8 +50,9 @@ static RE_GITHUB_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 pub fn redact_secrets(input: &str) -> String {
     let s = RE_VMESS_URI.replace_all(input, "vmess://[REDACTED]");
     let s = RE_URL_USERINFO.replace_all(&s, "${1}[REDACTED]@");
+    let s = RE_SS_BARE_URI.replace_all(&s, "ss://[REDACTED]${2}");
     let s = RE_UUID.replace_all(&s, "[REDACTED_UUID]");
-    let s = RE_SENSITIVE_KV.replace_all(&s, "${1}=[REDACTED]");
+    let s = RE_SENSITIVE_KV.replace_all(&s, "${1}${2}=[REDACTED]");
     let s = RE_AUTH_HEADER.replace_all(&s, "${1}: [REDACTED]");
     RE_GITHUB_TOKEN
         .replace_all(&s, "[REDACTED_TOKEN]")

@@ -1,7 +1,13 @@
+use std::cell::Cell;
 use std::ffi::c_void;
+use std::fs::OpenOptions;
+use std::marker::PhantomData;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
+
+use agent_ai_proxy_core::verify_reader_sha256;
 
 use windows_sys::Win32::Foundation::{
     ERROR_NO_MORE_ITEMS, FreeLibrary, GetLastError, HMODULE, WAIT_OBJECT_0,
@@ -69,6 +75,13 @@ impl WintunLibrary {
     /// Rejects bare filenames (such as `"wintun.dll"`), relative paths, and missing files
     /// so Windows DLL search paths (`PATH`, `System32`, CWD) are never consulted.
     pub fn load(dll_path: &Path) -> Result<Arc<Self>> {
+        Self::load_verified(dll_path, None)
+    }
+
+    /// Rejects reparse points, opens `dll_path` with `FILE_SHARE_READ` only (blocking
+    /// concurrent write/delete replacements), optionally verifies SHA-256 on that open
+    /// handle, and calls `LoadLibraryExW` before releasing the share lock.
+    pub fn load_verified(dll_path: &Path, expected_sha256: Option<&str>) -> Result<Arc<Self>> {
         if dll_path.as_os_str().is_empty() {
             return Err(WintunError::InvalidConfig(
                 "wintun_dll path must not be empty".into(),
@@ -80,11 +93,40 @@ impl WintunLibrary {
                 dll_path.display()
             )));
         }
-        if !dll_path.is_file() {
+        let meta = std::fs::symlink_metadata(dll_path).map_err(|_| {
+            WintunError::Dll(format!("wintun.dll not found at `{}`", dll_path.display()))
+        })?;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_file() {
             return Err(WintunError::Dll(format!(
-                "wintun.dll not found at `{}`",
+                "refusing symlink/reparse or non-file wintun.dll at `{}`",
                 dll_path.display()
             )));
+        }
+
+        // Keep read-only share lock (`FILE_SHARE_READ = 1`) open through `LoadLibraryExW`
+        // so the file cannot be swapped or deleted between hash verification and load.
+        let mut locked_file = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dll_path)
+            .map_err(|e| {
+                WintunError::Dll(format!(
+                    "failed to open `{}` exclusively for verification: {e}",
+                    dll_path.display()
+                ))
+            })?;
+
+        if let Some(expected) = expected_sha256 {
+            let ok = verify_reader_sha256(&mut locked_file, expected).map_err(|e| {
+                WintunError::Dll(format!("failed to hash `{}`: {e}", dll_path.display()))
+            })?;
+            if !ok {
+                return Err(WintunError::Dll(format!(
+                    "wintun.dll SHA-256 verification failed at `{}`",
+                    dll_path.display()
+                )));
+            }
         }
 
         let wide = to_wide_null(&dll_path.as_os_str().to_string_lossy());
@@ -141,6 +183,7 @@ impl WintunAdapter {
         Ok(WintunSession {
             adapter: Arc::clone(self),
             handle: session,
+            _not_sync: PhantomData,
         })
     }
 }
@@ -152,19 +195,22 @@ impl Drop for WintunAdapter {
 }
 
 /// Owned Wintun packet ring session (`WINTUN_SESSION_HANDLE`).
+///
+/// `!Sync`: single-owner ring operations require `&mut self` to forbid concurrent unsynchronized access.
 pub struct WintunSession {
     adapter: Arc<WintunAdapter>,
     handle: usize,
+    _not_sync: PhantomData<Cell<()>>,
 }
 
 impl WintunSession {
     /// Non-blocking receive of one IP packet from the TUN ring.
-    pub fn receive_packet(&self) -> Result<Option<Vec<u8>>> {
+    pub fn receive_packet(&mut self) -> Result<Option<Vec<u8>>> {
         receive_packet_raw(&self.adapter.lib.api, self.handle)
     }
 
     /// Allocates and submits one IP packet into the TUN send ring.
-    pub fn send_packet(&self, pkt: &[u8]) -> Result<()> {
+    pub fn send_packet(&mut self, pkt: &[u8]) -> Result<()> {
         if pkt.is_empty() || pkt.len() > MAX_WINTUN_PACKET_BYTES {
             return Err(WintunError::Session(format!(
                 "invalid outbound packet length {}",

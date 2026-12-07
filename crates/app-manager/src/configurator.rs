@@ -246,6 +246,20 @@ pub fn setup_app_with_paths(
         }
     }
 
+    if report.modified_files.is_empty()
+        && report.created_shims.is_empty()
+        && report.modified_shortcuts.is_empty()
+        && existing_manifest.is_none()
+    {
+        let _ = std::fs::remove_dir(&app_backup_dir);
+        let msg = if app.is_msix {
+            "MSIX / Microsoft Store приложение нельзя настроить через файл конфигурации или ярлык (папка защищена Windows). Используйте кнопку «Запустить», системный Selective PAC или Split-Tunnel Wintun."
+        } else {
+            "Для приложения не найдено ни файла настроек, ни CLI-обёртки, ни ярлыка в меню «Пуск»/на рабочем столе. Укажите путь к файлу настроек или запускайте его через «Запустить»."
+        };
+        return Err(AppManagerError::InvalidInput(msg.to_string()));
+    }
+
     save_manifest(&app_backup_dir, &manifest)?;
     Ok(report)
 }
@@ -352,6 +366,8 @@ pub fn verify_and_repair_app(
                         Ok(map) => {
                             map.get("http.proxy").and_then(|v| v.as_str())
                                 == Some(expected_proxy.as_str())
+                                && map.get("http.proxySupport").and_then(|v| v.as_str())
+                                    == Some("override")
                         }
                         Err(_) => false,
                     },

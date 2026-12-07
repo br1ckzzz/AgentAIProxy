@@ -9,14 +9,14 @@
 | Компонент | Назначение |
 | --- | --- |
 | `crates/core` | Конфигурация, модель маршрутизации и доменов, DPAPI-хранилище секретов (`SecretStore`), редактор логов, манифест проверенных сайдкаров (`sidecars.rs`). |
-| `crates/net-engine` | Локальный HTTP/SOCKS5 bridge (`127.0.0.1:18080` / `10808`), генератор PAC, userspace DPI desync, автоподбор маршрута (Auto-Route), парсер VLESS/VMess/Trojan/SS URI и супервизор `xray.exe`, 3-этапный поиск публичных туннелей. |
+| `crates/net-engine` | Локальный HTTP/SOCKS5 bridge (`127.0.0.1:18080` / `18081`), генератор PAC, userspace DPI desync, автоподбор маршрута (Auto-Route), парсер VLESS/VMess/Trojan/SS URI и супервизор `xray.exe`, 3-этапный поиск публичных туннелей. |
 | `crates/dns-engine` | Унифицированный DoH/DoT/UDP DNS-резолвер, встроенный бенчмарк DNS, импорт `.mobileconfig`, управление Windows NRPT. |
 | `crates/wintun-engine` | Опциональный split-tunnel драйвер Wintun с Fake-IP подсетью `198.18.0.0/15` и per-process allowlist. |
 | `crates/elevated-helper` | Отдельный elevated-процесс (`agent-ai-elevated-helper.exe`) с аутентифицированным Named Pipe для операций, требующих прав администратора (Split-Tunnel Wintun, NRPT, очистка DNS-кэша). |
 | `crates/shim` | Легковесный лаунчер (`agent-ai-shim.exe`) для запуска IDE/CLI через локальный прокси и атомарного применения обновлений (`--apply-update`). |
 | `crates/app-manager` | Обратимая настройка приложений с SHA-256 бэкапами, экспорт PAC и браузерного расширения, аудит и диагностика, модуль офлайн-восстановления и клиент GitHub Releases. |
 | `crates/desktop` | Tauri v2 бэкенд (`AgentAIProxy.exe`), системный трей, единый координатор состояния и CLI-режим восстановления (`--recover`). |
-| `ui/` | 5-вкладочный интерфейс на React 19 + TypeScript + Vite (**Приложения**, **Подключение**, **DNS**, **Журнал**, **Диагностика**). |
+| `ui/` | 6-вкладочный интерфейс на React 19 + TypeScript + Vite (**Приложения**, **Подключение**, **Аккаунты**, **DNS**, **Журнал**, **Диагностика**). |
 | `browser-extension/` | Расширение Manifest V3 для выборочного проксирования AI-доменов в Chromium-браузерах. |
 
 ## Основные возможности
@@ -87,7 +87,7 @@ powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1
 
 Результат в `dist/`:
 
-- `dist/AgentAIProxy-v0.1.0-windows-x64.zip` (`AgentAIProxy.exe`, `agent-ai-shim.exe`, `agent-ai-elevated-helper.exe`, `browser-extension/`)
+- `dist/AgentAIProxy-v0.5.0-windows-x64.zip` (`AgentAIProxy.exe`, `agent-ai-shim.exe`, `agent-ai-elevated-helper.exe`, `browser-extension/`)
 - `dist/SHA256SUMS.txt`
 
 Для ускорения повторной перепаковки доступны флаги `-SkipUiBuild`, `-SkipRustBuild` и `-OutDir <path>`.

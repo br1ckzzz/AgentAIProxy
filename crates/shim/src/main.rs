@@ -221,6 +221,7 @@ fn ensure_bridge_running(bridge_port: u16, install_dir: Option<&Path>) {
 fn run_apply_update(staging_dir: &Path, install_dir: &Path, parent_pid: u32) -> Result<(), String> {
     process_wait::wait_for_pid_exit(parent_pid, PARENT_EXIT_TIMEOUT)?;
     apply_staged_update(staging_dir, install_dir)?;
+    cleanup_staging_dir(staging_dir);
 
     let relaunch_exe = install_dir.join("AgentAIProxy.exe");
     if relaunch_exe.is_file() {
@@ -232,6 +233,19 @@ fn run_apply_update(staging_dir: &Path, install_dir: &Path, parent_pid: u32) -> 
     }
 
     Ok(())
+}
+
+fn cleanup_staging_dir(staging_dir: &Path) {
+    let parent_is_staging = staging_dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("staging-"));
+
+    let _ = std::fs::remove_dir_all(staging_dir);
+    if parent_is_staging && let Some(parent) = staging_dir.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
 }
 
 fn apply_staged_update(staging_dir: &Path, install_dir: &Path) -> Result<(), String> {
@@ -504,5 +518,27 @@ mod tests {
         let resolved = resolve_launch_app_entry(tmp.path(), "google-antigravity").unwrap();
         assert!(resolved.installed);
         assert_eq!(resolved.exe_path.as_deref(), Some(override_exe.as_path()));
+    }
+
+    #[test]
+    fn cleanup_staging_dir_removes_direct_and_unwrapped_staging_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep_file = tmp.path().join("keep.txt");
+        std::fs::write(&keep_file, b"keep").unwrap();
+
+        let direct = tmp.path().join("staging-100");
+        std::fs::create_dir_all(&direct).unwrap();
+        std::fs::write(direct.join("a.exe"), b"1").unwrap();
+        cleanup_staging_dir(&direct);
+        assert!(!direct.exists());
+        assert!(keep_file.is_file());
+
+        let nested_parent = tmp.path().join("staging-200");
+        let nested_child = nested_parent.join("AgentAIProxy");
+        std::fs::create_dir_all(&nested_child).unwrap();
+        std::fs::write(nested_child.join("b.exe"), b"2").unwrap();
+        cleanup_staging_dir(&nested_child);
+        assert!(!nested_parent.exists());
+        assert!(keep_file.is_file());
     }
 }

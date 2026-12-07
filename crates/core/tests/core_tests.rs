@@ -273,3 +273,34 @@ fn app_paths_and_redacting_tracing_layer_work() {
             .ends_with(".log"))
     );
 }
+
+#[test]
+fn redact_secrets_masks_at_in_password_bare_ss_and_oauth_query_tokens() {
+    let raw = "socks5://alice:p@ss@host:1080 ss://YWVzLTI1Ni1nY206c2VjcmV0QDEuMi4zLjQ6ODM4OA https://example.com/cb?access_token=abc123&client_secret=xyz987";
+    let clean = redact_secrets(raw);
+    assert!(!clean.contains("alice"));
+    assert!(!clean.contains("p@ss"));
+    assert!(!clean.contains("YWVzLTI1Ni1nY206c2VjcmV0"));
+    assert!(!clean.contains("abc123"));
+    assert!(!clean.contains("xyz987"));
+    assert!(clean.contains("socks5://[REDACTED]@host:1080"));
+    assert!(clean.contains("ss://[REDACTED]"));
+    assert!(clean.contains("access_token=[REDACTED]"));
+    assert!(clean.contains("client_secret=[REDACTED]"));
+}
+
+#[test]
+fn routing_treats_ipv4_mapped_ipv6_loopback_and_link_local_as_direct() {
+    let mut routing = RoutingConfig::default();
+    routing
+        .ai_domains
+        .push(DomainRule::exact("::ffff:127.0.0.1"));
+    routing
+        .ai_domains
+        .push(DomainRule::exact("::ffff:169.254.169.254"));
+    assert_eq!(routing.classify("::ffff:127.0.0.1"), RouteAction::Direct);
+    assert_eq!(
+        routing.classify("[::ffff:169.254.169.254]:80"),
+        RouteAction::Direct
+    );
+}
