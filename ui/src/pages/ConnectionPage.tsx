@@ -21,6 +21,13 @@ import {
   toggleWindowsPac,
   toggleWindowsProxyEnv,
 } from "../api/tauri";
+import { AdvancedRoutingCard } from "../components/connection/AdvancedRoutingCard";
+import { DpiBypassCard } from "../components/connection/DpiBypassCard";
+import {
+  type EditorProtocol,
+  ProfileEditorModal,
+} from "../components/connection/ProfileEditorModal";
+import { PublicTunnelsCard } from "../components/connection/PublicTunnelsCard";
 import type {
   ActionRouteResult,
   AiService,
@@ -40,10 +47,8 @@ import {
   extractUrisFromPaste,
   formatCountryBadge,
   formatDomainRulesText,
-  formatDpiStrategy,
   formatLatency,
   formatRouteTier,
-  formatServiceLabel,
   hasVlessConnectionParamsChanged,
   parseDomainRulesText,
   parseLinesOrCsv,
@@ -66,19 +71,6 @@ interface ConnectionPageProps {
   onRefreshAll: () => Promise<void>;
   onNotify: (kind: "info" | "success" | "warn" | "error", text: string) => void;
 }
-
-type EditorProtocol =
-  | "vless"
-  | "vmess"
-  | "trojan"
-  | "ss"
-  | "http"
-  | "https"
-  | "socks4"
-  | "socks4a"
-  | "socks5"
-  | "socks5h"
-  | "socks5s";
 
 const EMPTY_VLESS: VlessFormInput = {
   name: "",
@@ -1116,1041 +1108,178 @@ export function ConnectionPage({
           </div>
         </section>
 
-        <section className="card">
-          <div className="card-header">
-            <div>
-              <h2 className="card-title">DPI-обход и проверка стратегий</h2>
-              <p className="card-subtitle">
-                Активация стратегии автоматически проверяет способы подключения для{" "}
-                <strong>{formatServiceLabel(selectedService)}</strong> и при успехе сразу применяет
-                рабочий маршрут к запуску.
-              </p>
-            </div>
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={isBusy}
-              onClick={() => void handleProbeDpi()}
-            >
-              {busyKey === "dpi_probe" ? "Подбор…" : "Подобрать и применить"}
-            </button>
-          </div>
-
-          <div className="grid-form">
-            <div className="field">
-              <label htmlFor="dpi-strategy-select">Стратегия</label>
-              <select
-                id="dpi-strategy-select"
-                className="select"
-                value={dpiMode}
-                onChange={(e) => setDpiMode(e.target.value as DpiStrategy["mode"])}
-              >
-                <option value="auto_combo">AutoCombo (рекомендуется)</option>
-                <option value="tls_record_split">TLS Record Split</option>
-                <option value="tls_record_multi_chunk">TLS Multi-Chunk</option>
-                <option value="tcp_multi_split">TCP Multi-Split</option>
-                <option value="off">Выкл</option>
-                <option value="external_packet_engine" disabled>
-                  External Packet Engine (WinDivert — недоступно в v1)
-                </option>
-              </select>
-            </div>
-
-            {dpiMode === "tls_record_multi_chunk" && (
-              <div className="field">
-                <label htmlFor="dpi-chunk-size">Размер фрагмента (байт)</label>
-                <input
-                  id="dpi-chunk-size"
-                  type="number"
-                  min={4}
-                  max={256}
-                  className="input"
-                  value={dpiChunkSize}
-                  onChange={(e) => setDpiChunkSize(Number(e.target.value))}
-                />
-              </div>
-            )}
-
-            {dpiMode === "tcp_multi_split" && (
-              <div className="field">
-                <label htmlFor="dpi-delay-ms">Пауза между сегментами (мс)</label>
-                <input
-                  id="dpi-delay-ms"
-                  type="number"
-                  min={0}
-                  max={50}
-                  className="input"
-                  value={dpiDelayMs}
-                  onChange={(e) => setDpiDelayMs(Number(e.target.value))}
-                />
-              </div>
-            )}
-
-            {dpiMode === "external_packet_engine" && (
-              <div className="field">
-                <label htmlFor="dpi-preset">Пресет WinDivert (winws.exe)</label>
-                <select
-                  id="dpi-preset"
-                  className="select mono"
-                  value={dpiPreset === "fake" ? "fake" : "multisplit"}
-                  onChange={(e) => setDpiPreset(e.target.value)}
-                  disabled
-                >
-                  <option value="multisplit">multisplit</option>
-                  <option value="fake">fake</option>
-                </select>
-                <span className="card-subtitle">
-                  Недоступно в v1: внешний бинарник winws.exe не закреплён (unpinned) в релизе.
-                  Используйте встроенные userspace-стратегии выше.
-                </span>
-              </div>
-            )}
-          </div>
-
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={autoApplyLaunch}
-              onChange={(e) => onChangeAutoApplyLaunch(e.target.checked)}
-            />
-            <span>
-              При удачной проверке сразу применять маршрут к запуску (PAC Windows + настройка
-              установленных приложений)
-            </span>
-          </label>
-
-          <div className="toolbar-group">
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={isBusy || dpiMode === "external_packet_engine"}
-              onClick={() => void handleApplyDpiStrategy()}
-            >
-              {busyKey === "dpi_set" ? "Проверка способов…" : "Активировать и проверить"}
-            </button>
-            <span className="pill">
-              Сейчас: {formatDpiStrategy(state.route.dpi_strategy)}
-            </span>
-          </div>
-
-          {(busyKey === "dpi_set" || busyKey === "dpi_probe") && autoRouteProgress && (
-            <div className="progress-strip" role="status" aria-live="polite">
-              <div className="toolbar" style={{ fontSize: 12 }}>
-                <span>
-                  <strong>{formatRouteTier(autoRouteProgress.tier)}</strong> —{" "}
-                  {autoRouteProgress.candidate_label}
-                </span>
-                <span style={{ color: "var(--muted)" }}>{autoRouteProgress.detail}</span>
-              </div>
-              <div className="progress-bar-track">
-                <div className="progress-bar-fill indeterminate" />
-              </div>
-            </div>
-          )}
-
-          {dpiProbeReport && (
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Стратегия</th>
-                    <th>Статус</th>
-                    <th>Задержка</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {dpiProbeReport.results.map((r) => (
-                    <tr key={r.label}>
-                      <td>{r.label}</td>
-                      <td>
-                        <span className={`pill ${r.success ? "pill-success" : "pill-danger"}`}>
-                          {r.success ? "Работает" : r.error ?? "Ошибка"}
-                        </span>
-                      </td>
-                      <td className="mono">{formatLatency(r.latency_ms)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
+        <DpiBypassCard
+          selectedService={selectedService}
+          activeStrategy={state.route.dpi_strategy}
+          dpiMode={dpiMode}
+          dpiChunkSize={dpiChunkSize}
+          dpiDelayMs={dpiDelayMs}
+          dpiPreset={dpiPreset}
+          autoApplyLaunch={autoApplyLaunch}
+          isBusy={isBusy}
+          busyKey={busyKey}
+          autoRouteProgress={autoRouteProgress}
+          dpiProbeReport={dpiProbeReport}
+          onChangeDpiMode={setDpiMode}
+          onChangeDpiChunkSize={setDpiChunkSize}
+          onChangeDpiDelayMs={setDpiDelayMs}
+          onChangeDpiPreset={setDpiPreset}
+          onChangeAutoApplyLaunch={onChangeAutoApplyLaunch}
+          onApplyDpiStrategy={() => void handleApplyDpiStrategy()}
+          onProbeDpi={() => void handleProbeDpi()}
+        />
       </div>
 
       {/* Section 3: Public Tunnels Multi-Source Scanner */}
-      <section className="card">
-        <div className="card-header">
-          <div>
-            <h2 className="card-title">Публичные туннели (многоисточниковый сканер)</h2>
-            <p className="card-subtitle">
-              Источников в списке: {state.public_sources.length}. Трёхэтапная проверка (TCP →
-              Handshake → ИИ-сервис + гео-проверка страны выхода).
-            </p>
-          </div>
-          <div className="toolbar-group">
-            <select
-              aria-label="Сервис для проверки публичных туннелей"
-              className="select select-inline"
-              value={selectedService}
-              onChange={(e) => onSelectService(e.target.value as AiService)}
-            >
-              {AI_SERVICES.map((svc) => (
-                <option key={svc} value={svc}>
-                  {formatServiceLabel(svc)}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={isBusy}
-              onClick={() => void handleScanTunnels(false)}
-            >
-              {busyKey === "scan_tunnels" ? "Поиск…" : "Найти быстрые туннели"}
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={isBusy}
-              onClick={() => void handleScanTunnels(true)}
-            >
-              Обновить с нуля
-            </button>
-          </div>
-        </div>
-
-        {(busyKey === "scan_tunnels" || tunnelScanProgress) && (
-          <div className="progress-strip" role="status" aria-live="polite">
-            <div className="toolbar" style={{ fontSize: 12 }}>
-              <span>
-                Этап: <strong>{tunnelScanProgress?.stage ?? "Загрузка списков"}</strong>
-              </span>
-              <span className="mono">
-                Загружено: {tunnelScanProgress?.fetched ?? 0} · TCP:{" "}
-                {tunnelScanProgress?.tcp_alive ?? 0} · Проверено:{" "}
-                {tunnelScanProgress?.verified ?? 0} · Лучший:{" "}
-                {formatLatency(tunnelScanProgress?.best_ms)}
-              </span>
-            </div>
-            <div className="progress-bar-track">
-              <div
-                className={`progress-bar-fill${busyKey === "scan_tunnels" ? " indeterminate" : ""}`}
-                style={busyKey === "scan_tunnels" ? undefined : { width: "100%" }}
-              />
-            </div>
-          </div>
-        )}
-
-        {sortedTunnels.length > 0 && (
-          <>
-            <div className="toolbar">
-              <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
-                Найдено: {sortedTunnels.length}
-              </span>
-              <div className="segmented">
-                <button
-                  type="button"
-                  className={`segmented-btn${tunnelSort === "latency" ? " active" : ""}`}
-                  onClick={() => setTunnelSort("latency")}
-                >
-                  По пингу
-                </button>
-                <button
-                  type="button"
-                  className={`segmented-btn${tunnelSort === "country" ? " active" : ""}`}
-                  onClick={() => setTunnelSort("country")}
-                >
-                  По стране
-                </button>
-                <button
-                  type="button"
-                  className={`segmented-btn${tunnelSort === "protocol" ? " active" : ""}`}
-                  onClick={() => setTunnelSort("protocol")}
-                >
-                  По протоколу
-                </button>
-              </div>
-            </div>
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Протокол</th>
-                    <th>Адрес</th>
-                    <th>Страна</th>
-                    <th>Задержка</th>
-                    <th>Действие</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {sortedTunnels.map((t, idx) => (
-                    <tr key={`${t.uri}-${idx}`}>
-                      <td>
-                        <span className="pill pill-accent">{t.protocol.toUpperCase()}</span>
-                      </td>
-                      <td
-                        className="mono"
-                        title={t.uri}
-                        style={{
-                          maxWidth: 260,
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {t.uri}
-                      </td>
-                      <td>
-                        <span className="pill">{formatCountryBadge(t.country)}</span>
-                      </td>
-                      <td className="mono">{formatLatency(t.latency_ms)}</td>
-                      <td>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          disabled={isBusy}
-                          onClick={async () => {
-                            setBusyKey(`use_${t.uri}`);
-                            setLastActionResult(null);
-                            setDpiProbeReport(null);
-                            try {
-                              const id = await importProfileUri(t.uri);
-                              const res = await activateAndVerifyProfile(
-                                id,
-                                selectedService,
-                                autoApplyLaunch,
-                              );
-                              await finishRouteAction(res);
-                            } catch (err) {
-                              onNotify("error", String(err));
-                            } finally {
-                              setBusyKey(null);
-                            }
-                          }}
-                        >
-                          Использовать
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
-      </section>
+      <PublicTunnelsCard
+        services={AI_SERVICES}
+        sourceCount={state.public_sources.length}
+        selectedService={selectedService}
+        isBusy={isBusy}
+        busyKey={busyKey}
+        tunnelScanProgress={tunnelScanProgress}
+        sortedTunnels={sortedTunnels}
+        tunnelSort={tunnelSort}
+        onSelectService={onSelectService}
+        onScanTunnels={(forceFresh) => void handleScanTunnels(forceFresh)}
+        onChangeSort={setTunnelSort}
+        onUseTunnel={(uri) => {
+          void (async () => {
+            setBusyKey(`use_${uri}`);
+            setLastActionResult(null);
+            setDpiProbeReport(null);
+            try {
+              const id = await importProfileUri(uri);
+              const res = await activateAndVerifyProfile(id, selectedService, autoApplyLaunch);
+              await finishRouteAction(res);
+            } catch (err) {
+              onNotify("error", String(err));
+            } finally {
+              setBusyKey(null);
+            }
+          })();
+        }}
+      />
 
       {/* Section 4: Collapsible Advanced Settings */}
-      <section className="card">
-        <button
-          type="button"
-          className="collapsible-trigger"
-          aria-expanded={advancedOpen}
-          onClick={() => setAdvancedOpen((v) => !v)}
-        >
-          <span>Дополнительные настройки (правила доменов, расширение браузера, sidecars)</span>
-          <span>{advancedOpen ? "▲" : "▼"}</span>
-        </button>
-
-        {advancedOpen && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            {/* Sidecars */}
-            <div>
-              <h3 style={{ margin: "0 0 8px", fontSize: 14 }}>
-                Вспомогательные компоненты (проверка SHA-256)
-              </h3>
-              <div className="grid-2">
-                {state.sidecars.map((sc) => (
-                  <div key={sc.id} className="switch-card">
-                    <div className="switch-card-info">
-                      <span className="switch-card-title">
-                        {sc.file_name} <span className="pill">{sc.version}</span>
-                      </span>
-                      <span className="switch-card-desc mono" style={{ wordBreak: "break-all" }}>
-                        {sc.path}
-                      </span>
-                      <div className="toolbar-group" style={{ marginTop: 4 }}>
-                        {sc.installed ? (
-                          <span className={`pill ${sc.verified ? "pill-success" : "pill-danger"}`}>
-                            {sc.verified ? "Установлен · SHA-256 OK" : "Хеш не совпадает"}
-                          </span>
-                        ) : (
-                          <span className="pill pill-warn">Не установлен</span>
-                        )}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={isBusy}
-                      onClick={() => void handleDownloadSidecar(sc.kind)}
-                    >
-                      {busyKey === `sidecar_${sc.kind}`
-                        ? "Загрузка…"
-                        : sc.installed && sc.verified
-                          ? "Перепроверить"
-                          : "Скачать"}
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* Browser Extension & Proxy Env */}
-            <div className="grid-2">
-              <div className="switch-card">
-                <div className="switch-card-info">
-                  <span className="switch-card-title">Расширение для браузера (Manifest V3)</span>
-                  <span className="switch-card-desc">
-                    Экспортирует папку расширения для Chrome/Edge/Brave с селективным проксированием
-                    только ИИ-доменов.
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={isBusy}
-                  onClick={async () => {
-                    setBusyKey("ext");
-                    try {
-                      const dir = await exportBrowserExtension();
-                      onNotify("success", `Расширение экспортировано в: ${dir}`);
-                    } catch (err) {
-                      onNotify("error", String(err));
-                    } finally {
-                      setBusyKey(null);
-                    }
-                  }}
-                >
-                  Экспортировать
-                </button>
-              </div>
-
-              <div className="switch-card">
-                <div className="switch-card-info">
-                  <span className="switch-card-title">Переменные среды прокси Windows</span>
-                  <span className="switch-card-desc">
-                    Записывает пользовательские <span className="mono">HTTP_PROXY</span> /{" "}
-                    <span className="mono">HTTPS_PROXY</span> в{" "}
-                    <span className="mono">HKCU\Environment</span>.
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={state.route.windows_proxy_env_enabled}
-                  aria-label="Переменные среды прокси Windows"
-                  className={`toggle${state.route.windows_proxy_env_enabled ? " on" : ""}`}
-                  disabled={isBusy}
-                  onClick={async () => {
-                    setBusyKey("env");
-                    try {
-                      const enabled = await toggleWindowsProxyEnv(
-                        !state.route.windows_proxy_env_enabled,
-                      );
-                      await onRefreshAll();
-                      onNotify(
-                        "success",
-                        enabled
-                          ? "Пользовательские переменные прокси Windows записаны."
-                          : "Переменные прокси Windows очищены.",
-                      );
-                    } catch (err) {
-                      onNotify("error", String(err));
-                    } finally {
-                      setBusyKey(null);
-                    }
-                  }}
-                />
-              </div>
-            </div>
-
-            {/* Domain Rules & Direct Bypass */}
-            <div className="grid-2">
-              <div className="field">
-                <label htmlFor="rules-ai">ИИ-домены (через прокси/туннель, по строке)</label>
-                <textarea
-                  id="rules-ai"
-                  className="textarea"
-                  value={aiDomainsText}
-                  onChange={(e) => {
-                    setAiDomainsText(e.target.value);
-                    setAdvancedDirty(true);
-                  }}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="rules-direct">
-                  Исключения DIRECT (всегда напрямую — RU/LAN/локальные)
-                </label>
-                <textarea
-                  id="rules-direct"
-                  className="textarea"
-                  value={directBypassText}
-                  onChange={(e) => {
-                    setDirectBypassText(e.target.value);
-                    setAdvancedDirty(true);
-                  }}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="rules-custom-proxy">
-                  Пользовательские домены для прокси (exact: / keyword: / суффикс)
-                </label>
-                <textarea
-                  id="rules-custom-proxy"
-                  className="textarea"
-                  value={customProxyDomainsText}
-                  onChange={(e) => {
-                    setCustomProxyDomainsText(e.target.value);
-                    setAdvancedDirty(true);
-                  }}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="rules-smart-dns">Домены Smart DNS (без прокси)</label>
-                <textarea
-                  id="rules-smart-dns"
-                  className="textarea"
-                  value={smartDnsDomainsText}
-                  onChange={(e) => {
-                    setSmartDnsDomainsText(e.target.value);
-                    setAdvancedDirty(true);
-                  }}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="rules-countries">
-                  Запрещённые страны выхода (ISO-коды через запятую)
-                </label>
-                <input
-                  id="rules-countries"
-                  className="input mono"
-                  value={blockedCountriesText}
-                  onChange={(e) => {
-                    setBlockedCountriesText(e.target.value);
-                    setAdvancedDirty(true);
-                  }}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="rules-wintun-exes">
-                  Фильтр .exe для Split-Tunnel Wintun (пусто = все приложения на ИИ-доменах)
-                </label>
-                <textarea
-                  id="rules-wintun-exes"
-                  className="textarea"
-                  placeholder="codex.exe&#10;claude.exe"
-                  value={wintunExesText}
-                  onChange={(e) => {
-                    setWintunExesText(e.target.value);
-                    setAdvancedDirty(true);
-                  }}
-                />
-              </div>
-            </div>
-
-            <div className="switch-card">
-              <div className="switch-card-info" style={{ flex: 1 }}>
-                <span className="switch-card-title">
-                  Локальные порты моста (текущий HTTP: {state.route.bridge_port})
-                </span>
-                <span className="switch-card-desc">
-                  По умолчанию HTTP 18080 и SOCKS5 18081 (+9 запасных при занятости). Новые порты
-                  вступят в силу после перезапуска AgentAIProxy.
-                </span>
-                <div className="toolbar-group" style={{ marginTop: 8 }}>
-                  <label className="field" style={{ maxWidth: 140 }}>
-                    <span>HTTP / PAC</span>
-                    <input
-                      aria-label="HTTP порт моста"
-                      type="number"
-                      min={1024}
-                      max={65535}
-                      className="input mono"
-                      value={prefHttpPort}
-                      onChange={(e) => {
-                        setPrefHttpPort(e.target.value);
-                        setAdvancedDirty(true);
-                      }}
-                    />
-                  </label>
-                  <label className="field" style={{ maxWidth: 140 }}>
-                    <span>SOCKS5</span>
-                    <input
-                      aria-label="SOCKS5 порт моста"
-                      type="number"
-                      min={1024}
-                      max={65535}
-                      className="input mono"
-                      value={prefSocksPort}
-                      onChange={(e) => {
-                        setPrefSocksPort(e.target.value);
-                        setAdvancedDirty(true);
-                      }}
-                    />
-                  </label>
-                </div>
-              </div>
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={isBusy}
-                onClick={() => void handleSaveBridgePorts()}
-              >
-                {busyKey === "save_ports" ? "Сохранение…" : "Сохранить порты"}
-              </button>
-            </div>
-
-            <div className="field">
-              <label htmlFor="rules-public-sources">URL-источники публичных прокси</label>
-              <textarea
-                id="rules-public-sources"
-                className="textarea"
-                value={publicSourcesText}
-                onChange={(e) => {
-                  setPublicSourcesText(e.target.value);
-                  setAdvancedDirty(true);
-                }}
-              />
-            </div>
-
-            <div className="toolbar-group">
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={isBusy}
-                onClick={() => void handleSaveAdvanced()}
-              >
-                {busyKey === "save_rules" ? "Сохранение…" : "Сохранить правила маршрутизации"}
-              </button>
-            </div>
-          </div>
-        )}
-      </section>
+      <AdvancedRoutingCard
+        advancedOpen={advancedOpen}
+        onToggleOpen={() => setAdvancedOpen((v) => !v)}
+        sidecars={state.sidecars}
+        bridgePort={state.route.bridge_port}
+        windowsProxyEnvEnabled={state.route.windows_proxy_env_enabled}
+        isBusy={isBusy}
+        busyKey={busyKey}
+        aiDomainsText={aiDomainsText}
+        directBypassText={directBypassText}
+        customProxyDomainsText={customProxyDomainsText}
+        smartDnsDomainsText={smartDnsDomainsText}
+        blockedCountriesText={blockedCountriesText}
+        wintunExesText={wintunExesText}
+        prefHttpPort={prefHttpPort}
+        prefSocksPort={prefSocksPort}
+        publicSourcesText={publicSourcesText}
+        onChangeAiDomainsText={(val) => {
+          setAiDomainsText(val);
+          setAdvancedDirty(true);
+        }}
+        onChangeDirectBypassText={(val) => {
+          setDirectBypassText(val);
+          setAdvancedDirty(true);
+        }}
+        onChangeCustomProxyDomainsText={(val) => {
+          setCustomProxyDomainsText(val);
+          setAdvancedDirty(true);
+        }}
+        onChangeSmartDnsDomainsText={(val) => {
+          setSmartDnsDomainsText(val);
+          setAdvancedDirty(true);
+        }}
+        onChangeBlockedCountriesText={(val) => {
+          setBlockedCountriesText(val);
+          setAdvancedDirty(true);
+        }}
+        onChangeWintunExesText={(val) => {
+          setWintunExesText(val);
+          setAdvancedDirty(true);
+        }}
+        onChangePrefHttpPort={(val) => {
+          setPrefHttpPort(val);
+          setAdvancedDirty(true);
+        }}
+        onChangePrefSocksPort={(val) => {
+          setPrefSocksPort(val);
+          setAdvancedDirty(true);
+        }}
+        onChangePublicSourcesText={(val) => {
+          setPublicSourcesText(val);
+          setAdvancedDirty(true);
+        }}
+        onDownloadSidecar={(kind) => void handleDownloadSidecar(kind)}
+        onExportExtension={() => {
+          void (async () => {
+            setBusyKey("ext");
+            try {
+              const dir = await exportBrowserExtension();
+              onNotify("success", `Расширение экспортировано в: ${dir}`);
+            } catch (err) {
+              onNotify("error", String(err));
+            } finally {
+              setBusyKey(null);
+            }
+          })();
+        }}
+        onToggleWindowsProxyEnv={() => {
+          void (async () => {
+            setBusyKey("env");
+            try {
+              const enabled = await toggleWindowsProxyEnv(!state.route.windows_proxy_env_enabled);
+              await onRefreshAll();
+              onNotify(
+                "success",
+                enabled
+                  ? "Пользовательские переменные прокси Windows записаны."
+                  : "Переменные прокси Windows очищены.",
+              );
+            } catch (err) {
+              onNotify("error", String(err));
+            } finally {
+              setBusyKey(null);
+            }
+          })();
+        }}
+        onSaveBridgePorts={() => void handleSaveBridgePorts()}
+        onSaveAdvanced={() => void handleSaveAdvanced()}
+      />
 
       {/* Structured VLESS / Private Proxy Editor Modal */}
-      {editorOpen && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Редактор профиля прокси"
-          onClick={(e) => {
-            if (e.target === e.currentTarget && busyKey === null) setEditorOpen(false);
-          }}
-        >
-          <div className="modal" style={{ width: "min(640px, 100%)" }}>
-            <div className="modal-header">
-              <h3 className="modal-title">
-                {editingId ? "Изменить профиль" : "Новый профиль подключения"}
-              </h3>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                aria-label="Закрыть"
-                disabled={busyKey !== null}
-                onClick={() => setEditorOpen(false)}
-              >
-                ✕
-              </button>
-            </div>
-
-            {editingHasSecret && (
-              <div className="inline-alert">
-                Секрет профиля сохранён в DPAPI и не отображается. Оставьте поля секретов пустыми,
-                чтобы сохранить текущий ключ/пароль, или введите новые данные для замены.
-              </div>
-            )}
-
-            <div className="grid-form">
-              <div className="field">
-                <label htmlFor="prof-name">Название</label>
-                <input
-                  id="prof-name"
-                  className="input"
-                  placeholder="Например, NL VLESS Reality"
-                  value={profileName}
-                  onChange={(e) => setProfileName(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="prof-proto">Протокол</label>
-                <select
-                  id="prof-proto"
-                  className="select"
-                  value={editorProtocol}
-                  onChange={(e) => setEditorProtocol(e.target.value as EditorProtocol)}
-                >
-                  <option value="vless">VLESS (Xray: Reality / TLS / gRPC / XHTTP / WS)</option>
-                  <option value="vmess">VMess (Xray URI)</option>
-                  <option value="trojan">Trojan (Xray URI)</option>
-                  <option value="ss">Shadowsocks (SIP002 URI)</option>
-                  <option value="socks5">SOCKS5</option>
-                  <option value="socks5h">SOCKS5h (удалённый DNS)</option>
-                  <option value="socks5s">SOCKS5s (SOCKS5 поверх TLS)</option>
-                  <option value="socks4">SOCKS4</option>
-                  <option value="socks4a">SOCKS4a</option>
-                  <option value="http">HTTP CONNECT</option>
-                  <option value="https">HTTPS CONNECT (TLS)</option>
-                </select>
-              </div>
-            </div>
-
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={showEditorSecrets}
-                onChange={(e) => setShowEditorSecrets(e.target.checked)}
-              />
-              <span>Показать вводимые секреты (UUID / pbk / пароль / URI)</span>
-            </label>
-
-            {editorProtocol === "vless" ? (
-              <>
-                <div className="grid-form">
-                  <div className="field">
-                    <label htmlFor="vless-host">Сервер (хост или IP)</label>
-                    <input
-                      id="vless-host"
-                      className="input mono"
-                      placeholder="vpn.example.com"
-                      value={vless.host}
-                      onChange={(e) => setVless((s) => ({ ...s, host: e.target.value }))}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="vless-port">Порт</label>
-                    <input
-                      id="vless-port"
-                      type="number"
-                      min={1}
-                      max={65535}
-                      className="input mono"
-                      value={vless.port}
-                      onChange={(e) => setVless((s) => ({ ...s, port: Number(e.target.value) }))}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="vless-uuid">UUID</label>
-                    <input
-                      id="vless-uuid"
-                      type={showEditorSecrets ? "text" : "password"}
-                      className="input mono"
-                      placeholder={editingHasSecret ? "Сохранён в DPAPI" : "xxxxxxxx-xxxx-..."}
-                      value={vless.uuid}
-                      onChange={(e) => setVless((s) => ({ ...s, uuid: e.target.value }))}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="vless-transport">Транспорт</label>
-                    <select
-                      id="vless-transport"
-                      className="select"
-                      value={vless.transport}
-                      onChange={(e) =>
-                        setVless((s) => ({
-                          ...s,
-                          transport: e.target.value as VlessFormInput["transport"],
-                        }))
-                      }
-                    >
-                      <option value="tcp">TCP / XTLS-Vision</option>
-                      <option value="xhttp">XHTTP / SplitHTTP</option>
-                      <option value="grpc">gRPC</option>
-                      <option value="ws">WebSocket (WS)</option>
-                      <option value="httpupgrade">HTTPUpgrade</option>
-                    </select>
-                  </div>
-                  <div className="field">
-                    <label htmlFor="vless-security">Безопасность</label>
-                    <select
-                      id="vless-security"
-                      className="select"
-                      value={vless.security}
-                      onChange={(e) =>
-                        setVless((s) => ({
-                          ...s,
-                          security: e.target.value as VlessFormInput["security"],
-                        }))
-                      }
-                    >
-                      <option value="reality">REALITY</option>
-                      <option value="tls">TLS</option>
-                      <option value="none">Нет</option>
-                    </select>
-                  </div>
-                  {vless.transport === "tcp" &&
-                    (vless.security === "tls" || vless.security === "reality") && (
-                    <div className="field">
-                      <label htmlFor="vless-flow">Flow</label>
-                      <select
-                        id="vless-flow"
-                        className="select"
-                        value={vless.flow}
-                        onChange={(e) => setVless((s) => ({ ...s, flow: e.target.value }))}
-                      >
-                        <option value="xtls-rprx-vision">xtls-rprx-vision</option>
-                        <option value="xtls-rprx-vision-udp443">xtls-rprx-vision-udp443</option>
-                        <option value="">Без flow</option>
-                      </select>
-                    </div>
-                  )}
-                </div>
-
-                {(vless.security === "tls" || vless.security === "reality") && (
-                  <div className="grid-form">
-                    <div className="field">
-                      <label htmlFor="vless-sni">SNI</label>
-                      <input
-                        id="vless-sni"
-                        className="input mono"
-                        value={vless.sni}
-                        onChange={(e) => setVless((s) => ({ ...s, sni: e.target.value }))}
-                      />
-                    </div>
-                    <div className="field">
-                      <label htmlFor="vless-fp">uTLS Fingerprint (fp)</label>
-                      <select
-                        id="vless-fp"
-                        className="select"
-                        value={vless.fp}
-                        onChange={(e) => setVless((s) => ({ ...s, fp: e.target.value }))}
-                      >
-                        <option value="chrome">chrome</option>
-                        <option value="firefox">firefox</option>
-                        <option value="safari">safari</option>
-                        <option value="edge">edge</option>
-                        <option value="ios">ios</option>
-                        <option value="android">android</option>
-                        <option value="random">random</option>
-                        <option value="randomized">randomized</option>
-                      </select>
-                    </div>
-                    <div className="field">
-                      <label htmlFor="vless-alpn">ALPN</label>
-                      <input
-                        id="vless-alpn"
-                        className="input mono"
-                        placeholder="h2,http/1.1"
-                        value={vless.alpn}
-                        onChange={(e) => setVless((s) => ({ ...s, alpn: e.target.value }))}
-                      />
-                    </div>
-                  </div>
-                )}
-
-                {vless.security === "reality" && (
-                  <div className="grid-form">
-                    <div className="field">
-                      <label htmlFor="vless-pbk">Public Key (pbk) *</label>
-                      <input
-                        id="vless-pbk"
-                        type={showEditorSecrets ? "text" : "password"}
-                        className="input mono"
-                        value={vless.pbk}
-                        onChange={(e) => setVless((s) => ({ ...s, pbk: e.target.value }))}
-                      />
-                    </div>
-                    <div className="field">
-                      <label htmlFor="vless-sid">Short ID (sid)</label>
-                      <input
-                        id="vless-sid"
-                        type={showEditorSecrets ? "text" : "password"}
-                        className="input mono"
-                        value={vless.sid}
-                        onChange={(e) => setVless((s) => ({ ...s, sid: e.target.value }))}
-                      />
-                    </div>
-                    <div className="field">
-                      <label htmlFor="vless-spx">SpiderX (spx)</label>
-                      <input
-                        id="vless-spx"
-                        className="input mono"
-                        value={vless.spx}
-                        onChange={(e) => setVless((s) => ({ ...s, spx: e.target.value }))}
-                      />
-                    </div>
-                  </div>
-                )}
-
-                {vless.transport === "grpc" && (
-                  <div className="grid-form">
-                    <div className="field">
-                      <label htmlFor="vless-grpc-svc">gRPC serviceName</label>
-                      <input
-                        id="vless-grpc-svc"
-                        className="input mono"
-                        value={vless.grpcServiceName}
-                        onChange={(e) =>
-                          setVless((s) => ({ ...s, grpcServiceName: e.target.value }))
-                        }
-                      />
-                    </div>
-                    <div className="field">
-                      <label htmlFor="vless-grpc-mode">gRPC mode</label>
-                      <select
-                        id="vless-grpc-mode"
-                        className="select"
-                        value={vless.grpcMode}
-                        onChange={(e) =>
-                          setVless((s) => ({
-                            ...s,
-                            grpcMode: e.target.value as "gun" | "multi",
-                          }))
-                        }
-                      >
-                        <option value="gun">gun</option>
-                        <option value="multi">multi</option>
-                      </select>
-                    </div>
-                  </div>
-                )}
-
-                {(vless.transport === "xhttp" ||
-                  vless.transport === "ws" ||
-                  vless.transport === "httpupgrade") && (
-                  <div className="grid-form">
-                    <div className="field">
-                      <label htmlFor="vless-path">Путь (path)</label>
-                      <input
-                        id="vless-path"
-                        className="input mono"
-                        placeholder="/xhttp"
-                        value={vless.path}
-                        onChange={(e) => setVless((s) => ({ ...s, path: e.target.value }))}
-                      />
-                    </div>
-                    <div className="field">
-                      <label htmlFor="vless-host-hdr">Заголовок Host</label>
-                      <input
-                        id="vless-host-hdr"
-                        className="input mono"
-                        value={vless.hostHeader}
-                        onChange={(e) => setVless((s) => ({ ...s, hostHeader: e.target.value }))}
-                      />
-                    </div>
-                    {vless.transport === "xhttp" && (
-                      <div className="field">
-                        <label htmlFor="vless-xhttp-mode">Режим XHTTP</label>
-                        <select
-                          id="vless-xhttp-mode"
-                          className="select"
-                          value={vless.xhttpMode}
-                          onChange={(e) =>
-                            setVless((s) => ({
-                              ...s,
-                              xhttpMode: e.target.value as VlessFormInput["xhttpMode"],
-                            }))
-                          }
-                        >
-                          <option value="auto">auto</option>
-                          <option value="packet-up">packet-up</option>
-                          <option value="stream-up">stream-up</option>
-                          <option value="stream-one">stream-one</option>
-                        </select>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {vless.security === "tls" && (
-                  <label className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={vless.allowInsecure}
-                      onChange={(e) =>
-                        setVless((s) => ({ ...s, allowInsecure: e.target.checked }))
-                      }
-                    />
-                    <span>Разрешить непроверяемый TLS-сертификат (allowInsecure — не рекомендуется)</span>
-                  </label>
-                )}
-              </>
-            ) : editorProtocol === "vmess" ||
-              editorProtocol === "trojan" ||
-              editorProtocol === "ss" ? (
-              <div className="field">
-                <label htmlFor="raw-xray-uri">Полная ссылка {editorProtocol}://</label>
-                <input
-                  id="raw-xray-uri"
-                  type={showEditorSecrets ? "text" : "password"}
-                  className="input mono"
-                  placeholder={`${editorProtocol}://...`}
-                  value={rawXrayUri}
-                  onChange={(e) => setRawXrayUri(e.target.value)}
-                />
-              </div>
-            ) : (
-              <div className="grid-form">
-                <div className="field">
-                  <label htmlFor="proxy-host">Хост / IP</label>
-                  <input
-                    id="proxy-host"
-                    className="input mono"
-                    placeholder="proxy.example.com"
-                    value={proxyHost}
-                    onChange={(e) => setProxyHost(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="proxy-port">Порт</label>
-                  <input
-                    id="proxy-port"
-                    type="number"
-                    min={1}
-                    max={65535}
-                    className="input mono"
-                    value={proxyPort}
-                    onChange={(e) => setProxyPort(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="proxy-user">Логин (опционально)</label>
-                  <input
-                    id="proxy-user"
-                    className="input mono"
-                    placeholder={editingHasSecret ? "Сохранён в DPAPI" : ""}
-                    value={proxyUser}
-                    onChange={(e) => setProxyUser(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="proxy-pass">Пароль (опционально)</label>
-                  <input
-                    id="proxy-pass"
-                    type={showEditorSecrets ? "text" : "password"}
-                    className="input mono"
-                    placeholder={editingHasSecret ? "Сохранён в DPAPI" : ""}
-                    value={proxyPass}
-                    onChange={(e) => setProxyPass(e.target.value)}
-                  />
-                </div>
-              </div>
-            )}
-
-            {editorError && <div className="inline-alert danger">{editorError}</div>}
-
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={busyKey !== null}
-                onClick={() => void handleSaveEditor()}
-              >
-                {busyKey === "save_profile" ? "Сохранение…" : "Сохранить профиль"}
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => setEditorOpen(false)}
-              >
-                Отмена
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ProfileEditorModal
+        open={editorOpen}
+        editingId={editingId}
+        editingHasSecret={editingHasSecret}
+        editorProtocol={editorProtocol}
+        profileName={profileName}
+        proxyHost={proxyHost}
+        proxyPort={proxyPort}
+        proxyUser={proxyUser}
+        proxyPass={proxyPass}
+        rawXrayUri={rawXrayUri}
+        showEditorSecrets={showEditorSecrets}
+        vless={vless}
+        editorError={editorError}
+        busyKey={busyKey}
+        onClose={() => setEditorOpen(false)}
+        onChangeProfileName={setProfileName}
+        onChangeEditorProtocol={setEditorProtocol}
+        onChangeShowEditorSecrets={setShowEditorSecrets}
+        onChangeVless={setVless}
+        onChangeRawXrayUri={setRawXrayUri}
+        onChangeProxyHost={setProxyHost}
+        onChangeProxyPort={setProxyPort}
+        onChangeProxyUser={setProxyUser}
+        onChangeProxyPass={setProxyPass}
+        onSave={() => void handleSaveEditor()}
+      />
     </div>
   );
 }
