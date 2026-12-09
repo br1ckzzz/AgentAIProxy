@@ -1205,6 +1205,19 @@ async fn bridge_extension_mode_requires_header_and_toggles_full_proxy_for_non_ai
     );
     assert!(bridge.full_proxy_mode());
 
+    // Live /proxy.pac also switches its fallback return to _PROXY_DIRECTIVE when full mode is active
+    let mut pac_req = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    pac_req
+        .write_all(b"GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut pac_resp = String::new();
+    pac_req.read_to_string(&mut pac_resp).await.unwrap();
+    assert!(
+        pac_resp.contains("return _PROXY_DIRECTIVE;"),
+        "got: {pac_resp}"
+    );
+
     // 3. Connect through upstream mock SOCKS5 for a normally Direct host (`example.org`) and confirm it is routed via Proxy when full_proxy_mode is on
     let proxy_hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = proxy_hits.clone();

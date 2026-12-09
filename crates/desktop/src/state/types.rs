@@ -122,6 +122,8 @@ pub struct RouteStateSnapshot {
     pub windows_proxy_env_enabled: bool,
     pub system_nrpt_enabled: bool,
     pub public_pool_enabled: bool,
+    #[serde(default)]
+    pub proxy_all_foreign: bool,
 }
 
 /// Verification and presence status for a pinned sidecar binary (`xray.exe`, `wintun.dll`).

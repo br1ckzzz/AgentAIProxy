@@ -59,7 +59,7 @@ async function callBackend<T>(cmd: string, args?: Record<string, unknown>, fallb
 // =============================================================================
 
 const PREVIEW_STATE: AppStateSnapshot = {
-  version: "0.5.3",
+  version: "0.5.4",
   theme: "dark",
   check_prereleases: false,
   github_pat_configured: false,
@@ -78,6 +78,7 @@ const PREVIEW_STATE: AppStateSnapshot = {
     windows_proxy_env_enabled: false,
     system_nrpt_enabled: false,
     public_pool_enabled: true,
+    proxy_all_foreign: false,
   },
   routing: {
     ai_domains: [
@@ -96,6 +97,7 @@ const PREVIEW_STATE: AppStateSnapshot = {
     smart_dns_domains: [],
     updater_domains: [{ kind: "suffix", pattern: "update.code.visualstudio.com" }],
     block_updater_domains: false,
+    proxy_all_foreign: false,
   },
   active_dns_id: "comss",
   public_sources: [
@@ -248,8 +250,8 @@ export const setTheme = (theme: ThemeMode): Promise<ThemeMode> =>
 
 export const checkUpdates = (includePrereleases?: boolean): Promise<UpdateStatus> =>
   callBackend("check_updates", { includePrereleases }, () => ({
-    current_version: "0.5.3",
-    latest_version: "0.5.3",
+    current_version: "0.5.4",
+    latest_version: "0.5.4",
     update_available: false,
     release_url: "https://github.com/br1ckzzz/AgentAIProxy/releases",
     asset_url: null,
@@ -459,6 +461,13 @@ export const saveRoutingRules = (params: {
   publicPoolEnabled?: boolean;
 }): Promise<RoutingConfig> =>
   callBackend("save_routing_rules", params, () => params.routing);
+
+export const setProxyAllForeign = (enabled: boolean): Promise<RouteStateSnapshot> =>
+  callBackend("set_proxy_all_foreign", { enabled }, () => ({
+    ...PREVIEW_STATE.route,
+    proxy_all_foreign: enabled,
+    windows_pac_enabled: enabled ? true : PREVIEW_STATE.route.windows_pac_enabled,
+  }));
 
 export const saveBridgePorts = (
   bridgePort: number | null,

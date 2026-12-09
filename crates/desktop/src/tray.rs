@@ -305,6 +305,7 @@ mod tests {
             windows_proxy_env_enabled: false,
             system_nrpt_enabled: false,
             public_pool_enabled: true,
+            proxy_all_foreign: false,
         };
         let tip = format_tray_tooltip(&snap);
         assert!(tip.contains(env!("CARGO_PKG_VERSION")));

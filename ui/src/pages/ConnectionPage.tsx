@@ -17,6 +17,7 @@ import {
   saveRoutingRules,
   scanExternalVpnProxies,
   scanPublicTunnels,
+  setProxyAllForeign,
   toggleSplitWintun,
   toggleWindowsPac,
   toggleWindowsProxyEnv,
@@ -1039,16 +1040,59 @@ export function ConnectionPage({
         <section className="card">
           <h2 className="card-title">Режимы маршрутизации (Split-Tunnel)</h2>
           <p className="card-subtitle">
-            Обычный интернет, локальная сеть и российские домены (.ru/.su/.рф) всегда идут напрямую.
+            Обычный интернет (по умолчанию), локальная сеть и российские домены (.ru/.su/.рф) идут
+            напрямую.
           </p>
+
+          <div className="switch-card">
+            <div className="switch-card-info">
+              <span className="switch-card-title">
+                Проксировать все зарубежные сайты (включая встроенный браузер Antigravity)
+              </span>
+              <span className="switch-card-desc">
+                Открывает через мост и <span className="mono">proxy.pac</span> любые зарубежные
+                сайты во встроенном браузере Antigravity, WebView и браузерах с системным PAC.
+                Домены <span className="mono">.ru</span>, <span className="mono">.su</span>,{" "}
+                <span className="mono">.рф</span>, локальная сеть и ваши исключения по-прежнему
+                идут напрямую.
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={Boolean(state.route.proxy_all_foreign)}
+              aria-label="Проксировать все зарубежные сайты"
+              className={`toggle${state.route.proxy_all_foreign ? " on" : ""}`}
+              disabled={isBusy}
+              onClick={async () => {
+                setBusyKey("proxy_all_foreign");
+                try {
+                  const next = await setProxyAllForeign(!state.route.proxy_all_foreign);
+                  await onRefreshAll();
+                  onNotify(
+                    "success",
+                    next.proxy_all_foreign
+                      ? "Все зарубежные сайты (включая встроенный браузер Antigravity) направлены через мост."
+                      : "Включён выборочный режим: проксируются только ИИ-домены.",
+                  );
+                } catch (err) {
+                  onNotify("error", String(err));
+                } finally {
+                  setBusyKey(null);
+                }
+              }}
+            />
+          </div>
 
           <div className="switch-card">
             <div className="switch-card-info">
               <span className="switch-card-title">Селективный PAC Windows</span>
               <span className="switch-card-desc">
                 Записывает WinINET <span className="mono">AutoConfigURL</span> на локальный{" "}
-                <span className="mono">http://127.0.0.1:{state.route.bridge_port}/proxy.pac</span>.
-                Браузеры и системные клиенты отправляют через прокси только ИИ-домены.
+                <span className="mono">http://127.0.0.1:{state.route.bridge_port}/proxy.pac</span>.{" "}
+                {state.route.proxy_all_foreign
+                  ? "Сейчас через мост идут все зарубежные сайты (кроме .ru и локальных)."
+                  : "Браузеры и системные клиенты отправляют через прокси только ИИ-домены."}
               </span>
             </div>
             <button

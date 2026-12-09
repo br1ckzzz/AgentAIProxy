@@ -310,3 +310,29 @@ fn routing_treats_ipv4_mapped_ipv6_loopback_and_link_local_as_direct() {
         RouteAction::Direct
     );
 }
+
+#[test]
+fn routing_proxy_all_foreign_proxies_non_ai_foreign_sites_and_keeps_ru_local_direct() {
+    let mut routing = RoutingConfig {
+        proxy_all_foreign: true,
+        ..RoutingConfig::default()
+    };
+    routing
+        .direct_bypass_domains
+        .push(DomainRule::suffix("internal.company.com"));
+
+    assert_eq!(routing.classify("x.com"), RouteAction::Proxy);
+    assert_eq!(routing.classify("medium.com"), RouteAction::Proxy);
+    assert_eq!(routing.classify("api.openai.com"), RouteAction::Proxy);
+    assert_eq!(routing.classify("ya.ru"), RouteAction::Direct);
+    assert_eq!(
+        routing.classify("xn--d1acpjx3f.xn--p1ai"),
+        RouteAction::Direct
+    );
+    assert_eq!(routing.classify("localhost"), RouteAction::Direct);
+    assert_eq!(routing.classify("192.168.1.50"), RouteAction::Direct);
+    assert_eq!(
+        routing.classify("git.internal.company.com"),
+        RouteAction::Direct
+    );
+}

@@ -894,6 +894,27 @@ async fn update_app_paths_persists_overrides_and_resets_cleanly() {
             "auto-route preparation must not auto-patch unconfigured apps"
         );
 
+        // set_proxy_all_foreign toggles global foreign-site routing & PAC cleanly
+        let full_snap = coord.set_proxy_all_foreign(true).await.unwrap();
+        assert!(full_snap.proxy_all_foreign);
+        assert!(full_snap.windows_pac_enabled);
+        let st_full = coord.get_app_state().await;
+        assert!(st_full.routing.proxy_all_foreign);
+        assert_eq!(
+            st_full.routing.classify("medium.com"),
+            agent_ai_proxy_core::RouteAction::Proxy
+        );
+        assert_eq!(
+            st_full.routing.classify("yandex.ru"),
+            agent_ai_proxy_core::RouteAction::Direct
+        );
+        let sel_snap = coord.set_proxy_all_foreign(false).await.unwrap();
+        assert!(!sel_snap.proxy_all_foreign);
+        assert_eq!(
+            coord.get_app_state().await.routing.classify("medium.com"),
+            agent_ai_proxy_core::RouteAction::Direct
+        );
+
         // probe_and_apply_dpi works cleanly in offline test mode
         let probe_res = coord
             .probe_and_apply_dpi(agent_ai_proxy_core::AiService::Antigravity, false)

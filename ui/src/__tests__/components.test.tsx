@@ -50,6 +50,7 @@ const mockApi = vi.hoisted(() => ({
   saveRoutingRules: vi.fn(),
   scanExternalVpnProxies: vi.fn(),
   scanPublicTunnels: vi.fn(),
+  setProxyAllForeign: vi.fn(),
   toggleSplitWintun: vi.fn(),
   toggleWindowsPac: vi.fn(),
   toggleWindowsProxyEnv: vi.fn(),
@@ -66,7 +67,7 @@ import { ConnectionPage } from "../pages/ConnectionPage";
 import { LogsPage } from "../pages/LogsPage";
 
 const BASE_STATE: AppStateSnapshot = {
-  version: "0.5.3",
+  version: "0.5.4",
   theme: "dark",
   check_prereleases: false,
   github_pat_configured: false,
@@ -85,6 +86,7 @@ const BASE_STATE: AppStateSnapshot = {
     windows_proxy_env_enabled: false,
     system_nrpt_enabled: false,
     public_pool_enabled: true,
+    proxy_all_foreign: false,
   },
   routing: {
     ai_domains: [{ kind: "suffix", pattern: "openai.com" }],
@@ -93,6 +95,7 @@ const BASE_STATE: AppStateSnapshot = {
     smart_dns_domains: [],
     updater_domains: [],
     block_updater_domains: false,
+    proxy_all_foreign: false,
   },
   active_dns_id: "comss",
   public_sources: [],
@@ -353,6 +356,17 @@ describe("ConnectionPage component", () => {
     fireEvent.click(screen.getByRole("button", { name: "Найти VPN-клиенты" }));
     await waitFor(() => {
       expect(mockApi.scanExternalVpnProxies).toHaveBeenCalledTimes(1);
+    });
+
+    // 5. Toggle proxy all foreign websites (for Antigravity built-in browser & PAC)
+    mockApi.setProxyAllForeign.mockResolvedValue({
+      ...BASE_STATE.route,
+      proxy_all_foreign: true,
+      windows_pac_enabled: true,
+    });
+    fireEvent.click(screen.getByRole("switch", { name: "Проксировать все зарубежные сайты" }));
+    await waitFor(() => {
+      expect(mockApi.setProxyAllForeign).toHaveBeenCalledWith(true);
     });
   });
 });

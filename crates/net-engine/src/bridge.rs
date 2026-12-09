@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
 
-use crate::pac::generate_pac;
+use crate::pac::generate_pac_with_options;
 use crate::upstream::{BoxedStream, PrefixedStream, UpstreamTarget, dial_upstream};
 use crate::{NetError, Result};
 
@@ -148,7 +148,12 @@ impl BridgeState {
 
     fn pac_script(&self, browser_fallback: bool) -> String {
         let routing = self.routing.read().unwrap_or_else(|p| p.into_inner());
-        generate_pac(&routing, self.bound_port, browser_fallback)
+        generate_pac_with_options(
+            &routing,
+            self.bound_port,
+            browser_fallback,
+            self.full_proxy_mode(),
+        )
     }
 }
 

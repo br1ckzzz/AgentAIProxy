@@ -111,6 +111,8 @@ pub struct RoutingConfig {
     pub smart_dns_domains: Vec<DomainRule>,
     pub updater_domains: Vec<DomainRule>,
     pub block_updater_domains: bool,
+    #[serde(default)]
+    pub proxy_all_foreign: bool,
 }
 
 impl Default for RoutingConfig {
@@ -122,6 +124,7 @@ impl Default for RoutingConfig {
             smart_dns_domains: Vec::new(),
             updater_domains: default_updater_domains(),
             block_updater_domains: false,
+            proxy_all_foreign: false,
         }
     }
 }
@@ -169,8 +172,13 @@ impl RoutingConfig {
             return RouteAction::SmartDns;
         }
 
-        // 5. Selective split-tunnel by default: normal internet stays direct.
-        RouteAction::Direct
+        // 5. Either proxy all remaining non-local/non-RU hosts (e.g. built-in IDE/browser mode)
+        // or keep regular internet direct by default.
+        if self.proxy_all_foreign {
+            RouteAction::Proxy
+        } else {
+            RouteAction::Direct
+        }
     }
 }
 

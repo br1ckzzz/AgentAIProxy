@@ -78,6 +78,7 @@ export interface RoutingConfig {
   smart_dns_domains: DomainRule[];
   updater_domains: DomainRule[];
   block_updater_domains: boolean;
+  proxy_all_foreign?: boolean;
 }
 
 export type LogLevel = "TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR";
@@ -121,6 +122,7 @@ export interface RouteStateSnapshot {
   windows_proxy_env_enabled: boolean;
   system_nrpt_enabled: boolean;
   public_pool_enabled: boolean;
+  proxy_all_foreign?: boolean;
 }
 
 export interface SidecarStatus {

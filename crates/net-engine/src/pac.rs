@@ -1,11 +1,20 @@
 use agent_ai_proxy_core::{DomainMatchKind, DomainRule, RoutingConfig};
 
-/// Generates a selective Windows/Browser Proxy Auto-Config (`proxy.pac`) script.
+/// Generates a Windows/Browser Proxy Auto-Config (`proxy.pac`) script from `routing`.
 ///
-/// Loopback, LAN/RFC1918, `.ru`/`.su`/`.рф`, and non-routed domains ALWAYS return `"DIRECT"`.
-/// Only configured AI/custom proxy domains (and optional blocked updater hosts) route through
-/// `127.0.0.1:<port>`.
+/// Loopback, LAN/RFC1918, `.ru`/`.su`/`.рф`, and explicit direct bypass rules ALWAYS return `"DIRECT"`.
 pub fn generate_pac(routing: &RoutingConfig, port: u16, browser_fallback: bool) -> String {
+    generate_pac_with_options(routing, port, browser_fallback, false)
+}
+
+/// Generates a PAC script allowing an optional runtime override (`force_proxy_all_foreign`) to
+/// route all non-local/non-RU hosts through `127.0.0.1:<port>`.
+pub fn generate_pac_with_options(
+    routing: &RoutingConfig,
+    port: u16,
+    browser_fallback: bool,
+    force_proxy_all_foreign: bool,
+) -> String {
     let proxy_directive = if browser_fallback {
         format!("PROXY 127.0.0.1:{port}; DIRECT")
     } else {
@@ -25,6 +34,11 @@ pub fn generate_pac(routing: &RoutingConfig, port: u16, browser_fallback: bool) 
     let proxy_js = encode_rules_js(&proxy_rules);
     let proxy_directive_js = serde_json::to_string(&proxy_directive)
         .unwrap_or_else(|_| format!("\"PROXY 127.0.0.1:{port}\""));
+    let default_return = if routing.proxy_all_foreign || force_proxy_all_foreign {
+        "_PROXY_DIRECTIVE"
+    } else {
+        "\"DIRECT\""
+    };
 
     format!(
         r#"function _normalizeHost(host) {{
@@ -84,7 +98,7 @@ function FindProxyForURL(url, host) {{
   if (_matchesRules(h, _DIRECT_RULES)) return "DIRECT";
   if (_matchesRules(h, _UPDATER_RULES)) return _PROXY_DIRECTIVE;
   if (_matchesRules(h, _PROXY_RULES)) return _PROXY_DIRECTIVE;
-  return "DIRECT";
+  return {default_return};
 }}
 "#
     )
@@ -167,5 +181,11 @@ mod tests {
         assert_eq!(pac.matches("[1,\"xn--p1ai\"]").count(), 1);
         assert!(pac.contains("xn--e1afmkfd.xn--p1ai"));
         assert!(pac.contains("\\u0442\\u0435\\u0441\\u0442"));
+        assert!(pac.contains("return \"DIRECT\";\n}"));
+
+        let full_pac = generate_pac_with_options(&routing, 18080, true, true);
+        assert!(full_pac.is_ascii());
+        assert!(full_pac.contains("return _PROXY_DIRECTIVE;\n}"));
+        assert!(full_pac.contains("if (_matchesRules(h, _DIRECT_RULES)) return \"DIRECT\";"));
     }
 }

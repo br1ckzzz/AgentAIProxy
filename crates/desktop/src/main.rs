@@ -132,6 +132,7 @@ fn main() -> ExitCode {
             commands::toggle_windows_proxy_env,
             commands::export_browser_extension,
             commands::save_routing_rules,
+            commands::set_proxy_all_foreign,
             commands::save_bridge_ports,
             commands::list_subscriptions,
             commands::add_subscription,

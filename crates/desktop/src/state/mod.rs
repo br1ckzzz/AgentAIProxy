@@ -474,6 +474,7 @@ impl AppCoordinator {
             windows_proxy_env_enabled: flags.windows_proxy_env_enabled,
             system_nrpt_enabled: flags.system_nrpt_enabled,
             public_pool_enabled: cfg.public_pool_enabled,
+            proxy_all_foreign: cfg.routing.proxy_all_foreign,
         }
     }
 

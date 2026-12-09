@@ -1158,9 +1158,47 @@ impl AppCoordinator {
         *self.routing.write().unwrap_or_else(|p| p.into_inner()) = routing.clone();
         self.dns_router.clear_cache();
         self.persist_config(&updated)?;
+        let _ = self.export_browser_extension_cmd(None);
         self.sync_elevated_runtime_if_active().await;
         self.emit_route_state();
         Ok(routing)
+    }
+
+    pub async fn set_proxy_all_foreign(&self, enabled: bool) -> Result<RouteStateSnapshot> {
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.routing.proxy_all_foreign = enabled;
+            cfg.clone()
+        };
+        *self.routing.write().unwrap_or_else(|p| p.into_inner()) = updated.routing.clone();
+        self.dns_router.clear_cache();
+        self.persist_config(&updated)?;
+        let _ = self.export_browser_extension_cmd(None);
+
+        // Enable Windows PAC when activating full foreign-site routing so Antigravity's
+        // built-in browser / WebView2 / managed Chrome pick up `/proxy.pac` immediately,
+        // and nudge WinINET cache refresh if PAC is already active.
+        if !self.is_test {
+            let pac_active = self.route_state_snapshot().windows_pac_enabled;
+            if enabled || pac_active {
+                let _ = self.toggle_windows_pac(true).await;
+            }
+        } else if enabled {
+            let _ = self.toggle_windows_pac(true).await;
+        }
+
+        self.sync_elevated_runtime_if_active().await;
+        self.logger.push(
+            LogLevel::Info,
+            "Routing",
+            if enabled {
+                "Enabled proxy routing for all foreign sites (including Antigravity built-in browser; .ru and local stay direct)"
+            } else {
+                "Restored selective AI-domain routing mode"
+            },
+        );
+        self.emit_route_state();
+        Ok(self.route_state_snapshot())
     }
 
     // -------------------------------------------------------------------------
