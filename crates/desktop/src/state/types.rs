@@ -276,11 +276,17 @@ impl From<DpiProbeReport> for DpiProbeReportView {
     }
 }
 
-/// Summary of Windows PAC and client-app launch preparation applied after a route check passes.
+/// Summary of Windows system routing, extension sync, and existing app checks applied after a route check passes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchPrepSummary {
     pub pac_enabled: bool,
     pub pac_note: Option<String>,
+    #[serde(default)]
+    pub proxy_env_enabled: bool,
+    #[serde(default)]
+    pub proxy_env_note: Option<String>,
+    #[serde(default)]
+    pub extension_synced: bool,
     pub configured_apps: Vec<String>,
     pub failed_apps: Vec<String>,
     pub running_app_warnings: Vec<String>,

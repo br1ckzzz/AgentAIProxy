@@ -201,7 +201,8 @@ pub fn normalize_host(input: &str) -> String {
     without_port.trim_end_matches('.').to_ascii_lowercase()
 }
 
-fn is_local_or_private_host(host: &str) -> bool {
+/// Returns `true` for localhost, `.local`/`.lan`/`.internal` suffixes, and non-public IP literals.
+pub fn is_local_or_private_host(host: &str) -> bool {
     if host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
@@ -268,12 +269,20 @@ fn default_direct_bypass_domains() -> Vec<DomainRule> {
 
 fn default_ai_domains() -> Vec<DomainRule> {
     [
-        // Antigravity & Google AI / Gemini / OAuth
+        // Antigravity & Google AI / Gemini / Flow / OAuth & Account Switcher
         "googleapis.com",
         "antigravity.google",
         "gemini.google.com",
+        "labs.google",
+        "flow.google",
+        "notebooklm.google.com",
+        "jules.google.com",
         "clients6.google.com",
         "accounts.google.com",
+        "myaccount.google.com",
+        "ogs.google.com",
+        "accounts.youtube.com",
+        "gds.google.com",
         "consent.google.com",
         "apis.google.com",
         "developers.google.com",

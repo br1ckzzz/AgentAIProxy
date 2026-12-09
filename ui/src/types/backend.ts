@@ -412,6 +412,9 @@ export interface SystemConflictReport {
 export interface LaunchPrepSummary {
   pac_enabled: boolean;
   pac_note: string | null;
+  proxy_env_enabled?: boolean;
+  proxy_env_note?: string | null;
+  extension_synced?: boolean;
   configured_apps: string[];
   failed_apps: string[];
   running_app_warnings: string[];

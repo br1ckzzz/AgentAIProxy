@@ -263,12 +263,15 @@ impl AppCoordinator {
             is_test,
         };
 
-        if !is_test && prev_wintun_enabled {
-            coord.logger.push(
-                LogLevel::Warn,
-                "Wintun",
-                "Split-tunnel Wintun was enabled in previous session; re-enable it to start the elevated helper",
-            );
+        if !is_test {
+            coord.sync_bundled_sidecars_from_install_dir().await;
+            if prev_wintun_enabled {
+                coord.logger.push(
+                    LogLevel::Warn,
+                    "Wintun",
+                    "Split-tunnel Wintun was enabled in previous session; re-enable it to start the elevated helper",
+                );
+            }
         }
 
         if let Some(handle) = coord.current_app_handle() {

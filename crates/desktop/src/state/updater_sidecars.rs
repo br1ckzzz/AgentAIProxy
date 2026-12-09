@@ -599,11 +599,11 @@ impl AppCoordinator {
         })
     }
 
-    /// Ensures `kind` (`xray.exe` / `wintun.dll`) is present and SHA-256 verified in
-    /// `%LOCALAPPDATA%\AgentAIProxy\bin`, copying an adjacent portable copy if present or
-    /// automatically downloading it when running interactively (`!self.is_test`).
-    pub(super) async fn ensure_sidecar_ready(&self, kind: SidecarKind) -> Result<PathBuf> {
-        let _guard = self.sidecar_lock(kind).lock().await;
+    async fn try_sync_local_or_bundled_sidecar_locked(
+        &self,
+        kind: SidecarKind,
+        copy_bundled: bool,
+    ) -> Result<Option<PathBuf>> {
         let artifact = pinned_artifacts()
             .iter()
             .find(|a| a.kind == kind)
@@ -624,39 +624,36 @@ impl AppCoordinator {
         .await
         .map_err(|e| DesktopError::Archive(format!("sidecar verify task failed: {e}")))?;
         if local_valid {
-            return Ok(target);
+            return Ok(Some(target));
         }
 
-        if self.is_test {
-            return Err(DesktopError::NotFound(format!(
-                "{} is not installed (automatic sidecar provisioning disabled in test mode)",
-                artifact.file_name
-            )));
+        if !copy_bundled {
+            return Ok(None);
         }
 
         // 2. Check portable binary adjacent to AgentAIProxy.exe (`<dir>\<name>` or `<dir>\bin\<name>`)
         if let Ok(install_dir) = self.resolve_install_dir() {
             let candidates = [
-                install_dir.join(artifact.file_name),
                 install_dir.join("bin").join(artifact.file_name),
+                install_dir.join(artifact.file_name),
             ];
             let target_dest = target.clone();
             let bin_dir_create = bin_dir.clone();
-            let copied = tokio::task::spawn_blocking(move || -> Result<bool> {
+            let copied_from = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>> {
                 for cand in candidates {
                     if cand.is_file() && verify_file_sha256(&cand, expected_sha).unwrap_or(false) {
                         std::fs::create_dir_all(&bin_dir_create)?;
                         let bytes = std::fs::read(&cand)?;
                         write_atomic_bytes(&target_dest, &bytes)?;
-                        return Ok(true);
+                        return Ok(Some(cand));
                     }
                 }
-                Ok(false)
+                Ok(None)
             })
             .await
             .map_err(|e| DesktopError::Archive(format!("portable sidecar check failed: {e}")))??;
 
-            if copied {
+            if let Some(src) = copied_from {
                 if let Ok(meta) = tokio::fs::metadata(&target).await {
                     self.record_sidecar_hash_cache(
                         artifact.kind,
@@ -665,8 +662,69 @@ impl AppCoordinator {
                         true,
                     );
                 }
-                return Ok(target);
+                self.logger.push(
+                    LogLevel::Info,
+                    "Sidecars",
+                    format!(
+                        "Synced bundled {} {} from {} (SHA-256 OK)",
+                        artifact.id,
+                        artifact.version,
+                        src.display()
+                    ),
+                );
+                return Ok(Some(target));
             }
+        }
+
+        Ok(None)
+    }
+
+    /// Copies SHA-256-verified bundled sidecars (`bin/xray.exe`, `bin/wintun.dll`) from the
+    /// portable install directory into `%LOCALAPPDATA%\AgentAIProxy\bin` so fresh installs work offline.
+    pub(super) async fn sync_bundled_sidecars_from_install_dir(&self) {
+        if self.is_test {
+            return;
+        }
+        for artifact in pinned_artifacts() {
+            let _guard = self.sidecar_lock(artifact.kind).lock().await;
+            if let Err(err) = self
+                .try_sync_local_or_bundled_sidecar_locked(artifact.kind, true)
+                .await
+            {
+                self.logger.push(
+                    LogLevel::Warn,
+                    "Sidecars",
+                    format!(
+                        "Bundled sync check failed for {}: {}",
+                        artifact.file_name,
+                        redact_secrets(&err.to_string())
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Ensures `kind` (`xray.exe` / `wintun.dll`) is present and SHA-256 verified in
+    /// `%LOCALAPPDATA%\AgentAIProxy\bin`, copying an adjacent portable copy if present or
+    /// automatically downloading it when running interactively (`!self.is_test`).
+    pub(super) async fn ensure_sidecar_ready(&self, kind: SidecarKind) -> Result<PathBuf> {
+        let _guard = self.sidecar_lock(kind).lock().await;
+        if let Some(path) = self
+            .try_sync_local_or_bundled_sidecar_locked(kind, !self.is_test)
+            .await?
+        {
+            return Ok(path);
+        }
+
+        if self.is_test {
+            let file_name = pinned_artifacts()
+                .iter()
+                .find(|a| a.kind == kind)
+                .map(|a| a.file_name)
+                .unwrap_or("sidecar");
+            return Err(DesktopError::NotFound(format!(
+                "{file_name} is not installed (automatic sidecar provisioning disabled in test mode)"
+            )));
         }
 
         // 3. Auto-download & verify SHA-256 seamlessly on first activation

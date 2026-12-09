@@ -209,11 +209,14 @@ impl AppCoordinator {
         auto_apply_launch: bool,
     ) -> Result<ActionRouteResult> {
         let _route_guard = self.route_op_lock.lock().await;
+        if !self.is_test {
+            let _ = self.scan_external_vpn_proxies().await;
+        }
         let res = self
             .run_auto_route_locked(service, public_pool_enabled, false, false)
             .await?;
         let launch_prep = if res.probe.ok && auto_apply_launch {
-            Some(self.prepare_route_for_launch(true).await)
+            Some(self.prepare_route_for_launch().await)
         } else {
             None
         };
@@ -374,7 +377,7 @@ impl AppCoordinator {
             self.emit_route_state();
 
             let launch_prep = if auto_apply_launch {
-                Some(self.prepare_route_for_launch(true).await)
+                Some(self.prepare_route_for_launch().await)
             } else {
                 None
             };
@@ -455,7 +458,7 @@ impl AppCoordinator {
 
         if self.is_test {
             let launch_prep = if auto_apply_launch {
-                Some(self.prepare_route_for_launch(false).await)
+                Some(self.prepare_route_for_launch().await)
             } else {
                 None
             };
@@ -497,7 +500,7 @@ impl AppCoordinator {
             let _ = self.set_dpi_strategy_locked(prev_strategy).await;
         }
         let launch_prep = if res.probe.ok && auto_apply_launch {
-            Some(self.prepare_route_for_launch(true).await)
+            Some(self.prepare_route_for_launch().await)
         } else {
             None
         };
@@ -522,7 +525,7 @@ impl AppCoordinator {
         let _route_guard = self.route_op_lock.lock().await;
         if self.is_test {
             let launch_prep = if auto_apply_launch {
-                Some(self.prepare_route_for_launch(false).await)
+                Some(self.prepare_route_for_launch().await)
             } else {
                 None
             };
@@ -570,7 +573,7 @@ impl AppCoordinator {
             let _ = self.set_dpi_strategy_locked(prev_strategy).await;
         }
         let launch_prep = if res.probe.ok && auto_apply_launch {
-            Some(self.prepare_route_for_launch(true).await)
+            Some(self.prepare_route_for_launch().await)
         } else {
             None
         };
@@ -587,14 +590,13 @@ impl AppCoordinator {
         })
     }
 
-    pub(super) async fn prepare_route_for_launch(
-        &self,
-        setup_installed_apps: bool,
-    ) -> LaunchPrepSummary {
+    pub(super) async fn prepare_route_for_launch(&self) -> LaunchPrepSummary {
         let mut summary = LaunchPrepSummary::default();
 
         if self.is_test {
             summary.pac_enabled = self.toggle_windows_pac(true).await.is_ok();
+            summary.proxy_env_enabled = self.toggle_windows_proxy_env(true).await.is_ok();
+            summary.extension_synced = self.export_browser_extension_cmd(None).is_ok();
             return summary;
         }
 
@@ -605,6 +607,30 @@ impl AppCoordinator {
                 summary.pac_note = Some(redact_secrets(&err.to_string()));
             }
         }
+
+        match self.toggle_windows_proxy_env(true).await {
+            Ok(enabled) => summary.proxy_env_enabled = enabled,
+            Err(err) => {
+                summary.proxy_env_enabled = self.route_state_snapshot().windows_proxy_env_enabled;
+                summary.proxy_env_note = Some(redact_secrets(&err.to_string()));
+            }
+        }
+
+        match self.export_browser_extension_cmd(None) {
+            Ok(_) => summary.extension_synced = true,
+            Err(err) => {
+                self.logger.push(
+                    LogLevel::Warn,
+                    "Extension",
+                    format!(
+                        "Не удалось обновить расширение браузера: {}",
+                        redact_secrets(&err.to_string())
+                    ),
+                );
+            }
+        }
+
+        self.sync_elevated_runtime_if_active().await;
 
         let apps = self.scan_apps().await.unwrap_or_default();
         let shim_res = self.resolve_shim_exe();
@@ -620,42 +646,35 @@ impl AppCoordinator {
                 let shim_exe = match shim_res {
                     Ok(p) => p,
                     Err(err) => {
-                        failed.push(redact_secrets(&format!(
-                            "Настройка ярлыков пропущена: {err}"
-                        )));
+                        if apps.iter().any(|app| app.installed && app.configured) {
+                            failed.push(redact_secrets(&format!(
+                                "Проверка уже настроенных ярлыков пропущена: {err}"
+                            )));
+                        }
                         return (configured, failed, running);
                     }
                 };
 
+                // Only verify/repair apps the user explicitly configured previously;
+                // never auto-patch unconfigured installed apps.
                 for app in &apps {
-                    if !app.installed || app.exe_path.is_none() {
+                    if !app.installed || !app.configured || app.exe_path.is_none() {
                         continue;
                     }
-                    if app.configured {
-                        match verify_and_repair_app(app, &shim_exe, port, &backup_dir, true) {
-                            Ok(rep) if rep.ok => {
-                                if rep.repaired {
-                                    configured.push(app.display_name.clone());
-                                }
+                    match verify_and_repair_app(app, &shim_exe, port, &backup_dir, true) {
+                        Ok(rep) if rep.ok => {
+                            if rep.repaired {
+                                configured.push(app.display_name.clone());
                             }
-                            Ok(_) | Err(_) => match setup_app(app, &shim_exe, port, &backup_dir) {
-                                Ok(_) => configured.push(app.display_name.clone()),
-                                Err(err) => failed.push(format!(
-                                    "{}: {}",
-                                    app.display_name,
-                                    redact_secrets(&err.to_string())
-                                )),
-                            },
                         }
-                    } else if setup_installed_apps {
-                        match setup_app(app, &shim_exe, port, &backup_dir) {
+                        Ok(_) | Err(_) => match setup_app(app, &shim_exe, port, &backup_dir) {
                             Ok(_) => configured.push(app.display_name.clone()),
                             Err(err) => failed.push(format!(
                                 "{}: {}",
                                 app.display_name,
                                 redact_secrets(&err.to_string())
                             )),
-                        }
+                        },
                     }
                 }
 

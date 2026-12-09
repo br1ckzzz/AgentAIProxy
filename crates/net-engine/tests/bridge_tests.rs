@@ -1151,3 +1151,123 @@ async fn bridge_fails_closed_when_smart_dns_fails() {
 
     bridge.shutdown();
 }
+
+#[tokio::test]
+async fn bridge_extension_mode_requires_header_and_toggles_full_proxy_for_non_ai_hosts() {
+    let routing = Arc::new(RwLock::new(RoutingConfig::default()));
+    let bridge = LocalProxyBridge::start(
+        0,
+        None,
+        UpstreamTarget::Direct,
+        routing,
+        DpiStrategy::Off,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let port = bridge.bound_port();
+    assert!(!bridge.full_proxy_mode());
+
+    // 1. Missing X-AgentAIProxy-Extension header -> 403 Forbidden
+    let mut unauth = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    unauth
+        .write_all(
+            b"POST /extension-mode?full=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut unauth_resp = String::new();
+    unauth.read_to_string(&mut unauth_resp).await.unwrap();
+    assert!(
+        unauth_resp.starts_with("HTTP/1.1 403"),
+        "got: {unauth_resp}"
+    );
+    assert!(!bridge.full_proxy_mode());
+
+    // 2. With extension header -> enables full-browser mode; non-AI host uses Proxy while .ru/localhost in selective mode stays Direct when disabled
+    let mut enable = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    enable
+        .write_all(
+            b"POST /extension-mode?full=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-AgentAIProxy-Extension: 1\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut enable_resp = String::new();
+    enable.read_to_string(&mut enable_resp).await.unwrap();
+    assert!(
+        enable_resp.starts_with("HTTP/1.1 200"),
+        "got: {enable_resp}"
+    );
+    assert!(
+        enable_resp.contains("\"full_proxy\":true"),
+        "got: {enable_resp}"
+    );
+    assert!(bridge.full_proxy_mode());
+
+    // 3. Connect through upstream mock SOCKS5 for a normally Direct host (`example.org`) and confirm it is routed via Proxy when full_proxy_mode is on
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = proxy_hits.clone();
+    let target_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_echo.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = target_echo.accept().await {
+            let _ = s.write_all(b"VIA-PROXY").await;
+        }
+    });
+    let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_port = socks_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = socks_listener.accept().await {
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf).await;
+            let _ = s.write_all(&[0x05, 0x00]).await;
+            let _ = s.read(&mut buf).await;
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = s
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await;
+            let mut up = TcpStream::connect(("127.0.0.1", target_port))
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+        }
+    });
+
+    bridge.swap_upstream(UpstreamTarget::Socks5h {
+        host: "127.0.0.1".to_string(),
+        port: socks_port,
+        auth: None,
+    });
+
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    client
+        .write_all(b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = [0u8; 64];
+    let n = client.read(&mut head).await.unwrap();
+    assert!(String::from_utf8_lossy(&head[..n]).contains("200 Connection Established"));
+    let mut payload = vec![0u8; 9];
+    client.read_exact(&mut payload).await.unwrap();
+    assert_eq!(&payload, b"VIA-PROXY");
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+    // 4. Disable full mode
+    let mut disable = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    disable
+        .write_all(
+            b"POST /extension-mode?full=0 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-AgentAIProxy-Extension: 1\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut disable_resp = String::new();
+    disable.read_to_string(&mut disable_resp).await.unwrap();
+    assert!(
+        disable_resp.contains("\"full_proxy\":false"),
+        "got: {disable_resp}"
+    );
+    assert!(!bridge.full_proxy_mode());
+
+    bridge.shutdown();
+}

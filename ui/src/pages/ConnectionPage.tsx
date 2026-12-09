@@ -719,13 +719,22 @@ export function ConnectionPage({
     if (lastActionResult.launch_prep.pac_enabled) {
       prepSummaryParts.push("✓ Селективный PAC включён");
     }
+    if (lastActionResult.launch_prep.proxy_env_enabled) {
+      prepSummaryParts.push("✓ Переменные среды прокси");
+    }
+    if (lastActionResult.launch_prep.extension_synced) {
+      prepSummaryParts.push("✓ Расширение обновлено");
+    }
     if (lastActionResult.launch_prep.configured_apps.length > 0) {
       prepSummaryParts.push(
-        `✓ Применено к: ${lastActionResult.launch_prep.configured_apps.join(", ")}`,
+        `✓ Обновлены настроенные: ${lastActionResult.launch_prep.configured_apps.join(", ")}`,
       );
     }
     if (lastActionResult.launch_prep.pac_note) {
       prepSummaryParts.push(`⚠ PAC: ${lastActionResult.launch_prep.pac_note}`);
+    }
+    if (lastActionResult.launch_prep.proxy_env_note) {
+      prepSummaryParts.push(`⚠ Proxy ENV: ${lastActionResult.launch_prep.proxy_env_note}`);
     }
   }
 

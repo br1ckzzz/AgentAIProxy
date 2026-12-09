@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::routing::RoutingConfig;
+use crate::routing::{DomainRule, RoutingConfig};
 use crate::{CoreError, Result};
 
 /// Current configuration schema version.
@@ -302,7 +302,10 @@ impl ConfigStore {
         };
 
         match serde_json::from_str::<AppConfig>(&raw) {
-            Ok(cfg) if cfg.version == CONFIG_VERSION => Ok(cfg),
+            Ok(mut cfg) if cfg.version == CONFIG_VERSION => {
+                ensure_google_flow_domains(&mut cfg.routing);
+                Ok(cfg)
+            }
             Ok(cfg) => {
                 self.quarantine_corrupt(
                     &path,
@@ -580,4 +583,33 @@ fn default_blocked_countries() -> Vec<String> {
         .into_iter()
         .map(str::to_string)
         .collect()
+}
+
+/// Ensures existing `config.v1.json` installs pick up newly added Google Flow & account-switcher
+/// domains unless explicitly overridden in `direct_bypass_domains`.
+fn ensure_google_flow_domains(routing: &mut RoutingConfig) {
+    const ADDED_DOMAINS: &[&str] = &[
+        "labs.google",
+        "flow.google",
+        "notebooklm.google.com",
+        "jules.google.com",
+        "myaccount.google.com",
+        "ogs.google.com",
+        "accounts.youtube.com",
+        "gds.google.com",
+    ];
+    for &domain in ADDED_DOMAINS {
+        let already_proxied = routing.ai_domains.iter().any(|r| r.matches(domain))
+            || routing
+                .custom_proxy_domains
+                .iter()
+                .any(|r| r.matches(domain));
+        let bypassed = routing
+            .direct_bypass_domains
+            .iter()
+            .any(|r| r.matches(domain));
+        if !already_proxied && !bypassed {
+            routing.ai_domains.push(DomainRule::suffix(domain));
+        }
+    }
 }

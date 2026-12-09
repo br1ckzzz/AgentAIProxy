@@ -106,6 +106,9 @@ function classifyTabHost(urlStr, state) {
   if (isLocalOrPrivateHost(host)) {
     return { host, route: "direct" };
   }
+  if (state.fullProxyMode) {
+    return { host, route: "bridge" };
+  }
   const rules = state.activePacRules || {};
   if (matchesRules(host, rules.direct)) {
     return { host, route: "direct" };
@@ -153,12 +156,16 @@ function setFeedback(message, kind) {
 
 function setBusy(buttonKind, busy) {
   const toggleBtn = document.getElementById("toggleBtn");
+  const fullModeBtn = document.getElementById("fullModeBtn");
   const refreshBtn = document.getElementById("refreshBtn");
   const refreshLabel = document.getElementById("refreshLabel");
   const statusPill = document.getElementById("statusPill");
   const statusText = document.getElementById("statusText");
 
   toggleBtn.disabled = busy;
+  if (fullModeBtn) {
+    fullModeBtn.disabled = busy;
+  }
   refreshBtn.disabled = busy;
 
   if (busy && buttonKind === "refresh") {
@@ -177,6 +184,7 @@ async function renderState(overrideState, feedbackMessage, feedbackKind) {
     overrideState ||
     (await chrome.storage.local.get({
       enabled: true,
+      fullProxyMode: false,
       status: "unknown",
       bridgePort: 18080,
       bridgeReachable: null,
@@ -195,9 +203,12 @@ async function renderState(overrideState, feedbackMessage, feedbackKind) {
   const tabRoute = document.getElementById("tabRoute");
   const checkedVal = document.getElementById("checkedVal");
   const toggleBtn = document.getElementById("toggleBtn");
+  const fullModeBtn = document.getElementById("fullModeBtn");
 
   const pillMap = {
-    pac_active: { cls: "ok", text: "Мост активен" },
+    pac_active: state.fullProxyMode
+      ? { cls: "full", text: "Весь браузер" }
+      : { cls: "ok", text: "Мост активен" },
     proxy_conflict: { cls: "warn", text: "Конфликт прокси" },
     direct_fallback: { cls: "err", text: "Мост офлайн" },
     disabled: { cls: "paused", text: "Пауза" },
@@ -221,9 +232,14 @@ async function renderState(overrideState, feedbackMessage, feedbackKind) {
   }
 
   if (state.status === "pac_active") {
-    const count = Number(state.proxyRuleCount || 0);
-    modeVal.textContent = count > 0 ? `Выборочный PAC (${count} правил)` : "Выборочный PAC";
-    modeVal.className = "val ok";
+    if (state.fullProxyMode) {
+      modeVal.textContent = "Весь браузер (вход)";
+      modeVal.className = "val full";
+    } else {
+      const count = Number(state.proxyRuleCount || 0);
+      modeVal.textContent = count > 0 ? `Выборочный PAC (${count} правил)` : "Выборочный PAC";
+      modeVal.className = "val ok";
+    }
   } else if (state.status === "proxy_conflict") {
     modeVal.textContent = "Конфликт прокси";
     modeVal.className = "val warn";
@@ -257,11 +273,19 @@ async function renderState(overrideState, feedbackMessage, feedbackKind) {
   checkedVal.className = state.lastCheckedAt ? "val" : "val muted";
 
   toggleBtn.textContent = state.enabled ? "Поставить на паузу" : "Включить через мост";
+  if (fullModeBtn) {
+    const fullActive = Boolean(state.enabled && state.fullProxyMode);
+    fullModeBtn.textContent = fullActive
+      ? "Вернуть: только ИИ-домены"
+      : "Весь браузер через мост (вход)";
+    fullModeBtn.className = fullActive ? "full-active" : "secondary";
+  }
 
   if (feedbackMessage) {
     setFeedback(feedbackMessage, feedbackKind);
   } else if (state.error) {
-    const autoKind = state.status === "proxy_conflict" ? "warn" : "err";
+    const autoKind =
+      state.status === "proxy_conflict" || state.status === "pac_active" ? "warn" : "err";
     setFeedback(state.error, autoKind);
   } else {
     setFeedback("", "neutral");
@@ -324,6 +348,42 @@ document.getElementById("toggleBtn").addEventListener("click", async () => {
     setFeedback(String(err), "err");
   } finally {
     setBusy("toggle", false);
+  }
+});
+
+document.getElementById("fullModeBtn").addEventListener("click", async () => {
+  setBusy("full", true);
+  try {
+    const stored = await chrome.storage.local.get({ fullProxyMode: false });
+    const nextFull = !stored.fullProxyMode;
+    const resp = await chrome.runtime.sendMessage({
+      type: "setFullProxyMode",
+      fullProxyMode: nextFull
+    });
+    if (!resp || !resp.ok || !resp.state) {
+      setFeedback((resp && resp.error) || "Не удалось переключить режим браузера", "err");
+      await renderState();
+      return;
+    }
+    const st = resp.state;
+    if (st.error) {
+      await renderState(st, st.error, st.status === "pac_active" ? "warn" : "err");
+    } else if (st.status === "pac_active" && st.fullProxyMode) {
+      await renderState(
+        st,
+        "Временный режим: весь трафик браузера (кроме LAN) идёт через мост",
+        "ok"
+      );
+    } else if (st.status === "pac_active") {
+      await renderState(st, "Возвращён выборочный режим (только ИИ-домены)", "ok");
+    } else {
+      const fb = buildRecheckFeedback(st);
+      await renderState(st, fb.message, fb.kind);
+    }
+  } catch (err) {
+    setFeedback(String(err), "err");
+  } finally {
+    setBusy("full", false);
   }
 });
 

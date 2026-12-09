@@ -112,7 +112,9 @@ export function AppsPage({
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [lastReportText, setLastReportText] = useState<string | null>(null);
+  const [lastReport, setLastReport] = useState<{ tone: "success" | "warn"; text: string } | null>(
+    null,
+  );
   const [lastProbe, setLastProbe] = useState<ServiceProbeResult | null>(null);
 
   // Add custom app modal state
@@ -158,7 +160,7 @@ export function AppsPage({
   }, [selectedApp?.id, selectedApp?.exe_path, selectedApp?.config_path]);
 
   useEffect(() => {
-    setLastReportText(null);
+    setLastReport(null);
     setLastProbe(null);
   }, [selectedApp?.id]);
 
@@ -540,7 +542,7 @@ export function AppsPage({
                           `Обновлено ярлыков: ${rep.modified_shortcuts.length}`,
                           `Создано CLI-обёрток: ${rep.created_shims.length}`,
                         ].join(" · ");
-                        setLastReportText(`Настройка запуска выполнена. ${summary}`);
+                        setLastReport({ tone: "success", text: `Настройка запуска выполнена. ${summary}` });
                         onNotify("success", `Запуск «${selectedApp.display_name}» настроен.`);
                       })
                     }
@@ -570,14 +572,15 @@ export function AppsPage({
                           }
                         }
                         const pid = await launchApp(selectedApp.id);
-                        setLastReportText(
-                          [
+                        setLastReport({
+                          tone: "success",
+                          text: [
                             preflightNote,
                             `Запущено через локальный мост 127.0.0.1:${route.bridge_port} (PID ${pid}).`,
                           ]
                             .filter(Boolean)
                             .join(" "),
-                        );
+                        });
                         onNotify(
                           preflightWarn ? "warn" : "success",
                           preflightNote
@@ -593,14 +596,15 @@ export function AppsPage({
                   <button
                     type="button"
                     className="btn"
-                    disabled={busyAction !== null}
+                    disabled={busyAction !== null || !selectedApp.configured}
                     onClick={() =>
                       void runSelectedAction("rollback", async () => {
                         const rep = await rollbackApp(selectedApp.id);
                         await onScanApps();
-                        setLastReportText(
-                          `Отмена настройки выполнена: восстановлено файлов ${rep.restored_files.length}, удалено обёрток ${rep.removed_files.length}.`,
-                        );
+                        setLastReport({
+                          tone: "success",
+                          text: `Отмена настройки выполнена: восстановлено файлов ${rep.restored_files.length}, удалено обёрток ${rep.removed_files.length}.`,
+                        });
                         onNotify("info", `Настройка «${selectedApp.display_name}» отменена.`);
                       })
                     }
@@ -611,22 +615,24 @@ export function AppsPage({
                   <button
                     type="button"
                     className="btn"
-                    disabled={busyAction !== null}
+                    disabled={busyAction !== null || !selectedApp.configured}
                     onClick={() =>
                       void runSelectedAction("verify", async () => {
                         const rep = await verifyRepairApp(selectedApp.id, true);
                         await onScanApps();
                         if (rep.ok) {
-                          setLastReportText(
-                            rep.repaired
+                          setLastReport({
+                            tone: "success",
+                            text: rep.repaired
                               ? "Обнаружены отклонения после обновления и успешно восстановлены."
                               : "Проверка пройдена: конфиги, ярлыки и обёртки в порядке.",
-                          );
+                          });
                           onNotify("success", "Проверка и восстановление завершены успешно.");
                         } else {
-                          setLastReportText(
-                            `Найдены проблемы: ${rep.drifted_items.join("; ") || "см. журнал"}`,
-                          );
+                          setLastReport({
+                            tone: "warn",
+                            text: `Найдены проблемы: ${rep.drifted_items.join("; ") || "см. журнал"}`,
+                          });
                           onNotify("warn", "Обнаружены несоответствия конфигурации.");
                         }
                       })
@@ -814,7 +820,7 @@ export function AppsPage({
                   </div>
                 )}
 
-                {lastReportText && <div className="inline-alert success">{lastReportText}</div>}
+                {lastReport && <div className={`inline-alert ${lastReport.tone}`}>{lastReport.text}</div>}
 
                 {lastProbe && (
                   <div className={`inline-alert ${lastProbe.ok ? "success" : "danger"}`}>

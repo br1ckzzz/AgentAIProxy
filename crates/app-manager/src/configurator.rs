@@ -44,11 +44,19 @@ struct FileBackupRecord {
     backup_sha256: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ShortcutBackupRecord {
     lnk_path: PathBuf,
-    backup_path: PathBuf,
-    backup_sha256: String,
+    #[serde(default = "default_true")]
+    existed_before: bool,
+    #[serde(default)]
+    backup_path: Option<PathBuf>,
+    #[serde(default)]
+    backup_sha256: Option<String>,
     original_target: String,
     original_args: String,
     original_workdir: String,
@@ -246,6 +254,32 @@ pub fn setup_app_with_paths(
         }
     }
 
+    if !app.is_cli
+        && let Some(target_exe) = &app.exe_path
+        && !shortcut_dirs.is_empty()
+        && report.modified_files.is_empty()
+        && report.created_shims.is_empty()
+        && report.modified_shortcuts.is_empty()
+        && let Some(rec) = create_launcher_shortcut(
+            app,
+            &app_id,
+            target_exe,
+            shim_exe,
+            shortcut_dirs,
+            &app_backup_dir,
+            &manifest.shortcuts,
+        )?
+    {
+        report.modified_shortcuts.push(rec.lnk_path.clone());
+        if !manifest
+            .shortcuts
+            .iter()
+            .any(|s| s.lnk_path == rec.lnk_path)
+        {
+            manifest.shortcuts.push(rec);
+        }
+    }
+
     if report.modified_files.is_empty()
         && report.created_shims.is_empty()
         && report.modified_shortcuts.is_empty()
@@ -253,7 +287,7 @@ pub fn setup_app_with_paths(
     {
         let _ = std::fs::remove_dir(&app_backup_dir);
         let msg = if app.is_msix {
-            "MSIX / Microsoft Store приложение нельзя настроить через файл конфигурации или ярлык (папка защищена Windows). Используйте кнопку «Запустить», системный Selective PAC или Split-Tunnel Wintun."
+            "MSIX / Microsoft Store приложение не удалось настроить: не найден исполняемый файл или папка ярлыков. Укажите путь вручную, используйте кнопку «Запустить», системный Selective PAC или Split-Tunnel Wintun."
         } else {
             "Для приложения не найдено ни файла настроек, ни CLI-обёртки, ни ярлыка в меню «Пуск»/на рабочем столе. Укажите путь к файлу настроек или запускайте его через «Запустить»."
         };
@@ -306,11 +340,14 @@ pub fn rollback_app(app: &AppEntry, backup_dir: &Path) -> Result<RollbackReport>
         )?;
     }
 
-    // 3. Revert `.lnk` shortcuts from exact byte backups
+    // 3. Revert `.lnk` shortcuts from exact byte backups (or delete newly created launcher shortcuts)
     for sc in &manifest.shortcuts {
-        let bytes = std::fs::read(&sc.backup_path)?;
-        write_atomic_bytes(&sc.lnk_path, &bytes)?;
-        report.restored_files.push(sc.lnk_path.clone());
+        rollback_exact_file(
+            &sc.lnk_path,
+            sc.existed_before,
+            sc.backup_path.as_deref(),
+            &mut report,
+        )?;
     }
 
     // Clean up manifest & backup artifacts now that rollback succeeded
@@ -463,6 +500,9 @@ pub fn verify_and_repair_app(
                     } else {
                         sc.original_workdir.clone()
                     };
+                    if let Some(parent) = sc.lnk_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
                     update_shortcut_via_powershell(&sc.lnk_path, shim_exe, &args, &workdir, &icon)?;
                     repaired = true;
                 }
@@ -889,7 +929,9 @@ fn verify_manifest_backups(manifest: &BackupManifest) -> Result<()> {
         }
     }
     for sc in &manifest.shortcuts {
-        verify_backup_entry(Some(&sc.backup_path), Some(&sc.backup_sha256))?;
+        if sc.existed_before {
+            verify_backup_entry(sc.backup_path.as_deref(), sc.backup_sha256.as_deref())?;
+        }
     }
     Ok(())
 }
@@ -1130,8 +1172,9 @@ fn apply_shortcut_setup(
             let sha = file_sha256_hex(&bak_path)?;
             ShortcutBackupRecord {
                 lnk_path: info.lnk_path.clone(),
-                backup_path: bak_path,
-                backup_sha256: sha,
+                existed_before: true,
+                backup_path: Some(bak_path),
+                backup_sha256: Some(sha),
                 original_target: info.target_path.to_string_lossy().into_owned(),
                 original_args: info.arguments.clone(),
                 original_workdir: info.working_directory.clone(),
@@ -1159,6 +1202,105 @@ fn apply_shortcut_setup(
     }
 
     Ok(updated_records)
+}
+
+fn sanitize_shortcut_name(display_name: &str, fallback_id: &str) -> String {
+    let cleaned: String = display_name
+        .chars()
+        .filter(|&c| {
+            !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !c.is_control()
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        fallback_id.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn preferred_launcher_shortcut_dir(shortcut_dirs: &[PathBuf]) -> Option<&Path> {
+    shortcut_dirs
+        .iter()
+        .find(|d| {
+            d.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("Programs"))
+        })
+        .or_else(|| shortcut_dirs.first())
+        .map(PathBuf::as_path)
+}
+
+fn create_launcher_shortcut(
+    app: &AppEntry,
+    app_id: &str,
+    target_exe: &Path,
+    shim_exe: &Path,
+    shortcut_dirs: &[PathBuf],
+    app_backup_dir: &Path,
+    existing_shortcuts: &[ShortcutBackupRecord],
+) -> Result<Option<ShortcutBackupRecord>> {
+    let Some(dir) = preferred_launcher_shortcut_dir(shortcut_dirs) else {
+        return Ok(None);
+    };
+    let name = sanitize_shortcut_name(&app.display_name, app_id);
+    let lnk_path = dir.join(format!("{name} (AgentAIProxy).lnk"));
+
+    let record = if let Some(prev) = existing_shortcuts.iter().find(|s| s.lnk_path == lnk_path) {
+        prev.clone()
+    } else {
+        let (existed_before, backup_path, backup_sha256) = if lnk_path.is_file() {
+            let shortcuts_backup_dir = app_backup_dir.join("shortcuts");
+            std::fs::create_dir_all(&shortcuts_backup_dir)?;
+            let stem = lnk_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("shortcut.lnk");
+            let bak_path = shortcuts_backup_dir.join(format!("launcher-{stem}.bak"));
+            let bytes = std::fs::read(&lnk_path)?;
+            write_atomic_bytes(&bak_path, &bytes)?;
+            let sha = file_sha256_hex(&bak_path)?;
+            (true, Some(bak_path), Some(sha))
+        } else {
+            (false, None, None)
+        };
+        let workdir = target_exe
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let is_zero_byte_alias = std::fs::metadata(target_exe)
+            .map(|m| m.len() == 0)
+            .unwrap_or(false);
+        let icon = if is_zero_byte_alias {
+            format!("{},0", shim_exe.display())
+        } else {
+            format!("{},0", target_exe.display())
+        };
+        ShortcutBackupRecord {
+            lnk_path: lnk_path.clone(),
+            existed_before,
+            backup_path,
+            backup_sha256,
+            original_target: target_exe.to_string_lossy().into_owned(),
+            original_args: String::new(),
+            original_workdir: workdir,
+            original_icon: icon,
+        }
+    };
+
+    let new_args = build_shortcut_args(app_id, &record.original_args);
+    if let Some(parent) = record.lnk_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    update_shortcut_via_powershell(
+        &record.lnk_path,
+        shim_exe,
+        &new_args,
+        &record.original_workdir,
+        &record.original_icon,
+    )?;
+
+    Ok(Some(record))
 }
 
 fn build_shortcut_args(app_id: &str, original_args: &str) -> String {

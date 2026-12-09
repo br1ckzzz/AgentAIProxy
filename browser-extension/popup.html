@@ -72,6 +72,11 @@
       color: #60a5fa;
       border-color: rgba(96, 165, 250, 0.35);
     }
+    .pill.full {
+      background: rgba(124, 58, 237, 0.22);
+      color: #c4b5fd;
+      border-color: rgba(167, 139, 250, 0.4);
+    }
     .pill.checking .dot {
       animation: pulse 0.9s ease-in-out infinite;
     }
@@ -117,6 +122,9 @@
     }
     .val.muted {
       color: #94a3b8;
+    }
+    .val.full {
+      color: #c4b5fd;
     }
     .tab-val {
       display: inline-flex;
@@ -213,6 +221,13 @@
     button.secondary:hover:not(:disabled) {
       background: #475569;
     }
+    button.full-active {
+      margin-top: 6px;
+      background: #7c3aed;
+    }
+    button.full-active:hover:not(:disabled) {
+      background: #6d28d9;
+    }
     button:disabled {
       opacity: 0.65;
       cursor: not-allowed;
@@ -288,6 +303,7 @@
   <div id="feedback" class="feedback" role="status"></div>
 
   <button id="toggleBtn" type="button">Поставить на паузу</button>
+  <button id="fullModeBtn" class="secondary" type="button">Весь браузер через мост (вход)</button>
   <button id="refreshBtn" class="secondary" type="button">
     <span class="spinner" aria-hidden="true"></span>
     <span id="refreshLabel">Перепроверить мост</span>

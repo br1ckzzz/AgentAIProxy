@@ -17,6 +17,12 @@ fn routing_keeps_ru_and_loopback_direct_and_routes_ai_domains() {
         RouteAction::Proxy
     );
     assert_eq!(routing.classify("accounts.google.com"), RouteAction::Proxy);
+    assert_eq!(routing.classify("labs.google"), RouteAction::Proxy);
+    assert_eq!(routing.classify("flow.google"), RouteAction::Proxy);
+    assert_eq!(routing.classify("ogs.google.com"), RouteAction::Proxy);
+    assert_eq!(routing.classify("myaccount.google.com"), RouteAction::Proxy);
+    assert_eq!(routing.classify("accounts.youtube.com"), RouteAction::Proxy);
+    assert_eq!(routing.classify("gds.google.com"), RouteAction::Proxy);
     assert_eq!(routing.classify("consent.google.com"), RouteAction::Proxy);
     assert_eq!(routing.classify("apis.google.com"), RouteAction::Proxy);
     assert_eq!(

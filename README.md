@@ -17,12 +17,12 @@
 | `crates/app-manager` | Обратимая настройка приложений с SHA-256 бэкапами, экспорт PAC и браузерного расширения, аудит и диагностика, модуль офлайн-восстановления и клиент GitHub Releases. |
 | `crates/desktop` | Tauri v2 бэкенд (`AgentAIProxy.exe`), системный трей, единый координатор состояния и CLI-режим восстановления (`--recover`). |
 | `ui/` | 6-вкладочный интерфейс на React 19 + TypeScript + Vite (**Приложения**, **Подключение**, **Аккаунты**, **DNS**, **Журнал**, **Диагностика**). |
-| `browser-extension/` | Расширение Manifest V3 для выборочного проксирования AI-доменов в Chromium-браузерах. |
+| `browser-extension/` | Расширение Manifest V3 для выборочного проксирования AI-доменов в Chromium-браузерах (включая режим «Весь браузер через мост (вход)» и индикатор состояния моста). |
 
 ## Основные возможности
 
 - **Гибкие туннели и прокси:** поддержка `VLESS` (Reality, XTLS Vision, gRPC, XHTTP/SplitHTTP, WebSocket, TCP), `VMess`, `Trojan`, `Shadowsocks`, приватных `HTTP(S)` / `SOCKS4` / `SOCKS4a` / `SOCKS5` / `SOCKS5h` / `SOCKS5s` прокси (с учётными данными в Windows DPAPI), а также 3-этапный поиск публичных туннелей с проверкой страны выхода (exit-country geo check, исключая заблокированные юрисдикции).
-- **Auto-Route:** автоматический выбор рабочего канала по цепочке *Direct -> Userspace DPI Desync -> Private Proxy / Xray -> Public Tunnel Pool*.
+- **Умный Auto-Route без навязчивого патчинга:** при автоподборе сначала сканируются локальные VPN-клиенты, выбирается рабочий канал по цепочке *Direct -> Userspace DPI Desync -> Private Proxy / Xray -> Public Tunnel Pool*, затем включаются системный PAC Windows, переменные среды прокси (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`), синхронизируется расширение браузера и обновляется Split-TUN/NRPT (если уже активен). Ненастроенные приложения **не патчатся автоматически** — пользователь сам выбирает, что настроить во вкладке **«Приложения»** (уже настроенные приложения проверяются при смене порта).
 - **Унифицированный DNS:** встроенный DNS-бенчмарк, поддержка кастомного Bootstrap IP (полезно при блокировке DoH-хоста), импорт профилей `.mobileconfig`, опциональный Windows NRPT для AI-доменов.
 - **Безопасный Split-Tunnel Wintun (опционально):** маршрутизирует только Fake-IP диапазон `198.18.0.0/15` (и никогда не перехватывает `0.0.0.0/0`), благодаря чему обычный интернет, локальные сети и RU-сервисы всегда идут напрямую; поддерживается фильтр по исполняемым файлам (`wintun_allowed_exes`).
 - **Обратимая настройка приложений:** конфигурация IDE, CLI и браузеров выполняется только через официальные конфиги, переменные окружения, PAC или `agent-ai-shim.exe` с сохранением резервных копий и SHA-256 контрольных сумм. Бинарные файлы сторонних приложений никогда не модифицируются.
@@ -62,7 +62,9 @@ npm run build
 - `xray-core` `v26.11.9` (`xray.exe`)
 - `wintun` `0.14.1` (`wintun.dll`)
 
-Для загрузки и строгой проверки контрольных сумм архива и извлечённого бинарника используйте скрипт `scripts/fetch-sidecars.ps1`:
+Оба файла автоматически включаются в портативный дистрибутив (`bin/xray.exe` и `bin/wintun.dll`) с проверкой SHA-256 и синхронизируются в `%LOCALAPPDATA%\AgentAIProxy\bin` при первом запуске приложения — поэтому релизная сборка работает «из коробки» даже без скачивания сайдкаров вручную.
+
+При необходимости повторной загрузки или ручной проверки используйте скрипт `scripts/fetch-sidecars.ps1`:
 
 ```powershell
 # Скачать и проверить сайдкары в %LOCALAPPDATA%\AgentAIProxy\bin
@@ -79,7 +81,7 @@ powershell -ExecutionPolicy Bypass -File scripts/fetch-sidecars.ps1 -OutDir "C:\
 
 ## Портативная сборка (`dist/`)
 
-Скрипт `scripts/package-portable.ps1` читает версию из `crates/desktop/tauri.conf.json`, собирает UI и Rust release workspace, проверяет все бинарники и `browser-extension/`, упаковывает плоскую структуру архива (совместимую с `agent-ai-shim.exe --apply-update`) и создаёт `SHA256SUMS.txt` (UTF-8 без BOM):
+Скрипт `scripts/package-portable.ps1` читает версию из `crates/desktop/tauri.conf.json`, собирает UI и Rust release workspace, проверяет бинарники, подкладывает и сверяет по SHA-256 сайдкары `bin/xray.exe` и `bin/wintun.dll`, проверяет отсутствие личных данных и `config.js` в staging-каталоге, упаковывает плоскую структуру архива (совместимую с `agent-ai-shim.exe --apply-update`) и создаёт `SHA256SUMS.txt` (UTF-8 без BOM):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1
@@ -87,7 +89,7 @@ powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1
 
 Результат в `dist/`:
 
-- `dist/AgentAIProxy-v0.5.1-windows-x64.zip` (`AgentAIProxy.exe`, `agent-ai-shim.exe`, `agent-ai-elevated-helper.exe`, `browser-extension/`)
+- `dist/AgentAIProxy-v0.5.3-windows-x64.zip` (`AgentAIProxy.exe`, `agent-ai-shim.exe`, `agent-ai-elevated-helper.exe`, `bin/xray.exe`, `bin/wintun.dll`, `browser-extension/`)
 - `dist/SHA256SUMS.txt`
 
 Для ускорения повторной перепаковки доступны флаги `-SkipUiBuild`, `-SkipRustBuild` и `-OutDir <path>`.

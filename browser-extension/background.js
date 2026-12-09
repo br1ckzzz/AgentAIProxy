@@ -18,6 +18,69 @@ function activeConfig() {
   return DEFAULT_CONFIG;
 }
 
+function buildAllBrowserPac(port) {
+  const safePort = Number(port) || 18080;
+  return [
+    "function FindProxyForURL(url, host) {",
+    "  var h = (host || '').toLowerCase();",
+    "  var colon = h.indexOf(':');",
+    "  if (h.indexOf('[') === 0) {",
+    "    var end = h.indexOf(']');",
+    "    if (end !== -1) h = h.substring(1, end);",
+    "  } else if (colon !== -1) {",
+    "    h = h.substring(0, colon);",
+    "  }",
+    "  if (!h) return 'DIRECT';",
+    "  if (isPlainHostName(h) || h === 'localhost' ||",
+    "      dnsDomainIs(h, '.localhost') || dnsDomainIs(h, '.local') ||",
+    "      dnsDomainIs(h, '.lan') || dnsDomainIs(h, '.internal')) {",
+    "    return 'DIRECT';",
+    "  }",
+    "  if (/^\\d+\\.\\d+\\.\\d+\\.\\d+$/.test(h)) {",
+    "    if (isInNet(h, '127.0.0.0', '255.0.0.0') ||",
+    "        isInNet(h, '10.0.0.0', '255.0.0.0') ||",
+    "        isInNet(h, '172.16.0.0', '255.240.0.0') ||",
+    "        isInNet(h, '192.168.0.0', '255.255.0.0') ||",
+    "        isInNet(h, '169.254.0.0', '255.255.0.0') ||",
+    "        isInNet(h, '100.64.0.0', '255.192.0.0')) {",
+    "      return 'DIRECT';",
+    "    }",
+    "  }",
+    `  return 'PROXY 127.0.0.1:${safePort}; DIRECT';`,
+    "}"
+  ].join("\n");
+}
+
+async function syncBridgeFullMode(port, enabled) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1500);
+  try {
+    const resp = await fetch(
+      `http://127.0.0.1:${port}/extension-mode?full=${enabled ? "1" : "0"}`,
+      {
+        method: "POST",
+        headers: { "X-AgentAIProxy-Extension": "1" },
+        cache: "no-store",
+        signal: controller.signal
+      }
+    );
+    return resp.ok;
+  } catch (_err) {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function toAsciiPacScript(pacText) {
+  if (typeof pacText !== "string") {
+    return "";
+  }
+  return pacText.replace(/[^\x00-\x7F]/g, (ch) => {
+    return "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0");
+  });
+}
+
 function extractPacRuleArray(pacText, varName) {
   if (typeof pacText !== "string" || !pacText) {
     return [];
@@ -109,16 +172,22 @@ async function probeBridge(preferredPort) {
   return reachableFallback || primary;
 }
 
-async function updateBadge(status, port) {
+async function updateBadge(status, port, fullProxyMode) {
   if (!chrome.action) {
     return;
   }
   const badgeMap = {
-    pac_active: {
-      text: "ON",
-      color: "#16a34a",
-      title: `AgentAIProxy — Мост активен (127.0.0.1:${port})`
-    },
+    pac_active: fullProxyMode
+      ? {
+          text: "ALL",
+          color: "#7c3aed",
+          title: `AgentAIProxy — Весь браузер через мост (127.0.0.1:${port})`
+        }
+      : {
+          text: "ON",
+          color: "#16a34a",
+          title: `AgentAIProxy — Мост активен (127.0.0.1:${port})`
+        },
     proxy_conflict: {
       text: "!",
       color: "#d97706",
@@ -160,12 +229,14 @@ function applyProxyState() {
 }
 
 async function applyPausedState(cfg) {
+  await syncBridgeFullMode(cfg.bridgePort, false);
   await chrome.proxy.settings.set({
     value: { mode: "direct" },
     scope: "regular"
   });
   const nextState = {
     enabled: false,
+    fullProxyMode: false,
     status: "disabled",
     bridgePort: cfg.bridgePort,
     bridgeReachable: null,
@@ -177,23 +248,23 @@ async function applyPausedState(cfg) {
     error: null,
     activePacRules: { direct: [], updater: [], proxy: [] }
   };
-  await updateBadge("disabled", cfg.bridgePort);
+  await updateBadge("disabled", cfg.bridgePort, false);
   await chrome.storage.local.set(nextState);
   return nextState;
 }
 
 async function applyProxyStateInner(expectedVersion) {
   const cfg = activeConfig();
-  const stored = await chrome.storage.local.get({ enabled: true });
+  const stored = await chrome.storage.local.get({ enabled: true, fullProxyMode: false });
 
   if (!stored.enabled) {
     return applyPausedState(cfg);
   }
 
-  await updateBadge("checking", cfg.bridgePort);
+  await updateBadge("checking", cfg.bridgePort, false);
   const probe = await probeBridge(cfg.bridgePort);
 
-  const latest = await chrome.storage.local.get({ enabled: true });
+  const latest = await chrome.storage.local.get({ enabled: true, fullProxyMode: false });
   if (!latest.enabled) {
     return applyPausedState(cfg);
   }
@@ -209,27 +280,39 @@ async function applyProxyStateInner(expectedVersion) {
     proxy: extractPacRuleArray(effectivePac, "_PROXY_RULES")
   };
   const proxyRuleCount = activePacRules.proxy.length + activePacRules.updater.length;
+  const wantFull = Boolean(latest.fullProxyMode);
+  const resolvedPort = probe.port || cfg.bridgePort;
 
   let status;
   let error = probe.error;
   let levelOfControl = null;
 
   if (probe.reachable) {
-    await chrome.proxy.settings.set({
-      value: {
-        mode: "pac_script",
-        pacScript: { data: effectivePac }
-      },
-      scope: "regular"
-    });
-    const proxyInfo = await chrome.proxy.settings.get({ incognito: false });
-    levelOfControl = proxyInfo ? proxyInfo.levelOfControl : null;
-    if (levelOfControl && levelOfControl !== "controlled_by_this_extension") {
-      status = "proxy_conflict";
-      error = "Прокси перехвачен другим расширением или политикой";
-    } else {
-      status = "pac_active";
-      error = null;
+    const synced = await syncBridgeFullMode(resolvedPort, wantFull);
+    const pacToApply = wantFull ? buildAllBrowserPac(resolvedPort) : effectivePac;
+    try {
+      await chrome.proxy.settings.set({
+        value: {
+          mode: "pac_script",
+          pacScript: { data: toAsciiPacScript(pacToApply) }
+        },
+        scope: "regular"
+      });
+      const proxyInfo = await chrome.proxy.settings.get({ incognito: false });
+      levelOfControl = proxyInfo ? proxyInfo.levelOfControl : null;
+      if (levelOfControl && levelOfControl !== "controlled_by_this_extension") {
+        status = "proxy_conflict";
+        error = "Прокси перехвачен другим расширением или политикой";
+      } else {
+        status = "pac_active";
+        error =
+          wantFull && !synced
+            ? "Перезапустите обновлённый AgentAIProxy, чтобы мост пропускал все домены"
+            : null;
+      }
+    } catch (setErr) {
+      status = "direct_fallback";
+      error = setErr && setErr.message ? setErr.message : String(setErr);
     }
   } else {
     await chrome.proxy.settings.set({
@@ -239,22 +322,22 @@ async function applyProxyStateInner(expectedVersion) {
     status = "direct_fallback";
   }
 
-  const resolvedPort = probe.port || cfg.bridgePort;
   const nextState = {
     enabled: true,
+    fullProxyMode: wantFull,
     status,
     bridgePort: resolvedPort,
     bridgeReachable: probe.reachable,
     latencyMs: probe.latencyMs,
     lastCheckedAt: Date.now(),
     proxyRuleCount,
-    pacSource,
+    pacSource: wantFull ? "full" : pacSource,
     levelOfControl,
     error,
     activePacRules
   };
 
-  await updateBadge(status, resolvedPort);
+  await updateBadge(status, resolvedPort, wantFull);
   await chrome.storage.local.set(nextState);
   return nextState;
 }
@@ -284,8 +367,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg && msg.type === "toggle") {
     stateVersion += 1;
+    const enabled = Boolean(msg.enabled);
+    const patch = enabled ? { enabled: true } : { enabled: false, fullProxyMode: false };
     chrome.storage.local
-      .set({ enabled: Boolean(msg.enabled) })
+      .set(patch)
+      .then(() => applyProxyState())
+      .then((state) => sendResponse({ ok: true, state }))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+  if (msg && msg.type === "setFullProxyMode") {
+    stateVersion += 1;
+    chrome.storage.local
+      .set({ enabled: true, fullProxyMode: Boolean(msg.fullProxyMode) })
       .then(() => applyProxyState())
       .then((state) => sendResponse({ ok: true, state }))
       .catch((err) => sendResponse({ ok: false, error: String(err) }));

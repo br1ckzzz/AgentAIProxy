@@ -1466,5 +1466,86 @@ fn setup_app_refuses_empty_manifest_for_msix_without_config_or_shortcuts() {
     );
 }
 
+#[test]
+fn setup_app_creates_verifies_and_rolls_back_launcher_shortcut_for_msix_app() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup_dir = tmp.path().join("backups");
+    let shim_exe = tmp.path().join("agent-ai-shim.exe");
+    std::fs::write(&shim_exe, b"MZ-test-shim").unwrap();
+
+    // 0-byte file simulates a WindowsApps MSIX App Execution Alias
+    let windows_apps = tmp.path().join("WindowsApps");
+    std::fs::create_dir_all(&windows_apps).unwrap();
+    let alias_exe = windows_apps.join("chatgpt-desktop.exe");
+    std::fs::write(&alias_exe, b"").unwrap();
+
+    let desktop_dir = tmp.path().join("Desktop");
+    let programs_dir = tmp.path().join("Start Menu").join("Programs");
+    std::fs::create_dir_all(&desktop_dir).unwrap();
+    std::fs::create_dir_all(&programs_dir).unwrap();
+
+    let app = AppEntry {
+        id: "codex-desktop".to_string(),
+        display_name: "Codex Desktop".to_string(),
+        family: AppFamily::Codex,
+        exe_path: Some(alias_exe),
+        config_path: None,
+        is_cli: false,
+        is_msix: true,
+        installed: true,
+        configured: false,
+        custom: false,
+        chromium_flag_only: false,
+    };
+
+    let shortcut_dirs = vec![desktop_dir.clone(), programs_dir.clone()];
+    let report =
+        setup_app_with_paths(&app, &shim_exe, 18080, &backup_dir, None, &shortcut_dirs).unwrap();
+
+    let expected_lnk = programs_dir.join("Codex Desktop (AgentAIProxy).lnk");
+    assert_eq!(report.modified_shortcuts, vec![expected_lnk.clone()]);
+    assert!(
+        expected_lnk.is_file(),
+        "launcher shortcut should be created in Start Menu Programs"
+    );
+    assert!(
+        !desktop_dir
+            .join("Codex Desktop (AgentAIProxy).lnk")
+            .exists(),
+        "Desktop should not be cluttered when Start Menu Programs is available"
+    );
+
+    let manifest_path = backup_dir.join("codex-desktop").join("manifest.json");
+    assert!(manifest_path.is_file());
+    let manifest_raw = std::fs::read_to_string(&manifest_path).unwrap();
+    assert!(manifest_raw.contains("\"existed_before\": false"));
+
+    // Idempotent re-setup preserves existed_before = false
+    let report_again =
+        setup_app_with_paths(&app, &shim_exe, 18080, &backup_dir, None, &shortcut_dirs).unwrap();
+    assert_eq!(report_again.modified_shortcuts, vec![expected_lnk.clone()]);
+    let manifest_raw_again = std::fs::read_to_string(&manifest_path).unwrap();
+    assert!(manifest_raw_again.contains("\"existed_before\": false"));
+
+    // Verify clean
+    let verify_ok = verify_and_repair_app(&app, &shim_exe, 18080, &backup_dir, false).unwrap();
+    assert!(verify_ok.ok);
+    assert!(verify_ok.drifted_items.is_empty());
+
+    // Delete shortcut and verify repair recreates it
+    std::fs::remove_file(&expected_lnk).unwrap();
+    let verify_repaired = verify_and_repair_app(&app, &shim_exe, 18080, &backup_dir, true).unwrap();
+    assert!(verify_repaired.ok);
+    assert!(verify_repaired.repaired);
+    assert!(expected_lnk.is_file());
+
+    // Rollback removes created launcher shortcut and cleans up backup dir
+    let rb = rollback_app(&app, &backup_dir).unwrap();
+    assert!(rb.restored_files.is_empty());
+    assert_eq!(rb.removed_files, vec![expected_lnk.clone()]);
+    assert!(!expected_lnk.exists());
+    assert!(!backup_dir.join("codex-desktop").exists());
+}
+
 #[allow(dead_code)]
 fn _unused(_p: PathBuf) {}

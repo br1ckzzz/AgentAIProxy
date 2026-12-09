@@ -66,7 +66,7 @@ import { ConnectionPage } from "../pages/ConnectionPage";
 import { LogsPage } from "../pages/LogsPage";
 
 const BASE_STATE: AppStateSnapshot = {
-  version: "0.5.1",
+  version: "0.5.3",
   theme: "dark",
   check_prereleases: false,
   github_pat_configured: false,
@@ -157,6 +157,13 @@ describe("AppsPage component", () => {
     );
 
     expect(screen.getByText(/Подсказка для Codex/i)).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: "Отменить настройку" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Проверить и восстановить" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
     const flagToggle = screen.getByLabelText(/Передавать прокси только Chromium-флагом/i);
     fireEvent.click(flagToggle);
 

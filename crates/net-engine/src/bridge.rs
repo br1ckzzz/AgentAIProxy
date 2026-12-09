@@ -2,12 +2,13 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_ai_proxy_core::{
-    DpiStrategy, LogLevel, LogRingBuffer, RouteAction, RoutingConfig, redact_secrets,
+    DpiStrategy, LogLevel, LogRingBuffer, RouteAction, RoutingConfig, is_local_or_private_host,
+    normalize_host, redact_secrets,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -55,6 +56,7 @@ struct BridgeState {
     dns_lookup: Option<Arc<dyn AsyncDomainLookup>>,
     logger: Option<Arc<LogRingBuffer>>,
     active: AtomicUsize,
+    full_proxy_mode: AtomicBool,
     traffic: Mutex<VecDeque<TrafficEvent>>,
     traffic_tx: broadcast::Sender<TrafficEvent>,
     traffic_seq: AtomicU64,
@@ -121,6 +123,27 @@ impl BridgeState {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .classify(host)
+    }
+
+    fn set_full_proxy_mode(&self, enabled: bool) {
+        self.full_proxy_mode.store(enabled, Ordering::Release);
+    }
+
+    fn full_proxy_mode(&self) -> bool {
+        self.full_proxy_mode.load(Ordering::Acquire)
+    }
+
+    /// Evaluates routing for a live request, routing non-local `Direct` hosts through the active
+    /// proxy while the browser extension's temporary full-browser login mode is enabled.
+    fn effective_action(&self, host: &str) -> RouteAction {
+        let action = self.classify(host);
+        if action == RouteAction::Direct && self.full_proxy_mode() {
+            let normalized = normalize_host(host);
+            if !normalized.is_empty() && !is_local_or_private_host(&normalized) {
+                return RouteAction::Proxy;
+            }
+        }
+        action
     }
 
     fn pac_script(&self, browser_fallback: bool) -> String {
@@ -235,6 +258,7 @@ impl LocalProxyBridge {
             dns_lookup,
             logger,
             active: AtomicUsize::new(0),
+            full_proxy_mode: AtomicBool::new(false),
             traffic: Mutex::new(VecDeque::with_capacity(MAX_TRAFFIC_RING)),
             traffic_tx,
             traffic_seq: AtomicU64::new(0),
@@ -316,6 +340,14 @@ impl LocalProxyBridge {
 
     pub fn active_connections(&self) -> usize {
         self.state.active.load(Ordering::Relaxed)
+    }
+
+    pub fn set_full_proxy_mode(&self, enabled: bool) {
+        self.state.set_full_proxy_mode(enabled);
+    }
+
+    pub fn full_proxy_mode(&self) -> bool {
+        self.state.full_proxy_mode()
     }
 
     pub fn shutdown(&self) {
@@ -453,6 +485,48 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
         return Ok(());
     }
 
+    if target == "/extension-mode" || target.starts_with("/extension-mode?") {
+        if method.eq_ignore_ascii_case("GET") {
+            let body = format!("{{\"full_proxy\":{}}}", state.full_proxy_mode());
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            client.write_all(resp.as_bytes()).await?;
+            client.flush().await?;
+            return Ok(());
+        }
+        if method.eq_ignore_ascii_case("POST") {
+            if !has_extension_control_header(&header_lines) {
+                send_http_error(&mut client, 403, "Forbidden").await;
+                return Ok(());
+            }
+            let Some(enabled) = parse_extension_full_query(target) else {
+                send_http_error(&mut client, 400, "Bad Request").await;
+                return Ok(());
+            };
+            state.set_full_proxy_mode(enabled);
+            state.log(
+                LogLevel::Info,
+                if enabled {
+                    "Browser extension enabled temporary full-browser proxy mode (login helper)"
+                } else {
+                    "Browser extension restored selective AI-domain routing mode"
+                },
+            );
+            let body = format!("{{\"ok\":true,\"full_proxy\":{enabled}}}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            client.write_all(resp.as_bytes()).await?;
+            client.flush().await?;
+            return Ok(());
+        }
+    }
+
     if method.eq_ignore_ascii_case("CONNECT") {
         let Some((dest_host, dest_port)) = parse_host_port(target, 443) else {
             send_http_error(&mut client, 400, "Bad Request").await;
@@ -466,7 +540,7 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
             send_http_error(&mut client, 400, "Bad Request").await;
             return Ok(());
         }
-        let mut action = state.classify(&dest_host);
+        let mut action = state.effective_action(&dest_host);
         if action == RouteAction::Direct
             && ((has_geo_probe_header(&header_lines) && is_geo_probe_host(&dest_host))
                 || (has_sidecar_fetch_header(&header_lines)
@@ -547,7 +621,7 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
         return Ok(());
     }
 
-    let action = state.classify(&dest_host);
+    let action = state.effective_action(&dest_host);
     if action == RouteAction::BlockUpdater {
         state.log(
             LogLevel::Info,
@@ -693,7 +767,7 @@ async fn handle_socks5_client(mut client: TcpStream, state: &BridgeState) -> Res
         return Ok(());
     }
 
-    let action = state.classify(&dest_host);
+    let action = state.effective_action(&dest_host);
     if action == RouteAction::BlockUpdater {
         state.log(
             LogLevel::Info,
@@ -977,6 +1051,31 @@ fn is_self_loop_target(state: &BridgeState, dest_host: &str, dest_port: u16) -> 
         }
         Err(_) => false,
     }
+}
+
+fn has_extension_control_header(headers: &[&str]) -> bool {
+    headers.iter().any(|line| {
+        if let Some((name, val)) = line.split_once(':') {
+            name.trim().eq_ignore_ascii_case("x-agentaiproxy-extension") && val.trim() == "1"
+        } else {
+            false
+        }
+    })
+}
+
+fn parse_extension_full_query(target: &str) -> Option<bool> {
+    let query = target.split_once('?')?.1;
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        if k.eq_ignore_ascii_case("full") {
+            return match v {
+                "1" | "true" => Some(true),
+                "0" | "false" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
 }
 
 fn has_geo_probe_header(headers: &[&str]) -> bool {

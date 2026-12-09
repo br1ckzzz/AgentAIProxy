@@ -847,7 +847,16 @@ async fn update_app_paths_persists_overrides_and_resets_cleanly() {
         // find_running_desktop_apps returns safely on empty list
         assert!(agent_ai_proxy_app_manager::find_running_desktop_apps(&[]).is_empty());
 
-        // apply_strategy_and_scan persists chosen DPI strategy and prepares PAC when auto_apply_launch=true
+        // apply_strategy_and_scan persists chosen DPI strategy and prepares system routing
+        // (PAC, proxy env, browser extension sync) without auto-patching unconfigured apps
+        let configured_before: std::collections::HashSet<String> = coord
+            .scan_apps()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|app| app.configured)
+            .map(|app| app.id)
+            .collect();
         let strat_res = coord
             .apply_strategy_and_scan(
                 DpiStrategy::TlsRecordSplit,
@@ -858,7 +867,32 @@ async fn update_app_paths_persists_overrides_and_resets_cleanly() {
             .unwrap();
         assert!(strat_res.probe.ok);
         assert_eq!(strat_res.route.dpi_strategy, DpiStrategy::TlsRecordSplit);
-        assert!(strat_res.launch_prep.is_some_and(|p| p.pac_enabled));
+        let lp = strat_res
+            .launch_prep
+            .expect("launch_prep expected when auto_apply_launch=true");
+        assert!(lp.pac_enabled);
+        assert!(lp.proxy_env_enabled);
+        assert!(lp.extension_synced);
+        assert!(lp.configured_apps.is_empty());
+        assert!(
+            tmp.path()
+                .join("local")
+                .join("browser-extension")
+                .join("config.js")
+                .is_file()
+        );
+        let configured_after: std::collections::HashSet<String> = coord
+            .scan_apps()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|app| app.configured)
+            .map(|app| app.id)
+            .collect();
+        assert_eq!(
+            configured_after, configured_before,
+            "auto-route preparation must not auto-patch unconfigured apps"
+        );
 
         // probe_and_apply_dpi works cleanly in offline test mode
         let probe_res = coord

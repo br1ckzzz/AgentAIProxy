@@ -58,7 +58,10 @@ pub use dpapi::SecretStore;
 pub use job_object::KillOnDropJob;
 pub use logging::{LogEntry, LogLevel, LogRingBuffer, RedactingLogLayer, redact_secrets};
 pub use paths::AppPaths;
-pub use routing::{AiService, DomainMatchKind, DomainRule, RouteAction, RoutingConfig};
+pub use routing::{
+    AiService, DomainMatchKind, DomainRule, RouteAction, RoutingConfig, is_local_or_private_host,
+    normalize_host,
+};
 pub use sidecars::{
     PinnedArtifact, SidecarKind, find_artifact, pinned_artifacts, verify_file_sha256,
     verify_reader_sha256,

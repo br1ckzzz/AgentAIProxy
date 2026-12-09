@@ -54,7 +54,7 @@ Write-Host "Output directory: $OutDir"
 
 if (-not $SkipUiBuild) {
     $UiDir = Join-Path $RepoRoot "ui"
-    Write-Host "[1/4] Building frontend (npm run build) in $UiDir..."
+    Write-Host "[1/5] Building frontend (npm run build) in $UiDir..."
     Push-Location $UiDir
     try {
         & npm run build
@@ -67,11 +67,11 @@ if (-not $SkipUiBuild) {
     }
 }
 else {
-    Write-Host "[1/4] Skipping frontend build (-SkipUiBuild)."
+    Write-Host "[1/5] Skipping frontend build (-SkipUiBuild)."
 }
 
 if (-not $SkipRustBuild) {
-    Write-Host "[2/4] Building Rust workspace (cargo build --release --workspace)..."
+    Write-Host "[2/5] Building Rust workspace (cargo build --release --workspace)..."
     Push-Location $RepoRoot
     try {
         & cargo build --release --workspace
@@ -84,10 +84,10 @@ if (-not $SkipRustBuild) {
     }
 }
 else {
-    Write-Host "[2/4] Skipping Rust release build (-SkipRustBuild)."
+    Write-Host "[2/5] Skipping Rust release build (-SkipRustBuild)."
 }
 
-Write-Host "[3/4] Verifying required release artifacts..."
+Write-Host "[3/5] Verifying required release artifacts and provisioning verified sidecars..."
 $RequiredBinaries = @(
     "AgentAIProxy.exe",
     "agent-ai-shim.exe",
@@ -99,6 +99,96 @@ $RequiredExtensionFiles = @(
     "popup.html",
     "popup.js"
 )
+$PinnedSidecars = @(
+    @{
+        Name          = "xray.exe"
+        BinarySha256  = "1ca7a2cf61ba2c5d20b21a80d405b57933939751081cb289f07bd8ddf7cc3185"
+        ArchiveUrl    = "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip"
+        ArchiveSha256 = "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d"
+        ArchiveEntry  = "xray.exe"
+    },
+    @{
+        Name          = "wintun.dll"
+        BinarySha256  = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
+        ArchiveUrl    = "https://www.wintun.net/builds/wintun-0.14.1.zip"
+        ArchiveSha256 = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+        ArchiveEntry  = "wintun/bin/amd64/wintun.dll"
+    }
+)
+
+function Test-Sha256Match {
+    param(
+        [string]$Path,
+        [string]$ExpectedSha256
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $false
+    }
+    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    return ($actual -eq $ExpectedSha256.ToLowerInvariant())
+}
+
+function Resolve-VerifiedSidecar {
+    param(
+        [hashtable]$Spec,
+        [string]$RepoRoot
+    )
+    $name = $Spec.Name
+    $expectedBinSha = $Spec.BinarySha256
+    $localAppCandidate = if ($env:LOCALAPPDATA) {
+        Join-Path $env:LOCALAPPDATA "AgentAIProxy\bin\$name"
+    }
+    else {
+        ""
+    }
+    $cacheDir = Join-Path $RepoRoot "target\sidecar-cache"
+    $cacheCandidate = Join-Path $cacheDir $name
+
+    foreach ($candidate in @($localAppCandidate, $cacheCandidate)) {
+        if (-not [string]::IsNullOrWhiteSpace($candidate) -and (Test-Sha256Match -Path $candidate -ExpectedSha256 $expectedBinSha)) {
+            Write-Host ("  Sidecar {0}: verified cache hit ({1})" -f $name, $candidate)
+            return $candidate
+        }
+    }
+
+    Write-Host ("  Sidecar {0}: downloading pinned archive {1}..." -f $name, $Spec.ArchiveUrl)
+    New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+    $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("aap-sidecar-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
+    try {
+        $zipTmp = Join-Path $tmpRoot "archive.zip"
+        Invoke-WebRequest -Uri $Spec.ArchiveUrl -OutFile $zipTmp -UseBasicParsing
+        if (-not (Test-Sha256Match -Path $zipTmp -ExpectedSha256 $Spec.ArchiveSha256)) {
+            $actualArchiveSha = (Get-FileHash -LiteralPath $zipTmp -Algorithm SHA256).Hash.ToLowerInvariant()
+            throw ("Archive SHA-256 mismatch for {0}: expected {1}, got {2}" -f $name, $Spec.ArchiveSha256, $actualArchiveSha)
+        }
+        $archive = [System.IO.Compression.ZipFile]::OpenRead($zipTmp)
+        try {
+            $entry = $archive.Entries | Where-Object {
+                ($_.FullName.Replace('\', '/') -ieq $Spec.ArchiveEntry)
+            } | Select-Object -First 1
+            if ($null -eq $entry) {
+                throw ("Entry '{0}' not found inside archive for {1}." -f $Spec.ArchiveEntry, $name)
+            }
+            $tmpBin = Join-Path $tmpRoot ($name + ".part")
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $tmpBin, $true)
+            if (-not (Test-Sha256Match -Path $tmpBin -ExpectedSha256 $expectedBinSha)) {
+                $actualBinSha = (Get-FileHash -LiteralPath $tmpBin -Algorithm SHA256).Hash.ToLowerInvariant()
+                throw ("Binary SHA-256 mismatch for {0}: expected {1}, got {2}" -f $name, $expectedBinSha, $actualBinSha)
+            }
+            Copy-Item -LiteralPath $tmpBin -Destination $cacheCandidate -Force
+            return $cacheCandidate
+        }
+        finally {
+            $archive.Dispose()
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $tmpRoot) {
+            Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 
 $ReleaseDir = Join-Path $RepoRoot "target\release"
 foreach ($bin in $RequiredBinaries) {
@@ -116,6 +206,11 @@ foreach ($extFile in $RequiredExtensionFiles) {
     }
 }
 
+$ResolvedSidecars = @{}
+foreach ($spec in $PinnedSidecars) {
+    $ResolvedSidecars[$spec.Name] = Resolve-VerifiedSidecar -Spec $spec -RepoRoot $RepoRoot
+}
+
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
 $ZipName = "AgentAIProxy-v$Version-windows-x64.zip"
@@ -128,11 +223,13 @@ if (Test-Path -LiteralPath $StagingDir) {
     Remove-Item -LiteralPath $StagingDir -Recurse -Force
 }
 
-Write-Host "[4/4] Staging flat update layout and creating archive '$ZipName'..."
+Write-Host "[4/5] Staging flat update layout and running privacy hygiene checks..."
 try {
     New-Item -ItemType Directory -Path $StagingDir -Force | Out-Null
     $StagedExtDir = Join-Path $StagingDir "browser-extension"
+    $StagedBinDir = Join-Path $StagingDir "bin"
     New-Item -ItemType Directory -Path $StagedExtDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $StagedBinDir -Force | Out-Null
 
     foreach ($bin in $RequiredBinaries) {
         Copy-Item -LiteralPath (Join-Path $ReleaseDir $bin) -Destination (Join-Path $StagingDir $bin) -Force
@@ -142,9 +239,42 @@ try {
         Copy-Item -LiteralPath (Join-Path $ExtSourceDir $extFile) -Destination (Join-Path $StagedExtDir $extFile) -Force
     }
 
+    foreach ($spec in $PinnedSidecars) {
+        $srcPath = $ResolvedSidecars[$spec.Name]
+        $destPath = Join-Path $StagedBinDir $spec.Name
+        Copy-Item -LiteralPath $srcPath -Destination $destPath -Force
+        if (-not (Test-Sha256Match -Path $destPath -ExpectedSha256 $spec.BinarySha256)) {
+            throw ("Staged sidecar '{0}' failed post-copy SHA-256 verification." -f $destPath)
+        }
+    }
+
     $StagingRootFull = (Resolve-Path -LiteralPath $StagingDir).Path
     $StagedFiles = Get-ChildItem -LiteralPath $StagingRootFull -Recurse -File | Sort-Object FullName
 
+    # Privacy & distribution hygiene gate: reject user configs, logs, keys, or personal paths.
+    $ForbiddenFilePatterns = @(
+        '^config\.js$',
+        '^config\.v1\.json$',
+        '^secrets\.dpapi\.json$',
+        '^\.env(\.|$)',
+        '\.(log|db|bak|reg)$'
+    )
+    $SecretTextRegex = '(C:\\Users\\(?!Public\b|Default\b|runneradmin\b)[^\\/"''\s]+|GOCSPX-[A-Za-z0-9_-]{10,}|ya29\.[A-Za-z0-9_-]{10,}|ghp_[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|"client_secret"\s*:\s*"[^"]+")'
+    foreach ($file in $StagedFiles) {
+        foreach ($pat in $ForbiddenFilePatterns) {
+            if ($file.Name -match $pat) {
+                throw ("Privacy gate rejected forbidden staged file '{0}' (matched '{1}')." -f $file.FullName, $pat)
+            }
+        }
+        if ($file.Extension -in @('.js', '.json', '.html', '.md', '.txt')) {
+            $text = [System.IO.File]::ReadAllText($file.FullName, [System.Text.Encoding]::UTF8)
+            if ($text -match $SecretTextRegex) {
+                throw ("Privacy gate detected potential personal path or secret token in staged text file '{0}'." -f $file.FullName)
+            }
+        }
+    }
+
+    Write-Host "[5/5] Creating archive '$ZipName'..."
     $zip = [System.IO.Compression.ZipFile]::Open($ZipPartPath, [System.IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($file in $StagedFiles) {

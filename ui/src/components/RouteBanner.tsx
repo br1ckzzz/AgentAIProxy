@@ -66,6 +66,7 @@ export function RouteBanner({
           )}
 
           {route.windows_pac_enabled && <span className="pill pill-success">PAC</span>}
+          {route.windows_proxy_env_enabled && <span className="pill pill-success">Proxy ENV</span>}
           {route.split_wintun_enabled && <span className="pill pill-success">Split-TUN</span>}
           {route.system_nrpt_enabled && <span className="pill pill-accent">NRPT DNS</span>}
         </div>

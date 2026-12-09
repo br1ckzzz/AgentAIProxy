@@ -710,12 +710,21 @@ pub(super) fn build_action_summary_message(
         if p.pac_enabled {
             parts.push("PAC включён".to_string());
         }
+        if p.proxy_env_enabled {
+            parts.push("Proxy ENV включён".to_string());
+        }
+        if p.extension_synced {
+            parts.push("расширение обновлено".to_string());
+        }
         if !p.configured_apps.is_empty() {
-            parts.push(format!("настроены: {}", p.configured_apps.join(", ")));
+            parts.push(format!(
+                "обновлены настроенные: {}",
+                p.configured_apps.join(", ")
+            ));
         }
         if !p.failed_apps.is_empty() {
             parts.push(format!(
-                "ошибок настройки приложений: {}",
+                "ошибок проверки приложений: {}",
                 p.failed_apps.len()
             ));
         }

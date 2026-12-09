@@ -91,25 +91,81 @@ function FindProxyForURL(url, host) {{
 }
 
 fn encode_rules_js(rules: &[DomainRule]) -> String {
-    let entries: Vec<(u8, String)> = rules
-        .iter()
-        .filter_map(|r| {
-            let pat = r
-                .pattern
-                .trim()
-                .trim_start_matches('.')
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
-            if pat.is_empty() {
-                return None;
+    let mut entries: Vec<(u8, String)> = Vec::with_capacity(rules.len());
+    for r in rules {
+        let raw = r
+            .pattern
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_lowercase();
+        if raw.is_empty() {
+            continue;
+        }
+        let kind = match r.kind {
+            DomainMatchKind::Exact => 0,
+            DomainMatchKind::Suffix => 1,
+            DomainMatchKind::Keyword => 2,
+        };
+        let normalized = if !raw.is_ascii() && r.kind != DomainMatchKind::Keyword {
+            punycode_domain(&raw).unwrap_or(raw)
+        } else {
+            raw
+        };
+        let entry = (kind, normalized);
+        if !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    }
+    let json = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string());
+    escape_non_ascii_js(&json)
+}
+
+fn punycode_domain(host: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(&format!("http://{host}/")).ok()?;
+    parsed.host_str().map(str::to_string)
+}
+
+/// Escapes any non-ASCII code point as `\uXXXX` (using UTF-16 surrogate pairs when needed)
+/// so Chrome's ASCII-only `pacScript.data` restriction never rejects custom keyword rules.
+fn escape_non_ascii_js(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len() + 16);
+    for ch in input.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                out.push_str(&format!("\\u{unit:04x}"));
             }
-            let kind = match r.kind {
-                DomainMatchKind::Exact => 0,
-                DomainMatchKind::Suffix => 1,
-                DomainMatchKind::Keyword => 2,
-            };
-            Some((kind, pat))
-        })
-        .collect();
-    serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_pac_output_is_strictly_ascii_and_punycodes_idn_rules() {
+        let mut routing = RoutingConfig::default();
+        routing
+            .direct_bypass_domains
+            .push(DomainRule::suffix("пример.рф"));
+        routing
+            .custom_proxy_domains
+            .push(DomainRule::keyword("тест"));
+
+        let pac = generate_pac(&routing, 18080, true);
+        assert!(pac.is_ascii(), "PAC script must be strictly ASCII: {pac}");
+        assert!(pac.contains("xn--p1ai"));
+        assert!(!pac.contains("рф"));
+        assert_eq!(pac.matches("[1,\"xn--p1ai\"]").count(), 1);
+        assert!(pac.contains("xn--e1afmkfd.xn--p1ai"));
+        assert!(pac.contains("\\u0442\\u0435\\u0441\\u0442"));
+    }
 }
