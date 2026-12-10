@@ -123,6 +123,7 @@ export interface RouteStateSnapshot {
   system_nrpt_enabled: boolean;
   public_pool_enabled: boolean;
   proxy_all_foreign?: boolean;
+  bridge_paused?: boolean;
 }
 
 export interface SidecarStatus {
@@ -417,6 +418,8 @@ export interface LaunchPrepSummary {
   proxy_env_enabled?: boolean;
   proxy_env_note?: string | null;
   extension_synced?: boolean;
+  wintun_enabled?: boolean;
+  wintun_note?: string | null;
   configured_apps: string[];
   failed_apps: string[];
   running_app_warnings: string[];

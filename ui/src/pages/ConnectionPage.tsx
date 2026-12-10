@@ -17,6 +17,7 @@ import {
   saveRoutingRules,
   scanExternalVpnProxies,
   scanPublicTunnels,
+  setBridgeConnected,
   setProxyAllForeign,
   toggleSplitWintun,
   toggleWindowsPac,
@@ -726,6 +727,9 @@ export function ConnectionPage({
     if (lastActionResult.launch_prep.extension_synced) {
       prepSummaryParts.push("✓ Расширение обновлено");
     }
+    if (lastActionResult.launch_prep.wintun_enabled) {
+      prepSummaryParts.push("✓ Split-Tunnel Wintun включён");
+    }
     if (lastActionResult.launch_prep.configured_apps.length > 0) {
       prepSummaryParts.push(
         `✓ Обновлены настроенные: ${lastActionResult.launch_prep.configured_apps.join(", ")}`,
@@ -736,6 +740,9 @@ export function ConnectionPage({
     }
     if (lastActionResult.launch_prep.proxy_env_note) {
       prepSummaryParts.push(`⚠ Proxy ENV: ${lastActionResult.launch_prep.proxy_env_note}`);
+    }
+    if (lastActionResult.launch_prep.wintun_note) {
+      prepSummaryParts.push(`⚠ Split-TUN: ${lastActionResult.launch_prep.wintun_note}`);
     }
   }
 
@@ -1038,11 +1045,51 @@ export function ConnectionPage({
       {/* Section 2: Split-Tunnel Routing Modes & DPI Bypass */}
       <div className="grid-2">
         <section className="card">
-          <h2 className="card-title">Режимы маршрутизации (Split-Tunnel)</h2>
-          <p className="card-subtitle">
-            Обычный интернет (по умолчанию), локальная сеть и российские домены (.ru/.su/.рф) идут
-            напрямую.
-          </p>
+          <div className="card-header">
+            <div>
+              <h2 className="card-title">Режимы маршрутизации (Split-Tunnel)</h2>
+              <p className="card-subtitle">
+                Обычный интернет (по умолчанию), локальная сеть и российские домены (.ru/.su/.рф)
+                идут напрямую.
+              </p>
+            </div>
+            <div className="toolbar-group">
+              {state.route.bridge_paused && <span className="pill pill-danger">Отключён</span>}
+              <button
+                type="button"
+                className={`btn btn-sm ${state.route.bridge_paused ? "btn-success" : "btn-danger"}`}
+                disabled={isBusy}
+                onClick={async () => {
+                  const wantConnected = Boolean(state.route.bridge_paused);
+                  setBusyKey("bridge_conn");
+                  try {
+                    const next = await setBridgeConnected(wantConnected);
+                    await onRefreshAll();
+                    onNotify(
+                      wantConnected ? "success" : "info",
+                      wantConnected
+                        ? next.split_wintun_enabled
+                          ? "Обход подключён (PAC, Proxy ENV и Split-Tunnel Wintun активны)."
+                          : "Обход подключён."
+                        : "Соединение с мостом остановлено — весь трафик идёт напрямую.",
+                    );
+                  } catch (err) {
+                    onNotify("error", String(err));
+                  } finally {
+                    setBusyKey(null);
+                  }
+                }}
+              >
+                {busyKey === "bridge_conn"
+                  ? state.route.bridge_paused
+                    ? "Подключение…"
+                    : "Отключение…"
+                  : state.route.bridge_paused
+                    ? "Подключить"
+                    : "Отключить обход"}
+              </button>
+            </div>
+          </div>
 
           <div className="switch-card">
             <div className="switch-card-info">

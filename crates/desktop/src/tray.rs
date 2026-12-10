@@ -10,6 +10,7 @@ use crate::state::{AppCoordinator, ProxyProfileView, RouteStateSnapshot};
 const TRAY_ID: &str = "agent-ai-proxy-tray";
 const MENU_STATUS: &str = "tray_status_header";
 const MENU_SHOW: &str = "tray_show_window";
+const MENU_TOGGLE_CONNECT: &str = "tray_toggle_connect";
 const MENU_AUTOROUTE: &str = "tray_auto_route";
 const MENU_RECOVER: &str = "tray_recover_internet";
 const MENU_EXIT: &str = "tray_exit";
@@ -23,6 +24,12 @@ const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 /// Builds a concise single-line tooltip summarizing active route, exit country/latency, and modes.
 pub fn format_tray_tooltip(route: &RouteStateSnapshot) -> String {
     let version = env!("CARGO_PKG_VERSION");
+    if route.bridge_paused {
+        return format!("AgentAIProxy {version} · Отключён (напрямую)")
+            .chars()
+            .take(124)
+            .collect();
+    }
     let mut meta = Vec::new();
     if let Some(country) = route.exit_country.as_deref().filter(|s| !s.is_empty()) {
         meta.push(country.to_string());
@@ -62,16 +69,32 @@ pub fn build_tray_menu(
     accounts: &[AntigravityAccount],
     active_account_id: Option<&str>,
 ) -> tauri::Result<Menu<tauri::Wry>> {
-    let status_label = format!(
-        "Маршрут: {}{}",
-        route.active_profile_name,
-        route
-            .last_latency_ms
-            .map(|ms| format!(" ({ms} мс)"))
-            .unwrap_or_default()
-    );
+    let status_label = if route.bridge_paused {
+        "Статус: Отключён (весь трафик напрямую)".to_string()
+    } else {
+        format!(
+            "Маршрут: {}{}",
+            route.active_profile_name,
+            route
+                .last_latency_ms
+                .map(|ms| format!(" ({ms} мс)"))
+                .unwrap_or_default()
+        )
+    };
     let status_item = MenuItem::with_id(app, MENU_STATUS, status_label, false, None::<&str>)?;
     let show_item = MenuItem::with_id(app, MENU_SHOW, "Показать окно", true, None::<&str>)?;
+    let toggle_connect_label = if route.bridge_paused {
+        "Подключить обход"
+    } else {
+        "Отключить обход (напрямую)"
+    };
+    let toggle_connect_item = MenuItem::with_id(
+        app,
+        MENU_TOGGLE_CONNECT,
+        toggle_connect_label,
+        true,
+        None::<&str>,
+    )?;
 
     let mut profile_items: Vec<MenuItem<tauri::Wry>> = Vec::new();
     for p in profiles
@@ -161,6 +184,7 @@ pub fn build_tray_menu(
             &status_item,
             &sep_top,
             &show_item,
+            &toggle_connect_item,
             &quick_submenu,
             &account_submenu,
             &autoroute_item,
@@ -232,6 +256,13 @@ pub fn setup_tray(app: &AppHandle, coordinator: Arc<AppCoordinator>) -> tauri::R
             match id {
                 MENU_SHOW => {
                     show_main_window(app_handle);
+                }
+                MENU_TOGGLE_CONNECT => {
+                    let coord = Arc::clone(&coord_for_menu);
+                    tauri::async_runtime::spawn(async move {
+                        let currently_paused = coord.route_state_snapshot().bridge_paused;
+                        let _ = coord.set_bridge_connected(currently_paused).await;
+                    });
                 }
                 MENU_AUTOROUTE => {
                     let coord = Arc::clone(&coord_for_menu);
@@ -306,11 +337,19 @@ mod tests {
             system_nrpt_enabled: false,
             public_pool_enabled: true,
             proxy_all_foreign: false,
+            bridge_paused: false,
         };
         let tip = format_tray_tooltip(&snap);
         assert!(tip.contains(env!("CARGO_PKG_VERSION")));
         assert!(tip.contains("SE VLESS"));
         assert!(tip.contains("SE, 42 мс"));
         assert!(tip.contains("PAC"));
+
+        let paused_snap = RouteStateSnapshot {
+            bridge_paused: true,
+            ..snap
+        };
+        let paused_tip = format_tray_tooltip(&paused_snap);
+        assert!(paused_tip.contains("Отключён (напрямую)"));
     }
 }

@@ -589,6 +589,7 @@ fn default_blocked_countries() -> Vec<String> {
 /// domains unless explicitly overridden in `direct_bypass_domains`.
 fn ensure_google_flow_domains(routing: &mut RoutingConfig) {
     const ADDED_DOMAINS: &[&str] = &[
+        "alkalimakersuite-pa.googleapis.com",
         "labs.google",
         "flow.google",
         "notebooklm.google.com",

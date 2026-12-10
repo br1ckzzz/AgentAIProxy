@@ -165,6 +165,7 @@ impl AppCoordinator {
             let mut guard = self.xray_slot.lock().unwrap_or_else(|p| p.into_inner());
             std::mem::replace(&mut *guard, new_xray)
         };
+        self.bridge.set_paused(false);
 
         let updated_cfg = {
             let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
@@ -175,6 +176,7 @@ impl AppCoordinator {
 
         {
             let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            flags.bridge_paused = false;
             flags.effective_active_profile_id = Some(profile.id.clone());
             flags.target_label = target_label;
             flags.last_latency_ms = profile.last_latency_ms;
@@ -597,6 +599,14 @@ impl AppCoordinator {
             summary.pac_enabled = self.toggle_windows_pac(true).await.is_ok();
             summary.proxy_env_enabled = self.toggle_windows_proxy_env(true).await.is_ok();
             summary.extension_synced = self.export_browser_extension_cmd(None).is_ok();
+            let cfg = self.snapshot_config();
+            if cfg.wintun_enabled {
+                if self.route_state_snapshot().split_wintun_enabled {
+                    summary.wintun_enabled = true;
+                } else if let Ok(enabled) = self.toggle_split_wintun(true).await {
+                    summary.wintun_enabled = enabled;
+                }
+            }
             return summary;
         }
 
@@ -630,7 +640,29 @@ impl AppCoordinator {
             }
         }
 
-        self.sync_elevated_runtime_if_active().await;
+        let cfg = self.snapshot_config();
+        let split_active = self.route_state_snapshot().split_wintun_enabled;
+        if cfg.wintun_enabled {
+            if split_active {
+                summary.wintun_enabled = true;
+                self.sync_elevated_runtime_if_active().await;
+            } else {
+                match self.toggle_split_wintun(true).await {
+                    Ok(enabled) => summary.wintun_enabled = enabled,
+                    Err(err) => {
+                        let note = redact_secrets(&err.to_string());
+                        summary.wintun_note = Some(note.clone());
+                        self.logger.push(
+                            LogLevel::Warn,
+                            "Wintun",
+                            format!("Split-Tunnel Wintun could not be auto-started: {note}"),
+                        );
+                    }
+                }
+            }
+        } else {
+            self.sync_elevated_runtime_if_active().await;
+        }
 
         let apps = self.scan_apps().await.unwrap_or_default();
         let shim_res = self.resolve_shim_exe();
@@ -696,6 +728,7 @@ impl AppCoordinator {
         prefer_dpi_first: bool,
         fail_on_all_failed: bool,
     ) -> Result<AutoRouteResult> {
+        self.clear_pause_state();
         let cfg = {
             let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
             if let Some(flag) = public_pool_enabled {
@@ -958,6 +991,9 @@ impl AppCoordinator {
     }
 
     pub async fn toggle_windows_pac(&self, enabled: bool) -> Result<bool> {
+        if enabled {
+            self.clear_pause_state();
+        }
         if self.is_test {
             self.flags
                 .write()
@@ -987,6 +1023,9 @@ impl AppCoordinator {
     }
 
     pub async fn toggle_windows_proxy_env(&self, enabled: bool) -> Result<bool> {
+        if enabled {
+            self.clear_pause_state();
+        }
         if self.is_test {
             self.flags
                 .write()
@@ -1016,6 +1055,9 @@ impl AppCoordinator {
     }
 
     pub async fn toggle_split_wintun(&self, enabled: bool) -> Result<bool> {
+        if enabled {
+            self.clear_pause_state();
+        }
         if self.is_test {
             let updated = {
                 let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
@@ -1165,6 +1207,9 @@ impl AppCoordinator {
     }
 
     pub async fn set_proxy_all_foreign(&self, enabled: bool) -> Result<RouteStateSnapshot> {
+        if enabled {
+            self.clear_pause_state();
+        }
         let updated = {
             let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
             cfg.routing.proxy_all_foreign = enabled;
@@ -1196,6 +1241,103 @@ impl AppCoordinator {
             } else {
                 "Restored selective AI-domain routing mode"
             },
+        );
+        self.emit_route_state();
+        Ok(self.route_state_snapshot())
+    }
+
+    fn clear_pause_state(&self) {
+        self.bridge.set_paused(false);
+        let active_id = {
+            let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            let was_paused = flags.bridge_paused;
+            flags.bridge_paused = false;
+            was_paused
+                .then(|| flags.effective_active_profile_id.clone())
+                .flatten()
+        };
+        if let Some(id) = active_id {
+            let cfg = self.snapshot_config();
+            let label = Self::label_for_profile_id(&cfg, Some(&id));
+            self.flags
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .target_label = label;
+        }
+    }
+
+    /// Connects or disconnects bridge routing cleanly without stripping configured app patches
+    /// or forgetting the user's Split-Tunnel Wintun preference.
+    pub async fn set_bridge_connected(&self, connected: bool) -> Result<RouteStateSnapshot> {
+        let _route_guard = self.route_op_lock.lock().await;
+        if !connected {
+            self.bridge.set_paused(true);
+            self.stop_xray_sidecar().await;
+            let _ = self.toggle_windows_pac(false).await;
+            let _ = self.toggle_windows_proxy_env(false).await;
+
+            if !self.is_test {
+                let (was_winws, was_tun, was_nrpt) = {
+                    let flags = self.flags.read().unwrap_or_else(|p| p.into_inner());
+                    (
+                        flags.winws_active,
+                        flags.split_wintun_enabled,
+                        flags.system_nrpt_enabled,
+                    )
+                };
+                if was_winws {
+                    let _ = self
+                        .send_elevated_if_running(HelperRequest::StopWinws)
+                        .await;
+                }
+                if was_tun || was_nrpt {
+                    let _ = self
+                        .send_elevated_if_running(HelperRequest::StopSplitTun)
+                        .await;
+                }
+            }
+
+            {
+                let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+                flags.windows_pac_enabled = false;
+                flags.windows_proxy_env_enabled = false;
+                flags.split_wintun_enabled = false;
+                flags.system_nrpt_enabled = false;
+                flags.winws_active = false;
+                flags.bridge_paused = true;
+                flags.target_label = "отключён (напрямую)".to_string();
+                flags.exit_ip = None;
+                flags.exit_country = None;
+                flags.last_latency_ms = None;
+            }
+            self.logger.push(
+                LogLevel::Info,
+                "Routing",
+                "Bridge connection paused (PAC, Proxy ENV, Split-Tunnel Wintun stopped; all traffic routed direct)",
+            );
+            self.emit_route_state();
+            return Ok(self.route_state_snapshot());
+        }
+
+        self.clear_pause_state();
+        let cfg = self.snapshot_config();
+        let active_id = cfg
+            .active_profile_id
+            .clone()
+            .filter(|id| cfg.profiles.iter().any(|p| &p.id == id))
+            .unwrap_or_else(|| "direct".to_string());
+        let (_snap, old_xray) = self.activate_profile_with_prev_xray(&active_id).await?;
+        if let Some(mut sup) = old_xray {
+            let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
+        }
+        let prep = self.prepare_route_for_launch().await;
+        self.logger.push(
+            LogLevel::Info,
+            "Routing",
+            format!(
+                "Bridge connection resumed (profile={active_id}, PAC={}, ProxyENV={}, Wintun={})",
+                prep.pac_enabled, prep.proxy_env_enabled, prep.wintun_enabled
+            ),
         );
         self.emit_route_state();
         Ok(self.route_state_snapshot())

@@ -15,7 +15,9 @@ interface RouteBannerProps {
   onSelectService: (service: AiService) => void;
   autoRouting: boolean;
   autoRouteProgress: AutoRouteProgress | null;
+  togglingConnection?: boolean;
   onRunAutoRoute: () => void;
+  onToggleConnection?: (connected: boolean) => void;
   onTogglePublicPool: (enabled: boolean) => void;
   onOpenSettings: () => void;
 }
@@ -26,12 +28,15 @@ export function RouteBanner({
   onSelectService,
   autoRouting,
   autoRouteProgress,
+  togglingConnection = false,
   onRunAutoRoute,
+  onToggleConnection,
   onTogglePublicPool,
   onOpenSettings,
 }: RouteBannerProps) {
-  const isHealthy = Boolean(route.exit_ip || route.last_latency_ms !== null);
-  const dotClass = autoRouting ? "warn" : isHealthy ? "ok" : "";
+  const paused = Boolean(route.bridge_paused);
+  const isHealthy = !paused && Boolean(route.exit_ip || route.last_latency_ms !== null);
+  const dotClass = autoRouting ? "warn" : paused ? "danger" : isHealthy ? "ok" : "";
 
   return (
     <section className="route-banner" aria-label="Текущий маршрут">
@@ -39,29 +44,44 @@ export function RouteBanner({
         <div className="route-status-group">
           <span className={`status-dot ${dotClass}`} aria-hidden="true" />
           <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-            <span className="route-title">{route.active_profile_name}</span>
+            <span className="route-title">
+              {paused ? `${route.active_profile_name} (отключён)` : route.active_profile_name}
+            </span>
             <span style={{ fontSize: "12px", color: "var(--muted)" }}>
-              {route.target_label} · Локальный мост{" "}
-              <span className="mono">127.0.0.1:{route.bridge_port}</span>
-              {route.socks_port ? (
+              {paused ? (
                 <>
-                  {" "}
-                  / SOCKS5 <span className="mono">:{route.socks_port}</span>
+                  Обход на паузе — весь трафик идёт напрямую · Мост{" "}
+                  <span className="mono">127.0.0.1:{route.bridge_port}</span>
                 </>
-              ) : null}
+              ) : (
+                <>
+                  {route.target_label} · Локальный мост{" "}
+                  <span className="mono">127.0.0.1:{route.bridge_port}</span>
+                  {route.socks_port ? (
+                    <>
+                      {" "}
+                      / SOCKS5 <span className="mono">:{route.socks_port}</span>
+                    </>
+                  ) : null}
+                </>
+              )}
             </span>
           </div>
 
-          <span className="pill pill-accent">DPI: {formatDpiStrategy(route.dpi_strategy)}</span>
+          {paused ? (
+            <span className="pill pill-danger">Отключён</span>
+          ) : (
+            <span className="pill pill-accent">DPI: {formatDpiStrategy(route.dpi_strategy)}</span>
+          )}
 
-          {route.exit_country && (
+          {!paused && route.exit_country && (
             <span className="pill pill-success">
               Выход: {formatCountryBadge(route.exit_country)}
               {route.exit_ip ? ` (${route.exit_ip})` : ""}
             </span>
           )}
 
-          {route.last_latency_ms !== null && (
+          {!paused && route.last_latency_ms !== null && (
             <span className="pill">{formatLatency(route.last_latency_ms)}</span>
           )}
 
@@ -86,10 +106,27 @@ export function RouteBanner({
             ))}
           </select>
 
+          {onToggleConnection && (
+            <button
+              type="button"
+              className={`btn ${paused ? "btn-success" : "btn-danger"}`}
+              disabled={autoRouting || togglingConnection}
+              onClick={() => onToggleConnection(paused)}
+            >
+              {togglingConnection
+                ? paused
+                  ? "Подключение…"
+                  : "Отключение…"
+                : paused
+                  ? "Подключить"
+                  : "Отключить"}
+            </button>
+          )}
+
           <button
             type="button"
             className="btn btn-primary"
-            disabled={autoRouting}
+            disabled={autoRouting || togglingConnection}
             onClick={onRunAutoRoute}
           >
             {autoRouting ? "Подбор маршрута…" : "Автоподбор маршрута"}

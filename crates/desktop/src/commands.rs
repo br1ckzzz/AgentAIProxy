@@ -407,6 +407,14 @@ pub async fn set_proxy_all_foreign(
 }
 
 #[tauri::command]
+pub async fn set_bridge_connected(
+    state: State<'_, Arc<AppCoordinator>>,
+    connected: bool,
+) -> CmdResult<RouteStateSnapshot> {
+    state.set_bridge_connected(connected).await.map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn save_bridge_ports(
     state: State<'_, Arc<AppCoordinator>>,
     bridge_port: Option<u16>,

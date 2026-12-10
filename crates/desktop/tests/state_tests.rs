@@ -915,6 +915,41 @@ async fn update_app_paths_persists_overrides_and_resets_cleanly() {
             agent_ai_proxy_core::RouteAction::Direct
         );
 
+        // Soft disconnect (`set_bridge_connected(false)`) stops active layers while remembering
+        // Wintun preference; reconnecting or running auto-route brings them all back online.
+        assert!(coord.toggle_split_wintun(true).await.unwrap());
+        let paused_snap = coord.set_bridge_connected(false).await.unwrap();
+        assert!(paused_snap.bridge_paused);
+        assert!(!paused_snap.windows_pac_enabled);
+        assert!(!paused_snap.windows_proxy_env_enabled);
+        assert!(!paused_snap.split_wintun_enabled);
+
+        let resumed_snap = coord.set_bridge_connected(true).await.unwrap();
+        assert!(!resumed_snap.bridge_paused);
+        assert!(resumed_snap.windows_pac_enabled);
+        assert!(resumed_snap.windows_proxy_env_enabled);
+        assert!(resumed_snap.split_wintun_enabled);
+
+        // Disconnecting again and running apply_strategy_and_scan(..., true) auto-resumes bridge & Wintun
+        let paused_again = coord.set_bridge_connected(false).await.unwrap();
+        assert!(paused_again.bridge_paused);
+        let auto_restarted = coord
+            .apply_strategy_and_scan(
+                DpiStrategy::AutoCombo,
+                agent_ai_proxy_core::AiService::Antigravity,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(!auto_restarted.route.bridge_paused);
+        assert!(auto_restarted.route.windows_pac_enabled);
+        assert!(auto_restarted.route.windows_proxy_env_enabled);
+        assert!(auto_restarted.route.split_wintun_enabled);
+        let lp_resumed = auto_restarted.launch_prep.unwrap();
+        assert!(lp_resumed.wintun_enabled);
+
+        assert!(!coord.toggle_split_wintun(false).await.unwrap());
+
         // probe_and_apply_dpi works cleanly in offline test mode
         let probe_res = coord
             .probe_and_apply_dpi(agent_ai_proxy_core::AiService::Antigravity, false)

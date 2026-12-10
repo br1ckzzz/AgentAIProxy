@@ -16,6 +16,10 @@ fn routing_keeps_ru_and_loopback_direct_and_routes_ai_domains() {
         routing.classify("cloudcode-pa.googleapis.com"),
         RouteAction::Proxy
     );
+    assert_eq!(
+        routing.classify("alkalimakersuite-pa.googleapis.com"),
+        RouteAction::Proxy
+    );
     assert_eq!(routing.classify("accounts.google.com"), RouteAction::Proxy);
     assert_eq!(routing.classify("labs.google"), RouteAction::Proxy);
     assert_eq!(routing.classify("flow.google"), RouteAction::Proxy);

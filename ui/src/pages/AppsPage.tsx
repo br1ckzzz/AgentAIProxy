@@ -38,7 +38,9 @@ interface AppsPageProps {
   onSelectService: (service: AiService) => void;
   autoRouting: boolean;
   autoRouteProgress: AutoRouteProgress | null;
+  togglingConnection?: boolean;
   onRunAutoRoute: () => void;
+  onToggleConnection?: (connected: boolean) => void;
   onTogglePublicPool: (enabled: boolean) => void;
   onOpenSettings: () => void;
   onScanApps: () => Promise<void>;
@@ -101,7 +103,9 @@ export function AppsPage({
   onSelectService,
   autoRouting,
   autoRouteProgress,
+  togglingConnection = false,
   onRunAutoRoute,
+  onToggleConnection,
   onTogglePublicPool,
   onOpenSettings,
   onScanApps,
@@ -370,7 +374,9 @@ export function AppsPage({
         onSelectService={onSelectService}
         autoRouting={autoRouting}
         autoRouteProgress={autoRouteProgress}
+        togglingConnection={togglingConnection}
         onRunAutoRoute={onRunAutoRoute}
+        onToggleConnection={onToggleConnection}
         onTogglePublicPool={onTogglePublicPool}
         onOpenSettings={onOpenSettings}
       />

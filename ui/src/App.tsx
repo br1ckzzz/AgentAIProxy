@@ -19,6 +19,7 @@ import {
   saveGithubPat,
   saveRoutingRules,
   scanApps,
+  setBridgeConnected,
   setTheme,
 } from "./api/tauri";
 import { Sidebar } from "./components/Sidebar";
@@ -113,6 +114,7 @@ export function App() {
   const pendingLogsRef = useRef<LogEntry[]>([]);
   const pendingTrafficRef = useRef<TrafficEvent[]>([]);
   const [autoRouting, setAutoRouting] = useState(false);
+  const [togglingConnection, setTogglingConnection] = useState(false);
   const [autoRouteProgress, setAutoRouteProgress] = useState<AutoRouteProgress | null>(null);
   const [tunnelScanProgress, setTunnelScanProgress] = useState<ScanProgress | null>(null);
   const [benchRows, setBenchRows] = useState<Record<string, DnsBenchRow>>({});
@@ -393,6 +395,28 @@ export function App() {
     }
   };
 
+  const handleToggleConnection = async (connected: boolean) => {
+    setTogglingConnection(true);
+    try {
+      const next = await setBridgeConnected(connected);
+      await refreshAll();
+      if (connected) {
+        notify(
+          "success",
+          next.split_wintun_enabled
+            ? "Обход подключён (PAC, Proxy ENV и Split-Tunnel Wintun активны)."
+            : "Обход подключён.",
+        );
+      } else {
+        notify("info", "Соединение с мостом остановлено — весь трафик идёт напрямую.");
+      }
+    } catch (err) {
+      notify("error", `Не удалось ${connected ? "подключить" : "отключить"} обход: ${String(err)}`);
+    } finally {
+      setTogglingConnection(false);
+    }
+  };
+
   const handleTogglePublicPool = async (enabled: boolean) => {
     if (!state) return;
     try {
@@ -503,7 +527,9 @@ export function App() {
             onSelectService={setSelectedService}
             autoRouting={autoRouting}
             autoRouteProgress={autoRouteProgress}
+            togglingConnection={togglingConnection}
             onRunAutoRoute={() => void handleRunAutoRoute()}
+            onToggleConnection={(connected) => void handleToggleConnection(connected)}
             onTogglePublicPool={(enabled) => void handleTogglePublicPool(enabled)}
             onOpenSettings={() => setActiveTab("connection")}
             onScanApps={refreshApps}
@@ -520,7 +546,7 @@ export function App() {
             onSelectService={setSelectedService}
             autoApplyLaunch={autoApplyLaunch}
             onChangeAutoApplyLaunch={handleChangeAutoApplyLaunch}
-            globalBusy={autoRouting}
+            globalBusy={autoRouting || togglingConnection}
             autoRouteProgress={autoRouteProgress}
             onClearAutoRouteProgress={() => setAutoRouteProgress(null)}
             tunnelScanProgress={tunnelScanProgress}

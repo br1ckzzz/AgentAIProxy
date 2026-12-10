@@ -716,6 +716,11 @@ pub(super) fn build_action_summary_message(
         if p.extension_synced {
             parts.push("расширение обновлено".to_string());
         }
+        if p.wintun_enabled {
+            parts.push("Split-TUN включён".to_string());
+        } else if p.wintun_note.is_some() {
+            parts.push("Split-TUN не запущен (нужен UAC)".to_string());
+        }
         if !p.configured_apps.is_empty() {
             parts.push(format!(
                 "обновлены настроенные: {}",

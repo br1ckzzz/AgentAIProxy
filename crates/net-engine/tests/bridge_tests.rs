@@ -1284,3 +1284,93 @@ async fn bridge_extension_mode_requires_header_and_toggles_full_proxy_for_non_ai
 
     bridge.shutdown();
 }
+
+#[tokio::test]
+async fn bridge_paused_forces_direct_pac_and_bypasses_upstream_for_ai_hosts() {
+    let mut cfg = RoutingConfig::default();
+    cfg.custom_proxy_domains
+        .push(agent_ai_proxy_core::DomainRule {
+            kind: agent_ai_proxy_core::DomainMatchKind::Exact,
+            pattern: "paused-check.invalid".to_string(),
+        });
+    let routing = Arc::new(RwLock::new(cfg));
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = proxy_hits.clone();
+
+    let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_port = socks_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = socks_listener.accept().await {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = s.shutdown().await;
+        }
+    });
+
+    let bridge = LocalProxyBridge::start(
+        0,
+        None,
+        UpstreamTarget::Socks5h {
+            host: "127.0.0.1".to_string(),
+            port: socks_port,
+            auth: None,
+        },
+        routing,
+        DpiStrategy::Off,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let port = bridge.bound_port();
+    bridge.set_paused(true);
+    assert!(bridge.is_paused());
+
+    // /proxy.pac returns unconditional DIRECT while paused
+    let mut pac_req = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    pac_req
+        .write_all(b"GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut pac_resp = String::new();
+    pac_req.read_to_string(&mut pac_resp).await.unwrap();
+    assert!(pac_resp.contains("return \"DIRECT\";"), "got: {pac_resp}");
+    assert!(!pac_resp.contains("_PROXY_DIRECTIVE"), "got: {pac_resp}");
+
+    // Even when connecting via CONNECT to a normally-proxied domain, paused mode must not dial upstream
+    let mut connect_req = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    connect_req
+        .write_all(
+            b"CONNECT paused-check.invalid:443 HTTP/1.1\r\nHost: paused-check.invalid:443\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        connect_req.read(&mut buf),
+    )
+    .await;
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "paused bridge must not route proxied domains through upstream proxy"
+    );
+
+    bridge.set_paused(false);
+    assert!(!bridge.is_paused());
+
+    let mut resumed_pac = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    resumed_pac
+        .write_all(b"GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resumed_resp = String::new();
+    resumed_pac.read_to_string(&mut resumed_resp).await.unwrap();
+    assert!(
+        resumed_resp.contains("_PROXY_DIRECTIVE"),
+        "expected full PAC after unpausing, got: {resumed_resp}"
+    );
+
+    bridge.shutdown();
+}

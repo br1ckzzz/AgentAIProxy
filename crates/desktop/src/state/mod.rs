@@ -97,6 +97,7 @@ struct RuntimeFlags {
     windows_proxy_env_enabled: bool,
     system_nrpt_enabled: bool,
     winws_active: bool,
+    bridge_paused: bool,
     latest_update: Option<UpdateStatus>,
 }
 
@@ -475,6 +476,7 @@ impl AppCoordinator {
             system_nrpt_enabled: flags.system_nrpt_enabled,
             public_pool_enabled: cfg.public_pool_enabled,
             proxy_all_foreign: cfg.routing.proxy_all_foreign,
+            bridge_paused: flags.bridge_paused,
         }
     }
 
@@ -639,6 +641,7 @@ impl AppCoordinator {
             flags.split_wintun_enabled = false;
             flags.system_nrpt_enabled = false;
             flags.winws_active = false;
+            flags.bridge_paused = true;
         }
 
         self.bridge.shutdown();

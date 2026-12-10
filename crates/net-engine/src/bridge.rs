@@ -57,6 +57,7 @@ struct BridgeState {
     logger: Option<Arc<LogRingBuffer>>,
     active: AtomicUsize,
     full_proxy_mode: AtomicBool,
+    paused: AtomicBool,
     traffic: Mutex<VecDeque<TrafficEvent>>,
     traffic_tx: broadcast::Sender<TrafficEvent>,
     traffic_seq: AtomicU64,
@@ -133,9 +134,20 @@ impl BridgeState {
         self.full_proxy_mode.load(Ordering::Acquire)
     }
 
-    /// Evaluates routing for a live request, routing non-local `Direct` hosts through the active
-    /// proxy while the browser extension's temporary full-browser login mode is enabled.
+    fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    /// Evaluates routing for a live request, forcing direct passthrough while paused, or
+    /// routing non-local `Direct` hosts through the active proxy in full-browser login mode.
     fn effective_action(&self, host: &str) -> RouteAction {
+        if self.is_paused() {
+            return RouteAction::Direct;
+        }
         let action = self.classify(host);
         if action == RouteAction::Direct && self.full_proxy_mode() {
             let normalized = normalize_host(host);
@@ -147,6 +159,9 @@ impl BridgeState {
     }
 
     fn pac_script(&self, browser_fallback: bool) -> String {
+        if self.is_paused() {
+            return "function FindProxyForURL(url, host) {\n  return \"DIRECT\";\n}\n".to_string();
+        }
         let routing = self.routing.read().unwrap_or_else(|p| p.into_inner());
         generate_pac_with_options(
             &routing,
@@ -264,6 +279,7 @@ impl LocalProxyBridge {
             logger,
             active: AtomicUsize::new(0),
             full_proxy_mode: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             traffic: Mutex::new(VecDeque::with_capacity(MAX_TRAFFIC_RING)),
             traffic_tx,
             traffic_seq: AtomicU64::new(0),
@@ -353,6 +369,22 @@ impl LocalProxyBridge {
 
     pub fn full_proxy_mode(&self) -> bool {
         self.state.full_proxy_mode()
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.state.set_paused(paused);
+        self.state.log(
+            LogLevel::Info,
+            if paused {
+                "Local bridge paused (routing all traffic direct)"
+            } else {
+                "Local bridge resumed active routing"
+            },
+        );
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.state.is_paused()
     }
 
     pub fn shutdown(&self) {
@@ -546,7 +578,8 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
             return Ok(());
         }
         let mut action = state.effective_action(&dest_host);
-        if action == RouteAction::Direct
+        if !state.is_paused()
+            && action == RouteAction::Direct
             && ((has_geo_probe_header(&header_lines) && is_geo_probe_host(&dest_host))
                 || (has_sidecar_fetch_header(&header_lines)
                     && is_pinned_sidecar_download_host(&dest_host)))

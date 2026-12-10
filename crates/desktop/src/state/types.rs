@@ -124,6 +124,8 @@ pub struct RouteStateSnapshot {
     pub public_pool_enabled: bool,
     #[serde(default)]
     pub proxy_all_foreign: bool,
+    #[serde(default)]
+    pub bridge_paused: bool,
 }
 
 /// Verification and presence status for a pinned sidecar binary (`xray.exe`, `wintun.dll`).
@@ -289,6 +291,10 @@ pub struct LaunchPrepSummary {
     pub proxy_env_note: Option<String>,
     #[serde(default)]
     pub extension_synced: bool,
+    #[serde(default)]
+    pub wintun_enabled: bool,
+    #[serde(default)]
+    pub wintun_note: Option<String>,
     pub configured_apps: Vec<String>,
     pub failed_apps: Vec<String>,
     pub running_app_warnings: Vec<String>,

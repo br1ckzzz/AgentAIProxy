@@ -50,6 +50,7 @@ const mockApi = vi.hoisted(() => ({
   saveRoutingRules: vi.fn(),
   scanExternalVpnProxies: vi.fn(),
   scanPublicTunnels: vi.fn(),
+  setBridgeConnected: vi.fn(),
   setProxyAllForeign: vi.fn(),
   toggleSplitWintun: vi.fn(),
   toggleWindowsPac: vi.fn(),
@@ -67,7 +68,7 @@ import { ConnectionPage } from "../pages/ConnectionPage";
 import { LogsPage } from "../pages/LogsPage";
 
 const BASE_STATE: AppStateSnapshot = {
-  version: "0.5.4",
+  version: "0.5.5",
   theme: "dark",
   check_prereleases: false,
   github_pat_configured: false,
@@ -87,6 +88,7 @@ const BASE_STATE: AppStateSnapshot = {
     system_nrpt_enabled: false,
     public_pool_enabled: true,
     proxy_all_foreign: false,
+    bridge_paused: false,
   },
   routing: {
     ai_domains: [{ kind: "suffix", pattern: "openai.com" }],
@@ -367,6 +369,17 @@ describe("ConnectionPage component", () => {
     fireEvent.click(screen.getByRole("switch", { name: "Проксировать все зарубежные сайты" }));
     await waitFor(() => {
       expect(mockApi.setProxyAllForeign).toHaveBeenCalledWith(true);
+    });
+
+    // 6. Disconnect bridge cleanly from routing section
+    mockApi.setBridgeConnected.mockResolvedValue({
+      ...BASE_STATE.route,
+      bridge_paused: true,
+      windows_pac_enabled: false,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Отключить обход" }));
+    await waitFor(() => {
+      expect(mockApi.setBridgeConnected).toHaveBeenCalledWith(false);
     });
   });
 });

@@ -59,7 +59,7 @@ async function callBackend<T>(cmd: string, args?: Record<string, unknown>, fallb
 // =============================================================================
 
 const PREVIEW_STATE: AppStateSnapshot = {
-  version: "0.5.4",
+  version: "0.5.5",
   theme: "dark",
   check_prereleases: false,
   github_pat_configured: false,
@@ -79,6 +79,7 @@ const PREVIEW_STATE: AppStateSnapshot = {
     system_nrpt_enabled: false,
     public_pool_enabled: true,
     proxy_all_foreign: false,
+    bridge_paused: false,
   },
   routing: {
     ai_domains: [
@@ -250,8 +251,8 @@ export const setTheme = (theme: ThemeMode): Promise<ThemeMode> =>
 
 export const checkUpdates = (includePrereleases?: boolean): Promise<UpdateStatus> =>
   callBackend("check_updates", { includePrereleases }, () => ({
-    current_version: "0.5.4",
-    latest_version: "0.5.4",
+    current_version: "0.5.5",
+    latest_version: "0.5.5",
     update_available: false,
     release_url: "https://github.com/br1ckzzz/AgentAIProxy/releases",
     asset_url: null,
@@ -467,6 +468,17 @@ export const setProxyAllForeign = (enabled: boolean): Promise<RouteStateSnapshot
     ...PREVIEW_STATE.route,
     proxy_all_foreign: enabled,
     windows_pac_enabled: enabled ? true : PREVIEW_STATE.route.windows_pac_enabled,
+    bridge_paused: false,
+  }));
+
+export const setBridgeConnected = (connected: boolean): Promise<RouteStateSnapshot> =>
+  callBackend("set_bridge_connected", { connected }, () => ({
+    ...PREVIEW_STATE.route,
+    bridge_paused: !connected,
+    windows_pac_enabled: connected,
+    windows_proxy_env_enabled: connected,
+    split_wintun_enabled: connected ? PREVIEW_STATE.route.split_wintun_enabled : false,
+    system_nrpt_enabled: connected ? PREVIEW_STATE.route.system_nrpt_enabled : false,
   }));
 
 export const saveBridgePorts = (
