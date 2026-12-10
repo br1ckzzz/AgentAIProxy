@@ -1374,3 +1374,91 @@ async fn bridge_paused_forces_direct_pac_and_bypasses_upstream_for_ai_hosts() {
 
     bridge.shutdown();
 }
+
+#[tokio::test]
+async fn bridge_kill_switch_blocks_ai_hosts_without_direct_leak_and_omits_pac_fallback() {
+    let routing = Arc::new(RwLock::new(RoutingConfig::default()));
+    let direct_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _direct_port = direct_echo.local_addr().unwrap().port();
+
+    // Start with Direct upstream (not a verified tunnel) -> Kill Switch must block AI hosts 503
+    let bridge = LocalProxyBridge::start(
+        0,
+        None,
+        UpstreamTarget::Direct,
+        routing,
+        DpiStrategy::Off,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let port = bridge.bound_port();
+    bridge.set_kill_switch(true);
+    assert!(bridge.kill_switch_enabled());
+
+    // 1. /proxy.pac with fallback=1 must NOT contain "; DIRECT" while Kill Switch is enabled
+    let mut pac_req = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    pac_req
+        .write_all(
+            b"GET /proxy.pac?fallback=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut pac_resp = String::new();
+    pac_req.read_to_string(&mut pac_resp).await.unwrap();
+    assert!(
+        pac_resp.contains(&format!("PROXY 127.0.0.1:{port}\"")),
+        "expected strict PAC without DIRECT fallback, got: {pac_resp}"
+    );
+    assert!(!pac_resp.contains("; DIRECT"), "got: {pac_resp}");
+
+    // 2. CONNECT to AI host fails closed with 503 when upstream is Direct
+    let mut req = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    req.write_all(b"CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = String::new();
+    req.read_to_string(&mut resp).await.unwrap();
+    assert!(
+        resp.starts_with("HTTP/1.1 503"),
+        "expected 503 Kill Switch block, got: {resp}"
+    );
+
+    // 3. Proxy upstream that fails dial trips kill_switch_tripped and also blocks subsequent CONNECT with 503
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    bridge.swap_upstream(UpstreamTarget::Socks5h {
+        host: "127.0.0.1".to_string(),
+        port: dead_port,
+        auth: None,
+    });
+    assert!(!bridge.kill_switch_tripped());
+
+    let mut req_fail = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    req_fail
+        .write_all(b"CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp_fail = String::new();
+    req_fail.read_to_string(&mut resp_fail).await.unwrap();
+    assert!(resp_fail.starts_with("HTTP/1.1 502"), "got: {resp_fail}");
+    assert!(bridge.kill_switch_tripped());
+
+    // Subsequent CONNECT immediately returns 503 while tripped (even before dialing upstream)
+    let mut req_tripped = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    req_tripped
+        .write_all(b"CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp_tripped = String::new();
+    req_tripped.read_to_string(&mut resp_tripped).await.unwrap();
+    assert!(
+        resp_tripped.starts_with("HTTP/1.1 503"),
+        "expected 503 after trip, got: {resp_tripped}"
+    );
+
+    bridge.shutdown();
+}

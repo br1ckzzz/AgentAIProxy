@@ -100,21 +100,22 @@ function classifyTabHost(urlStr, state) {
   if (state.status === "proxy_conflict") {
     return { host, route: "conflict" };
   }
-  if (state.status !== "pac_active") {
+  if (state.status !== "pac_active" && state.status !== "kill_switch_blocked") {
     return { host, route: "direct" };
   }
   if (isLocalOrPrivateHost(host)) {
     return { host, route: "direct" };
   }
+  const blockedMode = state.status === "kill_switch_blocked";
   if (state.fullProxyMode) {
-    return { host, route: "bridge" };
+    return { host, route: blockedMode ? "blocked" : "bridge" };
   }
   const rules = state.activePacRules || {};
   if (matchesRules(host, rules.direct)) {
     return { host, route: "direct" };
   }
   if (matchesRules(host, rules.updater) || matchesRules(host, rules.proxy)) {
-    return { host, route: "bridge" };
+    return { host, route: blockedMode ? "blocked" : "bridge" };
   }
   return { host, route: "direct" };
 }
@@ -210,6 +211,7 @@ async function renderState(overrideState, feedbackMessage, feedbackKind) {
       ? { cls: "full", text: "Весь браузер" }
       : { cls: "ok", text: "Мост активен" },
     proxy_conflict: { cls: "warn", text: "Конфликт прокси" },
+    kill_switch_blocked: { cls: "err", text: "Kill Switch" },
     direct_fallback: { cls: "err", text: "Мост офлайн" },
     disabled: { cls: "paused", text: "Пауза" },
     unknown: { cls: "checking", text: "Проверка..." }
@@ -243,6 +245,9 @@ async function renderState(overrideState, feedbackMessage, feedbackKind) {
   } else if (state.status === "proxy_conflict") {
     modeVal.textContent = "Конфликт прокси";
     modeVal.className = "val warn";
+  } else if (state.status === "kill_switch_blocked") {
+    modeVal.textContent = "Kill Switch (Fail-Closed)";
+    modeVal.className = "val err";
   } else if (state.status === "direct_fallback") {
     modeVal.textContent = "Прямой fallback";
     modeVal.className = "val err";
@@ -261,6 +266,7 @@ async function renderState(overrideState, feedbackMessage, feedbackKind) {
 
   const routeMap = {
     bridge: { cls: "bridge", text: "Через мост" },
+    blocked: { cls: "conflict", text: "Блок (KS)" },
     direct: { cls: "direct", text: "Напрямую" },
     conflict: { cls: "conflict", text: "Конфликт" },
     system: { cls: "system", text: "Системная" }
@@ -307,6 +313,12 @@ function buildRecheckFeedback(state) {
     return {
       message: "Мост отвечает, но прокси занят другим расширением",
       kind: "warn"
+    };
+  }
+  if (state.status === "kill_switch_blocked") {
+    return {
+      message: "Kill Switch активен — ИИ-запросы заблокированы без утечки IP",
+      kind: "err"
     };
   }
   if (state.status === "direct_fallback") {

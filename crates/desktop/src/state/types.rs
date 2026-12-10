@@ -126,6 +126,10 @@ pub struct RouteStateSnapshot {
     pub proxy_all_foreign: bool,
     #[serde(default)]
     pub bridge_paused: bool,
+    #[serde(default)]
+    pub kill_switch_enabled: bool,
+    #[serde(default)]
+    pub kill_switch_tripped: bool,
 }
 
 /// Verification and presence status for a pinned sidecar binary (`xray.exe`, `wintun.dll`).

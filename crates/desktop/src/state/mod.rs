@@ -20,6 +20,7 @@ use agent_ai_proxy_dns_engine::DomainDnsRouter;
 use agent_ai_proxy_elevated_helper::{ElevatedClient, HelperError, HelperRequest, HelperResponse};
 use agent_ai_proxy_net_engine::bridge::{AsyncDomainLookup, LocalProxyBridge};
 use agent_ai_proxy_net_engine::finder::{TunnelCache, parse_proxy_uri_to_upstream};
+use agent_ai_proxy_net_engine::probe::probe_tcp_endpoint;
 use agent_ai_proxy_net_engine::upstream::UpstreamTarget;
 use agent_ai_proxy_net_engine::xray_supervisor::XraySupervisor;
 use agent_ai_proxy_net_engine::xray_uri::parse_share_uri;
@@ -236,6 +237,16 @@ impl AppCoordinator {
         let app_handle_lock = RwLock::new(app_handle);
 
         let prev_wintun_enabled = cfg.wintun_enabled;
+        bridge.set_kill_switch(cfg.kill_switch_enabled);
+        if cfg.kill_switch_enabled
+            && matches!(
+                bridge.current_upstream(),
+                UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. }
+            )
+        {
+            bridge.set_kill_switch_tripped(true);
+        }
+
         let coord = Self {
             paths,
             config_store,
@@ -283,12 +294,122 @@ impl AppCoordinator {
         Ok(coord)
     }
 
-    /// Attaches a Tauri `AppHandle` after builder setup and starts forwarding live log & traffic events.
-    pub fn attach_app_handle(&self, handle: AppHandle) {
+    /// Attaches a Tauri `AppHandle` after builder setup and starts forwarding live log, traffic,
+    /// and Kill Switch watchdog events.
+    pub fn attach_app_handle(self: &Arc<Self>, handle: AppHandle) {
         *self.app_handle.write().unwrap_or_else(|p| p.into_inner()) = Some(handle.clone());
         let rx = self.log_forward_stop.subscribe();
         self.spawn_log_forwarder(handle.clone(), rx.clone());
-        self.spawn_traffic_forwarder(handle, rx);
+        self.spawn_traffic_forwarder(handle, rx.clone());
+        if !self.is_test {
+            self.spawn_kill_switch_watchdog(rx);
+        }
+    }
+
+    pub(super) fn spawn_kill_switch_watchdog(self: &Arc<Self>, mut stop_rx: watch::Receiver<bool>) {
+        let coord = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let mut tick_count: u64 = 0;
+            let mut last_emitted_tripped = coord.bridge.kill_switch_tripped();
+            loop {
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+                tick_count = tick_count.wrapping_add(1);
+
+                if !coord.bridge.kill_switch_enabled() {
+                    last_emitted_tripped = false;
+                    continue;
+                }
+
+                // Propagate UI/tray updates promptly if a live request dial tripped the bridge.
+                let cur_tripped = coord.bridge.kill_switch_tripped();
+                if cur_tripped != last_emitted_tripped {
+                    last_emitted_tripped = cur_tripped;
+                    coord.emit_route_state();
+                    continue;
+                }
+                if cur_tripped {
+                    continue;
+                }
+
+                let Ok(_op_guard) = coord.route_op_lock.try_lock() else {
+                    continue;
+                };
+
+                let upstream = coord.bridge.current_upstream();
+                let is_paused = coord
+                    .flags
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .bridge_paused;
+                let blocked_country = {
+                    let cfg = coord.snapshot_config();
+                    let exit = coord
+                        .flags
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .exit_country
+                        .clone();
+                    exit.as_deref().is_some_and(|c| {
+                        cfg.blocked_countries
+                            .iter()
+                            .any(|b| b.eq_ignore_ascii_case(c))
+                    })
+                };
+
+                let mut trip_reason: Option<String> = if is_paused {
+                    Some("обход отключён/на паузе".to_string())
+                } else if blocked_country {
+                    Some("выходной IP оказался в заблокированной стране".to_string())
+                } else {
+                    match &upstream {
+                        UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. } => {
+                            Some("активен прямой маршрут вместо туннеля".to_string())
+                        }
+                        UpstreamTarget::Xray { .. } => {
+                            let alive = {
+                                let slot =
+                                    coord.xray_slot.lock().unwrap_or_else(|p| p.into_inner());
+                                slot.as_ref().is_some_and(XraySupervisor::is_alive)
+                            };
+                            (!alive).then(|| "процесс xray.exe остановился".to_string())
+                        }
+                        _ if tick_count.is_multiple_of(2) => {
+                            if let Some((host, port)) = upstream_host_port(&upstream) {
+                                match probe_tcp_endpoint(&host, port, Duration::from_millis(1200))
+                                    .await
+                                {
+                                    Ok(_) => None,
+                                    Err(err) => Some(format!(
+                                        "внешний узел {host}:{port} недоступен ({err})"
+                                    )),
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+
+                if let Some(reason) = trip_reason.take() {
+                    coord.bridge.set_kill_switch_tripped(true);
+                    last_emitted_tripped = true;
+                    coord.logger.push(
+                        LogLevel::Warn,
+                        "KillSwitch",
+                        format!("Kill Switch сработал ({reason}) — запросы ИИ-агентов заблокированы без утечки IP"),
+                    );
+                    coord.emit_route_state();
+                }
+            }
+        });
     }
 
     pub(super) fn spawn_traffic_forwarder(
@@ -477,6 +598,8 @@ impl AppCoordinator {
             public_pool_enabled: cfg.public_pool_enabled,
             proxy_all_foreign: cfg.routing.proxy_all_foreign,
             bridge_paused: flags.bridge_paused,
+            kill_switch_enabled: cfg.kill_switch_enabled,
+            kill_switch_tripped: self.bridge.kill_switch_tripped(),
         }
     }
 

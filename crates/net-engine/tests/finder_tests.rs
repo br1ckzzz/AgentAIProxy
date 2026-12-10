@@ -271,6 +271,7 @@ async fn autoroute_prioritizes_private_profile_over_public_pool_and_rolls_back_o
         bridge: None,
         xray_slot: None,
         prefer_dpi_first: false,
+        strict_proxy_only: false,
     };
 
     let res = AutoRouter::select_and_verify_with_probe(
@@ -334,6 +335,7 @@ async fn autoroute_prioritizes_private_profile_over_public_pool_and_rolls_back_o
         bridge: None,
         xray_slot: None,
         prefer_dpi_first: false,
+        strict_proxy_only: false,
     };
 
     let res_pool = AutoRouter::select_and_verify_with_probe(
@@ -421,6 +423,7 @@ async fn autoroute_prioritizes_private_profile_over_public_pool_and_rolls_back_o
         bridge: Some(bridge.clone()),
         xray_slot: None,
         prefer_dpi_first: false,
+        strict_proxy_only: false,
     };
 
     let err = AutoRouter::select_and_verify_with_probe(
@@ -503,6 +506,7 @@ async fn autoroute_redacts_secrets_and_never_exposes_credentials_in_result() {
         bridge: None,
         xray_slot: None,
         prefer_dpi_first: false,
+        strict_proxy_only: false,
     };
 
     let res = AutoRouter::select_and_verify_with_probe(
@@ -901,6 +905,7 @@ async fn autoroute_starts_xray_lazily_and_clears_xray_slot_on_non_xray_win() {
         bridge: None,
         xray_slot: Some(xray_slot.clone()),
         prefer_dpi_first: false,
+        strict_proxy_only: false,
     };
 
     let res = AutoRouter::select_and_verify_with_probe(
@@ -964,6 +969,7 @@ async fn autoroute_starts_xray_lazily_and_clears_xray_slot_on_non_xray_win() {
         bridge: None,
         xray_slot: Some(xray_slot.clone()),
         prefer_dpi_first: false,
+        strict_proxy_only: false,
     };
 
     let res_xray = AutoRouter::select_and_verify_with_probe(
@@ -1059,6 +1065,7 @@ async fn autoroute_smart_dns_tier_uses_configured_dns_lookup() {
         bridge: None,
         xray_slot: None,
         prefer_dpi_first: false,
+        strict_proxy_only: false,
     };
 
     // Real `select_and_verify` starts LocalProxyBridge with `req.dns_lookup` and probes `SmartDnsDpi`.
@@ -1309,6 +1316,7 @@ async fn autoroute_prefer_dpi_first_tests_direct_dpi_before_private_profiles() {
         bridge: None,
         xray_slot: None,
         prefer_dpi_first: true,
+        strict_proxy_only: false,
     };
 
     let res = AutoRouter::select_and_verify_with_probe(
@@ -1559,6 +1567,7 @@ async fn autoroute_prefer_dpi_first_falls_back_through_smart_dns_and_outcome_rol
         bridge: Some(Arc::clone(&bridge)),
         xray_slot: None,
         prefer_dpi_first: true,
+        strict_proxy_only: false,
     };
 
     // Case 1: DirectDpi & SmartDnsDpi fail Candidate -> falls back to PrivateProfile.
@@ -1642,5 +1651,38 @@ async fn autoroute_prefer_dpi_first_falls_back_through_smart_dns_and_outcome_rol
     assert_eq!(outcome.target_label, "Direct");
     assert_eq!(bridge.current_upstream(), initial_up);
     assert_eq!(bridge.current_dpi(), DpiStrategy::Off);
+
+    // Case 3: strict_proxy_only skips DirectDpi & SmartDnsDpi even when prefer_dpi_first is true
+    let strict_tiers = Arc::new(Mutex::new(Vec::new()));
+    let strict_clone = Arc::clone(&strict_tiers);
+    let mut strict_req = make_req();
+    strict_req.strict_proxy_only = true;
+    let strict_res = AutoRouter::select_and_verify_with_probe(
+        strict_req,
+        |_| {},
+        move |phase, tier, _label, _target, _dpi| {
+            let strict_clone = Arc::clone(&strict_clone);
+            async move {
+                if phase == ProbePhase::Candidate {
+                    strict_clone.lock().unwrap().push(tier);
+                }
+                ServiceProbeResult {
+                    ok: tier == RouteTier::PrivateProfile,
+                    latency_ms: 25,
+                    exit_ip: Some("203.0.113.99".to_string()),
+                    exit_country: Some("NL".to_string()),
+                    details: Vec::new(),
+                    failure: (tier != RouteTier::PrivateProfile).then(|| "skipped".to_string()),
+                }
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(strict_res.tier, RouteTier::PrivateProfile);
+    assert_eq!(
+        *strict_tiers.lock().unwrap(),
+        vec![RouteTier::PrivateProfile]
+    );
     bridge.shutdown();
 }

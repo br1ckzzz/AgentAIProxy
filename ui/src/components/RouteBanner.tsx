@@ -35,8 +35,11 @@ export function RouteBanner({
   onOpenSettings,
 }: RouteBannerProps) {
   const paused = Boolean(route.bridge_paused);
-  const isHealthy = !paused && Boolean(route.exit_ip || route.last_latency_ms !== null);
-  const dotClass = autoRouting ? "warn" : paused ? "danger" : isHealthy ? "ok" : "";
+  const killSwitchEnabled = Boolean(route.kill_switch_enabled);
+  const killSwitchTripped = Boolean(route.kill_switch_tripped);
+  const isHealthy =
+    !paused && !killSwitchTripped && Boolean(route.exit_ip || route.last_latency_ms !== null);
+  const dotClass = autoRouting ? "warn" : paused || killSwitchTripped ? "danger" : isHealthy ? "ok" : "";
 
   return (
     <section className="route-banner" aria-label="Текущий маршрут">
@@ -48,7 +51,12 @@ export function RouteBanner({
               {paused ? `${route.active_profile_name} (отключён)` : route.active_profile_name}
             </span>
             <span style={{ fontSize: "12px", color: "var(--muted)" }}>
-              {paused ? (
+              {killSwitchTripped ? (
+                <>
+                  Kill Switch: связь с обходом потеряна — запросы ИИ-агентов заблокированы (IP
+                  защищён) · Мост <span className="mono">127.0.0.1:{route.bridge_port}</span>
+                </>
+              ) : paused ? (
                 <>
                   Обход на паузе — весь трафик идёт напрямую · Мост{" "}
                   <span className="mono">127.0.0.1:{route.bridge_port}</span>
@@ -74,16 +82,22 @@ export function RouteBanner({
             <span className="pill pill-accent">DPI: {formatDpiStrategy(route.dpi_strategy)}</span>
           )}
 
-          {!paused && route.exit_country && (
+          {!paused && !killSwitchTripped && route.exit_country && (
             <span className="pill pill-success">
               Выход: {formatCountryBadge(route.exit_country)}
               {route.exit_ip ? ` (${route.exit_ip})` : ""}
             </span>
           )}
 
-          {!paused && route.last_latency_ms !== null && (
+          {!paused && !killSwitchTripped && route.last_latency_ms !== null && (
             <span className="pill">{formatLatency(route.last_latency_ms)}</span>
           )}
+
+          {killSwitchTripped ? (
+            <span className="pill pill-danger">Kill Switch: БЛОК</span>
+          ) : killSwitchEnabled ? (
+            <span className="pill pill-success">Kill Switch</span>
+          ) : null}
 
           {route.windows_pac_enabled && <span className="pill pill-success">PAC</span>}
           {route.proxy_all_foreign && <span className="pill pill-accent">Все зарубежные</span>}

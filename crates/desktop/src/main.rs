@@ -134,6 +134,7 @@ fn main() -> ExitCode {
             commands::save_routing_rules,
             commands::set_proxy_all_foreign,
             commands::set_bridge_connected,
+            commands::set_kill_switch,
             commands::save_bridge_ports,
             commands::list_subscriptions,
             commands::add_subscription,

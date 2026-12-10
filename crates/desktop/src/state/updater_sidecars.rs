@@ -322,8 +322,10 @@ impl AppCoordinator {
             let updated = {
                 let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
                 cfg.wintun_enabled = false;
+                cfg.kill_switch_enabled = false;
                 cfg.clone()
             };
+            self.bridge.set_kill_switch(false);
             let _ = self.persist_config(&updated);
             self.emit_route_state();
         }

@@ -58,9 +58,19 @@ struct BridgeState {
     active: AtomicUsize,
     full_proxy_mode: AtomicBool,
     paused: AtomicBool,
+    kill_switch: AtomicBool,
+    kill_switch_tripped: AtomicBool,
+    probing: AtomicBool,
     traffic: Mutex<VecDeque<TrafficEvent>>,
     traffic_tx: broadcast::Sender<TrafficEvent>,
     traffic_seq: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientActionDecision {
+    Allow(RouteAction),
+    BlockUpdater,
+    BlockKillSwitch(RouteAction),
 }
 
 impl BridgeState {
@@ -142,31 +152,111 @@ impl BridgeState {
         self.paused.load(Ordering::Acquire)
     }
 
-    /// Evaluates routing for a live request, forcing direct passthrough while paused, or
-    /// routing non-local `Direct` hosts through the active proxy in full-browser login mode.
-    fn effective_action(&self, host: &str) -> RouteAction {
-        if self.is_paused() {
-            return RouteAction::Direct;
+    fn set_kill_switch(&self, enabled: bool) {
+        self.kill_switch.store(enabled, Ordering::Release);
+        if !enabled {
+            self.kill_switch_tripped.store(false, Ordering::Release);
         }
-        let action = self.classify(host);
+    }
+
+    fn kill_switch_enabled(&self) -> bool {
+        self.kill_switch.load(Ordering::Acquire)
+    }
+
+    fn set_kill_switch_tripped(&self, tripped: bool) {
+        self.kill_switch_tripped
+            .store(tripped && self.kill_switch_enabled(), Ordering::Release);
+    }
+
+    fn kill_switch_tripped(&self) -> bool {
+        self.kill_switch_enabled() && self.kill_switch_tripped.load(Ordering::Acquire)
+    }
+
+    fn set_probing(&self, probing: bool) {
+        self.probing.store(probing, Ordering::Release);
+    }
+
+    fn is_probing(&self) -> bool {
+        self.probing.load(Ordering::Acquire)
+    }
+
+    fn is_direct_upstream(&self) -> bool {
+        matches!(
+            self.current_upstream(),
+            UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. }
+        )
+    }
+
+    fn trip_kill_switch_if_enabled(&self) {
+        if self.kill_switch_enabled() && !self.kill_switch_tripped.swap(true, Ordering::AcqRel) {
+            self.log(
+                LogLevel::Warn,
+                "Kill Switch tripped: upstream proxy connection failed — AI/foreign traffic blocked",
+            );
+        }
+    }
+
+    /// Evaluates routing for a live request, enforcing fail-closed Kill Switch blocking for
+    /// proxied/SmartDNS hosts when active without a verified upstream tunnel.
+    fn resolve_client_decision(
+        &self,
+        host: &str,
+        connect_headers: Option<&[&str]>,
+    ) -> ClientActionDecision {
+        let mut action = self.classify(host);
         if action == RouteAction::Direct && self.full_proxy_mode() {
             let normalized = normalize_host(host);
             if !normalized.is_empty() && !is_local_or_private_host(&normalized) {
-                return RouteAction::Proxy;
+                action = RouteAction::Proxy;
             }
         }
-        action
+
+        if let Some(header_lines) = connect_headers
+            && !self.is_paused()
+            && !self.kill_switch_tripped()
+            && action == RouteAction::Direct
+            && ((has_geo_probe_header(header_lines) && is_geo_probe_host(host))
+                || (has_sidecar_fetch_header(header_lines)
+                    && is_pinned_sidecar_download_host(host)))
+        {
+            action = RouteAction::Proxy;
+        }
+
+        if self.kill_switch_enabled() {
+            match action {
+                RouteAction::Direct => return ClientActionDecision::Allow(RouteAction::Direct),
+                RouteAction::BlockUpdater => return ClientActionDecision::BlockUpdater,
+                RouteAction::SmartDns => {
+                    return ClientActionDecision::BlockKillSwitch(RouteAction::SmartDns);
+                }
+                RouteAction::Proxy => {
+                    if self.is_paused() || self.kill_switch_tripped() || self.is_direct_upstream() {
+                        return ClientActionDecision::BlockKillSwitch(RouteAction::Proxy);
+                    }
+                    return ClientActionDecision::Allow(RouteAction::Proxy);
+                }
+            }
+        }
+
+        if self.is_paused() {
+            return ClientActionDecision::Allow(RouteAction::Direct);
+        }
+        if action == RouteAction::BlockUpdater {
+            return ClientActionDecision::BlockUpdater;
+        }
+        ClientActionDecision::Allow(action)
     }
 
     fn pac_script(&self, browser_fallback: bool) -> String {
-        if self.is_paused() {
+        let kill_switch = self.kill_switch_enabled();
+        if self.is_paused() && !kill_switch {
             return "function FindProxyForURL(url, host) {\n  return \"DIRECT\";\n}\n".to_string();
         }
         let routing = self.routing.read().unwrap_or_else(|p| p.into_inner());
         generate_pac_with_options(
             &routing,
             self.bound_port,
-            browser_fallback,
+            browser_fallback && !kill_switch,
             self.full_proxy_mode(),
         )
     }
@@ -280,6 +370,9 @@ impl LocalProxyBridge {
             active: AtomicUsize::new(0),
             full_proxy_mode: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            kill_switch: AtomicBool::new(false),
+            kill_switch_tripped: AtomicBool::new(false),
+            probing: AtomicBool::new(false),
             traffic: Mutex::new(VecDeque::with_capacity(MAX_TRAFFIC_RING)),
             traffic_tx,
             traffic_seq: AtomicU64::new(0),
@@ -385,6 +478,34 @@ impl LocalProxyBridge {
 
     pub fn is_paused(&self) -> bool {
         self.state.is_paused()
+    }
+
+    pub fn set_kill_switch(&self, enabled: bool) {
+        self.state.set_kill_switch(enabled);
+        self.state.log(
+            LogLevel::Info,
+            if enabled {
+                "Enabled strict Kill Switch (fail-closed for AI/foreign traffic)"
+            } else {
+                "Disabled strict Kill Switch"
+            },
+        );
+    }
+
+    pub fn kill_switch_enabled(&self) -> bool {
+        self.state.kill_switch_enabled()
+    }
+
+    pub fn set_kill_switch_tripped(&self, tripped: bool) {
+        self.state.set_kill_switch_tripped(tripped);
+    }
+
+    pub fn kill_switch_tripped(&self) -> bool {
+        self.state.kill_switch_tripped()
+    }
+
+    pub fn set_probing(&self, probing: bool) {
+        self.state.set_probing(probing);
     }
 
     pub fn shutdown(&self) {
@@ -524,7 +645,13 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
 
     if target == "/extension-mode" || target.starts_with("/extension-mode?") {
         if method.eq_ignore_ascii_case("GET") {
-            let body = format!("{{\"full_proxy\":{}}}", state.full_proxy_mode());
+            let body = format!(
+                "{{\"full_proxy\":{},\"kill_switch\":{},\"paused\":{},\"tripped\":{}}}",
+                state.full_proxy_mode(),
+                state.kill_switch_enabled(),
+                state.is_paused(),
+                state.kill_switch_tripped()
+            );
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -577,32 +704,19 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
             send_http_error(&mut client, 400, "Bad Request").await;
             return Ok(());
         }
-        let mut action = state.effective_action(&dest_host);
-        if !state.is_paused()
-            && action == RouteAction::Direct
-            && ((has_geo_probe_header(&header_lines) && is_geo_probe_host(&dest_host))
-                || (has_sidecar_fetch_header(&header_lines)
-                    && is_pinned_sidecar_download_host(&dest_host)))
-        {
-            action = RouteAction::Proxy;
-        }
-        if action == RouteAction::BlockUpdater {
-            state.log(
-                LogLevel::Info,
-                format!("Blocked updater host {dest_host}:{dest_port}"),
-            );
-            state.record_traffic(
-                "CONNECT",
-                &dest_host,
-                dest_port,
-                action,
-                false,
-                0,
-                Some("Blocked updater".to_string()),
-            );
-            send_http_error(&mut client, 403, "Forbidden").await;
-            return Ok(());
-        }
+        let action = match enforce_client_decision(
+            state,
+            "CONNECT",
+            &dest_host,
+            dest_port,
+            Some(&header_lines),
+        ) {
+            Ok(a) => a,
+            Err((status, reason)) => {
+                send_http_error(&mut client, status, reason).await;
+                return Ok(());
+            }
+        };
 
         let dial_start = Instant::now();
         let mut upstream = match dial_for_action(state, action, &dest_host, dest_port).await {
@@ -659,24 +773,13 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
         return Ok(());
     }
 
-    let action = state.effective_action(&dest_host);
-    if action == RouteAction::BlockUpdater {
-        state.log(
-            LogLevel::Info,
-            format!("Blocked updater HTTP request {dest_host}:{dest_port}"),
-        );
-        state.record_traffic(
-            "HTTP",
-            &dest_host,
-            dest_port,
-            action,
-            false,
-            0,
-            Some("Blocked updater".to_string()),
-        );
-        send_http_error(&mut client, 403, "Forbidden").await;
-        return Ok(());
-    }
+    let action = match enforce_client_decision(state, "HTTP", &dest_host, dest_port, None) {
+        Ok(a) => a,
+        Err((status, reason)) => {
+            send_http_error(&mut client, status, reason).await;
+            return Ok(());
+        }
+    };
 
     let dial_start = Instant::now();
     let mut upstream = match dial_for_action(state, action, &dest_host, dest_port).await {
@@ -805,26 +908,15 @@ async fn handle_socks5_client(mut client: TcpStream, state: &BridgeState) -> Res
         return Ok(());
     }
 
-    let action = state.effective_action(&dest_host);
-    if action == RouteAction::BlockUpdater {
-        state.log(
-            LogLevel::Info,
-            format!("Blocked updater SOCKS5 target {dest_host}:{dest_port}"),
-        );
-        state.record_traffic(
-            "SOCKS5",
-            &dest_host,
-            dest_port,
-            action,
-            false,
-            0,
-            Some("Blocked updater".to_string()),
-        );
-        let _ = client
-            .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await;
-        return Ok(());
-    }
+    let action = match enforce_client_decision(state, "SOCKS5", &dest_host, dest_port, None) {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = client
+                .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            return Ok(());
+        }
+    };
 
     let dial_start = Instant::now();
     let mut upstream = match dial_for_action(state, action, &dest_host, dest_port).await {
@@ -862,6 +954,50 @@ async fn handle_socks5_client(mut client: TcpStream, state: &BridgeState) -> Res
 
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     Ok(())
+}
+
+fn enforce_client_decision(
+    state: &BridgeState,
+    proto: &str,
+    host: &str,
+    port: u16,
+    connect_headers: Option<&[&str]>,
+) -> std::result::Result<RouteAction, (u16, &'static str)> {
+    match state.resolve_client_decision(host, connect_headers) {
+        ClientActionDecision::Allow(a) => Ok(a),
+        ClientActionDecision::BlockUpdater => {
+            state.log(
+                LogLevel::Info,
+                format!("Blocked updater {proto} {host}:{port}"),
+            );
+            state.record_traffic(
+                proto,
+                host,
+                port,
+                RouteAction::BlockUpdater,
+                false,
+                0,
+                Some("Blocked updater".to_string()),
+            );
+            Err((403, "Forbidden"))
+        }
+        ClientActionDecision::BlockKillSwitch(act) => {
+            state.log(
+                LogLevel::Warn,
+                format!("Kill Switch blocked {proto} {host}:{port} (no verified tunnel)"),
+            );
+            state.record_traffic(
+                proto,
+                host,
+                port,
+                act,
+                false,
+                0,
+                Some("Blocked by Kill Switch (no verified tunnel)".to_string()),
+            );
+            Err((503, "Service Unavailable"))
+        }
+    }
 }
 
 async fn dial_for_action(
@@ -902,7 +1038,12 @@ async fn dial_for_action(
                 let ips = resolve_smart_dns(state, dest_host).await?;
                 upstream = UpstreamTarget::SmartDnsDirect { resolved_ips: ips };
             }
-            dial_upstream(&upstream, dest_host, dest_port, &dpi, UPSTREAM_DIAL_TIMEOUT).await
+            let res =
+                dial_upstream(&upstream, dest_host, dest_port, &dpi, UPSTREAM_DIAL_TIMEOUT).await;
+            if res.is_err() && !state.is_probing() {
+                state.trip_kill_switch_if_enabled();
+            }
+            res
         }
         RouteAction::BlockUpdater => Err(NetError::ProxyRejected {
             status: 403,

@@ -51,6 +51,7 @@ const mockApi = vi.hoisted(() => ({
   scanExternalVpnProxies: vi.fn(),
   scanPublicTunnels: vi.fn(),
   setBridgeConnected: vi.fn(),
+  setKillSwitch: vi.fn(),
   setProxyAllForeign: vi.fn(),
   toggleSplitWintun: vi.fn(),
   toggleWindowsPac: vi.fn(),
@@ -68,7 +69,7 @@ import { ConnectionPage } from "../pages/ConnectionPage";
 import { LogsPage } from "../pages/LogsPage";
 
 const BASE_STATE: AppStateSnapshot = {
-  version: "0.5.5",
+  version: "0.5.6",
   theme: "dark",
   check_prereleases: false,
   github_pat_configured: false,
@@ -89,6 +90,8 @@ const BASE_STATE: AppStateSnapshot = {
     public_pool_enabled: true,
     proxy_all_foreign: false,
     bridge_paused: false,
+    kill_switch_enabled: false,
+    kill_switch_tripped: false,
   },
   routing: {
     ai_domains: [{ kind: "suffix", pattern: "openai.com" }],
@@ -380,6 +383,17 @@ describe("ConnectionPage component", () => {
     fireEvent.click(screen.getByRole("button", { name: "Отключить обход" }));
     await waitFor(() => {
       expect(mockApi.setBridgeConnected).toHaveBeenCalledWith(false);
+    });
+
+    // 7. Toggle Kill Switch (fail-closed without killing agent processes)
+    mockApi.setKillSwitch.mockResolvedValue({
+      ...BASE_STATE.route,
+      kill_switch_enabled: true,
+      kill_switch_tripped: true,
+    });
+    fireEvent.click(screen.getByRole("switch", { name: "Kill Switch — защита от утечки IP" }));
+    await waitFor(() => {
+      expect(mockApi.setKillSwitch).toHaveBeenCalledWith(true);
     });
   });
 });

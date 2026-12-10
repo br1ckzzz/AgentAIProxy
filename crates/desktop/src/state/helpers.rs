@@ -232,6 +232,21 @@ pub(super) fn extract_upstream_credentials(upstream: &UpstreamTarget) -> Option<
     }
 }
 
+pub(super) fn upstream_host_port(upstream: &UpstreamTarget) -> Option<(String, u16)> {
+    match upstream {
+        UpstreamTarget::Http { host, port, .. }
+        | UpstreamTarget::Https { host, port, .. }
+        | UpstreamTarget::Socks4 { host, port, .. }
+        | UpstreamTarget::Socks4a { host, port, .. }
+        | UpstreamTarget::Socks5 { host, port, .. }
+        | UpstreamTarget::Socks5h { host, port, .. }
+        | UpstreamTarget::Socks5s { host, port, .. } => Some((host.clone(), *port)),
+        UpstreamTarget::Direct
+        | UpstreamTarget::SmartDnsDirect { .. }
+        | UpstreamTarget::Xray { .. } => None,
+    }
+}
+
 pub(super) fn profile_secret_ref(kind: &ProfileKind) -> Option<&str> {
     match kind {
         ProfileKind::Http { secret_ref, .. } | ProfileKind::Socks { secret_ref, .. } => {

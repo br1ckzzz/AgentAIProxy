@@ -3,6 +3,17 @@
 Все заметные изменения проекта `AgentAIProxy` документируются в этом файле.
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версионирование следует [Semantic Versioning](https://semver.org/).
 
+## [0.5.6] - 2026-12-10
+
+### Добавлено
+- **Защитный модуль Kill Switch (плавный Fail-Closed без закрытия программ):**
+  - В `AppConfig`, локальном мосте (`crates/net-engine/src/bridge.rs`) и координаторе добавлен режим `kill_switch_enabled` / команда `set_kill_switch`.
+  - При обрыве прокси/`xray.exe`, выходе в заблокированную страну, активном `Direct`/`SmartDNS` или отключении моста запросы ИИ-агентов (и зарубежных сайтов в режиме «Все зарубежные») мгновенно блокируются (`HTTP 503 Service Unavailable` / SOCKS5 `0x02`) вместо отката на прямой IP — окна IDE (Antigravity, Cursor, VS Code) и браузера не закрываются и не теряют работу, а `.ru`/локальная сеть продолжают работать напрямую.
+  - Фоновый Watchdog (`spawn_kill_switch_watchdog` в `crates/desktop/src/state/mod.rs`) каждые 2 секунды проверяет активность `xray.exe`, TCP-доступность внешнего прокси и `blocked_countries`, синхронизируя статус в баннере и системном трее.
+  - `AutoRouter` (`strict_proxy_only`) при включённом Kill Switch запрещает откат на `Direct+DPI` и `SmartDNS+DPI`.
+  - В режиме Kill Switch системный `/proxy.pac`, `config.js` и расширение браузера (`browser-extension/background.js`, `popup.js`) работают без `; DIRECT` и без автоперехода в `direct_fallback`, а отключение моста (`set_bridge_connected(false)`) сохраняет PAC/ProxyENV/Wintun направленными на мост для гарантированной блокировки.
+  - Во вкладке **«Подключение»** добавлен переключатель **«Kill Switch (защита от утечки IP без закрытия программ)»**, уведомление о срабатывании, а «Восстановить интернет» чисто отключает Kill Switch для аварийного сброса.
+
 ## [0.5.5] - 2026-12-10
 
 ### Добавлено

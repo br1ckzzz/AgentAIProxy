@@ -24,6 +24,12 @@ const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 /// Builds a concise single-line tooltip summarizing active route, exit country/latency, and modes.
 pub fn format_tray_tooltip(route: &RouteStateSnapshot) -> String {
     let version = env!("CARGO_PKG_VERSION");
+    if route.kill_switch_tripped {
+        return format!("AgentAIProxy {version} · KILL SWITCH (трафик ИИ заблокирован)")
+            .chars()
+            .take(124)
+            .collect();
+    }
     if route.bridge_paused {
         return format!("AgentAIProxy {version} · Отключён (напрямую)")
             .chars()
@@ -69,7 +75,9 @@ pub fn build_tray_menu(
     accounts: &[AntigravityAccount],
     active_account_id: Option<&str>,
 ) -> tauri::Result<Menu<tauri::Wry>> {
-    let status_label = if route.bridge_paused {
+    let status_label = if route.kill_switch_tripped {
+        "Статус: Kill Switch — трафик ИИ заблокирован".to_string()
+    } else if route.bridge_paused {
         "Статус: Отключён (весь трафик напрямую)".to_string()
     } else {
         format!(
@@ -338,6 +346,8 @@ mod tests {
             public_pool_enabled: true,
             proxy_all_foreign: false,
             bridge_paused: false,
+            kill_switch_enabled: false,
+            kill_switch_tripped: false,
         };
         let tip = format_tray_tooltip(&snap);
         assert!(tip.contains(env!("CARGO_PKG_VERSION")));
@@ -347,9 +357,17 @@ mod tests {
 
         let paused_snap = RouteStateSnapshot {
             bridge_paused: true,
-            ..snap
+            ..snap.clone()
         };
         let paused_tip = format_tray_tooltip(&paused_snap);
         assert!(paused_tip.contains("Отключён (напрямую)"));
+
+        let tripped_snap = RouteStateSnapshot {
+            kill_switch_enabled: true,
+            kill_switch_tripped: true,
+            ..snap
+        };
+        let tripped_tip = format_tray_tooltip(&tripped_snap);
+        assert!(tripped_tip.contains("KILL SWITCH"));
     }
 }

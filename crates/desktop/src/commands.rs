@@ -415,6 +415,14 @@ pub async fn set_bridge_connected(
 }
 
 #[tauri::command]
+pub async fn set_kill_switch(
+    state: State<'_, Arc<AppCoordinator>>,
+    enabled: bool,
+) -> CmdResult<RouteStateSnapshot> {
+    state.set_kill_switch(enabled).await.map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn save_bridge_ports(
     state: State<'_, Arc<AppCoordinator>>,
     bridge_port: Option<u16>,

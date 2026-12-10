@@ -18,8 +18,11 @@ function activeConfig() {
   return DEFAULT_CONFIG;
 }
 
-function buildAllBrowserPac(port) {
+function buildAllBrowserPac(port, failClosed) {
   const safePort = Number(port) || 18080;
+  const proxyDirective = failClosed
+    ? `PROXY 127.0.0.1:${safePort}`
+    : `PROXY 127.0.0.1:${safePort}; DIRECT`;
   return [
     "function FindProxyForURL(url, host) {",
     "  var h = (host || '').toLowerCase();",
@@ -46,9 +49,29 @@ function buildAllBrowserPac(port) {
     "      return 'DIRECT';",
     "    }",
     "  }",
-    `  return 'PROXY 127.0.0.1:${safePort}; DIRECT';`,
+    `  return '${proxyDirective}';`,
     "}"
   ].join("\n");
+}
+
+async function fetchBridgeMode(port) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1200);
+  try {
+    const resp = await fetch(`http://127.0.0.1:${port}/extension-mode`, {
+      method: "GET",
+      cache: "no-store",
+      signal: controller.signal
+    });
+    if (!resp.ok) {
+      return null;
+    }
+    return await resp.json();
+  } catch (_err) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function syncBridgeFullMode(port, enabled) {
@@ -188,6 +211,11 @@ async function updateBadge(status, port, fullProxyMode) {
           color: "#16a34a",
           title: `AgentAIProxy — Мост активен (127.0.0.1:${port})`
         },
+    kill_switch_blocked: {
+      text: "KS",
+      color: "#dc2626",
+      title: "AgentAIProxy — Kill Switch: запросы заблокированы до восстановления моста"
+    },
     proxy_conflict: {
       text: "!",
       color: "#d97706",
@@ -255,7 +283,11 @@ async function applyPausedState(cfg) {
 
 async function applyProxyStateInner(expectedVersion) {
   const cfg = activeConfig();
-  const stored = await chrome.storage.local.get({ enabled: true, fullProxyMode: false });
+  const stored = await chrome.storage.local.get({
+    enabled: true,
+    fullProxyMode: false,
+    killSwitchMode: false
+  });
 
   if (!stored.enabled) {
     return applyPausedState(cfg);
@@ -264,7 +296,11 @@ async function applyProxyStateInner(expectedVersion) {
   await updateBadge("checking", cfg.bridgePort, false);
   const probe = await probeBridge(cfg.bridgePort);
 
-  const latest = await chrome.storage.local.get({ enabled: true, fullProxyMode: false });
+  const latest = await chrome.storage.local.get({
+    enabled: true,
+    fullProxyMode: false,
+    killSwitchMode: false
+  });
   if (!latest.enabled) {
     return applyPausedState(cfg);
   }
@@ -286,10 +322,18 @@ async function applyProxyStateInner(expectedVersion) {
   let status;
   let error = probe.error;
   let levelOfControl = null;
+  let killSwitchMode = Boolean(latest.killSwitchMode);
 
   if (probe.reachable) {
-    const synced = await syncBridgeFullMode(resolvedPort, wantFull);
-    const pacToApply = wantFull ? buildAllBrowserPac(resolvedPort) : effectivePac;
+    const [synced, bridgeMode] = await Promise.all([
+      syncBridgeFullMode(resolvedPort, wantFull),
+      fetchBridgeMode(resolvedPort)
+    ]);
+    if (bridgeMode && typeof bridgeMode.kill_switch === "boolean") {
+      killSwitchMode = bridgeMode.kill_switch;
+    }
+    const basePac = wantFull ? buildAllBrowserPac(resolvedPort, killSwitchMode) : effectivePac;
+    const pacToApply = killSwitchMode ? basePac.replace(/;\s*DIRECT/g, "") : basePac;
     try {
       await chrome.proxy.settings.set({
         value: {
@@ -303,6 +347,9 @@ async function applyProxyStateInner(expectedVersion) {
       if (levelOfControl && levelOfControl !== "controlled_by_this_extension") {
         status = "proxy_conflict";
         error = "Прокси перехвачен другим расширением или политикой";
+      } else if (killSwitchMode && bridgeMode && bridgeMode.tripped) {
+        status = "kill_switch_blocked";
+        error = "Kill Switch сработал: связь с обходом потеряна";
       } else {
         status = "pac_active";
         error =
@@ -314,6 +361,18 @@ async function applyProxyStateInner(expectedVersion) {
       status = "direct_fallback";
       error = setErr && setErr.message ? setErr.message : String(setErr);
     }
+  } else if (killSwitchMode) {
+    const strictBase = wantFull ? buildAllBrowserPac(resolvedPort, true) : effectivePac;
+    const strictPac = strictBase.replace(/;\s*DIRECT/g, "");
+    await chrome.proxy.settings.set({
+      value: {
+        mode: "pac_script",
+        pacScript: { data: toAsciiPacScript(strictPac) }
+      },
+      scope: "regular"
+    });
+    status = "kill_switch_blocked";
+    error = "Мост недоступен — Kill Switch блокирует запросы без утечки IP";
   } else {
     await chrome.proxy.settings.set({
       value: { mode: "direct" },
@@ -325,6 +384,7 @@ async function applyProxyStateInner(expectedVersion) {
   const nextState = {
     enabled: true,
     fullProxyMode: wantFull,
+    killSwitchMode,
     status,
     bridgePort: resolvedPort,
     bridgeReachable: probe.reachable,

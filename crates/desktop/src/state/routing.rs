@@ -183,6 +183,7 @@ impl AppCoordinator {
             flags.exit_country = profile.last_country.clone();
             flags.exit_ip = None;
         }
+        self.sync_kill_switch_trip_from_state();
 
         let snap = self.route_state_snapshot();
         self.emit_event(EVENT_ROUTE_STATE_CHANGED, &snap);
@@ -423,6 +424,7 @@ impl AppCoordinator {
             let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
             *flags = prev_flags;
         }
+        self.sync_kill_switch_trip_from_state();
         self.emit_route_state();
 
         let reason = probe
@@ -784,6 +786,7 @@ impl AppCoordinator {
             bridge: Some(Arc::clone(&self.bridge)),
             xray_slot: Some(Arc::clone(&temp_xray_slot)),
             prefer_dpi_first,
+            strict_proxy_only: cfg.kill_switch_enabled,
         };
 
         let app_handle = self.current_app_handle();
@@ -832,6 +835,7 @@ impl AppCoordinator {
                 flags.exit_country = res.probe.exit_country.clone();
                 flags.last_latency_ms = Some(res.probe.latency_ms);
             }
+            self.sync_kill_switch_trip_from_state();
             self.emit_route_state();
         } else {
             let stale_xray = temp_xray_slot
@@ -840,6 +844,9 @@ impl AppCoordinator {
                 .take();
             if let Some(mut sup) = stale_xray {
                 let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
+            }
+            if self.bridge.kill_switch_enabled() {
+                self.bridge.set_kill_switch_tripped(true);
             }
             self.emit_route_state();
         }
@@ -1149,8 +1156,9 @@ impl AppCoordinator {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        let kill_switch = self.snapshot_config().kill_switch_enabled;
         let port = self.bridge.bound_port();
-        let pac_script = generate_pac(&routing, port, true);
+        let pac_script = generate_pac(&routing, port, !kill_switch);
         export_browser_extension(&target_dir, port, &pac_script)?;
         self.logger.push(
             LogLevel::Info,
@@ -1271,8 +1279,31 @@ impl AppCoordinator {
     pub async fn set_bridge_connected(&self, connected: bool) -> Result<RouteStateSnapshot> {
         let _route_guard = self.route_op_lock.lock().await;
         if !connected {
+            let kill_switch = self.bridge.kill_switch_enabled();
             self.bridge.set_paused(true);
             self.stop_xray_sidecar().await;
+
+            if kill_switch {
+                // Keep PAC/ProxyENV/Wintun pointed at the local bridge so AI/foreign traffic
+                // hits Kill Switch (503) instead of escaping directly to the open internet.
+                {
+                    let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+                    flags.bridge_paused = true;
+                    flags.target_label = "Kill Switch (блок без утечки)".to_string();
+                    flags.exit_ip = None;
+                    flags.exit_country = None;
+                    flags.last_latency_ms = None;
+                }
+                self.logger.push(
+                    LogLevel::Info,
+                    "Routing",
+                    "Bridge paused with Kill Switch active: PAC/ProxyENV/Wintun kept pointed at bridge to block AI traffic fail-closed",
+                );
+                self.sync_kill_switch_trip_from_state();
+                self.emit_route_state();
+                return Ok(self.route_state_snapshot());
+            }
+
             let _ = self.toggle_windows_pac(false).await;
             let _ = self.toggle_windows_proxy_env(false).await;
 
@@ -1315,6 +1346,7 @@ impl AppCoordinator {
                 "Routing",
                 "Bridge connection paused (PAC, Proxy ENV, Split-Tunnel Wintun stopped; all traffic routed direct)",
             );
+            self.sync_kill_switch_trip_from_state();
             self.emit_route_state();
             return Ok(self.route_state_snapshot());
         }
@@ -1331,6 +1363,7 @@ impl AppCoordinator {
             let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
         }
         let prep = self.prepare_route_for_launch().await;
+        self.sync_kill_switch_trip_from_state();
         self.logger.push(
             LogLevel::Info,
             "Routing",
@@ -1338,6 +1371,52 @@ impl AppCoordinator {
                 "Bridge connection resumed (profile={active_id}, PAC={}, ProxyENV={}, Wintun={})",
                 prep.pac_enabled, prep.proxy_env_enabled, prep.wintun_enabled
             ),
+        );
+        self.emit_route_state();
+        Ok(self.route_state_snapshot())
+    }
+
+    fn sync_kill_switch_trip_from_state(&self) {
+        if !self.bridge.kill_switch_enabled() {
+            self.bridge.set_kill_switch_tripped(false);
+            return;
+        }
+        let is_paused = self
+            .flags
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .bridge_paused;
+        let is_direct = matches!(
+            self.bridge.current_upstream(),
+            UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. }
+        );
+        self.bridge.set_kill_switch_tripped(is_paused || is_direct);
+    }
+
+    /// Enables or disables strict fail-closed Kill Switch protection without killing any app
+    /// processes: AI/foreign traffic is blocked (`503`) whenever bypass connectivity is absent.
+    pub async fn set_kill_switch(&self, enabled: bool) -> Result<RouteStateSnapshot> {
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.kill_switch_enabled = enabled;
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        self.bridge.set_kill_switch(enabled);
+        self.sync_kill_switch_trip_from_state();
+
+        let _ = self.export_browser_extension_cmd(None);
+        if !self.is_test && self.route_state_snapshot().windows_pac_enabled {
+            let _ = self.toggle_windows_pac(true).await;
+        }
+        self.logger.push(
+            LogLevel::Info,
+            "KillSwitch",
+            if enabled {
+                "Strict Kill Switch enabled (fail-closed without killing agent processes)"
+            } else {
+                "Strict Kill Switch disabled"
+            },
         );
         self.emit_route_state();
         Ok(self.route_state_snapshot())

@@ -59,7 +59,7 @@ async function callBackend<T>(cmd: string, args?: Record<string, unknown>, fallb
 // =============================================================================
 
 const PREVIEW_STATE: AppStateSnapshot = {
-  version: "0.5.5",
+  version: "0.5.6",
   theme: "dark",
   check_prereleases: false,
   github_pat_configured: false,
@@ -80,6 +80,8 @@ const PREVIEW_STATE: AppStateSnapshot = {
     public_pool_enabled: true,
     proxy_all_foreign: false,
     bridge_paused: false,
+    kill_switch_enabled: false,
+    kill_switch_tripped: false,
   },
   routing: {
     ai_domains: [
@@ -251,8 +253,8 @@ export const setTheme = (theme: ThemeMode): Promise<ThemeMode> =>
 
 export const checkUpdates = (includePrereleases?: boolean): Promise<UpdateStatus> =>
   callBackend("check_updates", { includePrereleases }, () => ({
-    current_version: "0.5.5",
-    latest_version: "0.5.5",
+    current_version: "0.5.6",
+    latest_version: "0.5.6",
     update_available: false,
     release_url: "https://github.com/br1ckzzz/AgentAIProxy/releases",
     asset_url: null,
@@ -479,6 +481,13 @@ export const setBridgeConnected = (connected: boolean): Promise<RouteStateSnapsh
     windows_proxy_env_enabled: connected,
     split_wintun_enabled: connected ? PREVIEW_STATE.route.split_wintun_enabled : false,
     system_nrpt_enabled: connected ? PREVIEW_STATE.route.system_nrpt_enabled : false,
+  }));
+
+export const setKillSwitch = (enabled: boolean): Promise<RouteStateSnapshot> =>
+  callBackend("set_kill_switch", { enabled }, () => ({
+    ...PREVIEW_STATE.route,
+    kill_switch_enabled: enabled,
+    kill_switch_tripped: false,
   }));
 
 export const saveBridgePorts = (

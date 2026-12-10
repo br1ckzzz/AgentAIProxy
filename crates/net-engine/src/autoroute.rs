@@ -62,6 +62,9 @@ pub struct AutoRouteRequest {
     /// When `true`, probes `Direct+DPI -> SmartDNS+DPI` with `dpi_strategy` before falling back
     /// to private profiles and the public tunnel pool.
     pub prefer_dpi_first: bool,
+    /// When `true` (Kill Switch mode), disallows `Direct+DPI` and `SmartDNS+DPI` so auto-route
+    /// never falls back to a real-IP direct connection.
+    pub strict_proxy_only: bool,
 }
 
 impl fmt::Debug for AutoRouteRequest {
@@ -287,6 +290,19 @@ impl AutoRouter {
         F: FnMut(ProbePhase, RouteTier, String, UpstreamTarget, DpiStrategy) -> Fut,
         Fut: Future<Output = ServiceProbeResult>,
     {
+        struct BridgeProbingGuard(Option<Arc<LocalProxyBridge>>);
+        impl Drop for BridgeProbingGuard {
+            fn drop(&mut self) {
+                if let Some(b) = &self.0 {
+                    b.set_probing(false);
+                }
+            }
+        }
+        if let Some(b) = &req.bridge {
+            b.set_probing(true);
+        }
+        let _probing_guard = BridgeProbingGuard(req.bridge.clone());
+
         let prev_state = req
             .bridge
             .as_ref()
@@ -677,10 +693,13 @@ fn build_priority_candidates(
 
     // Tier 1: Current active profile (only if concrete non-PublicPool profile so Private Profiles always beat Public Pool).
     if let Some(current_id) = &req.current_profile_id
-        && let Some(profile) = req
-            .profiles
-            .iter()
-            .find(|p| p.id == *current_id && p.enabled && p.kind != ProfileKind::PublicPool)
+        && let Some(profile) = req.profiles.iter().find(|p| {
+            p.id == *current_id
+                && p.enabled
+                && p.kind != ProfileKind::PublicPool
+                && (!req.strict_proxy_only
+                    || !matches!(p.kind, ProfileKind::Direct | ProfileKind::SmartDnsOnly))
+        })
     {
         seen_profile_ids.insert(profile.id.clone());
         match resolve_profile_candidate(profile, RouteTier::Current, req) {
@@ -742,6 +761,9 @@ fn push_dpi_tiers(
     candidates: &mut Vec<PlannedCandidate>,
     seen_profile_ids: &mut std::collections::HashSet<String>,
 ) {
+    if req.strict_proxy_only {
+        return;
+    }
     let direct_profile = req
         .profiles
         .iter()

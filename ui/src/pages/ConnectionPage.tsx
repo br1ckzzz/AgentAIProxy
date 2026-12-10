@@ -18,6 +18,7 @@ import {
   scanExternalVpnProxies,
   scanPublicTunnels,
   setBridgeConnected,
+  setKillSwitch,
   setProxyAllForeign,
   toggleSplitWintun,
   toggleWindowsPac,
@@ -1089,6 +1090,56 @@ export function ConnectionPage({
                     : "Отключить обход"}
               </button>
             </div>
+          </div>
+
+          {state.route.kill_switch_tripped && (
+            <div className="inline-alert danger" role="alert" style={{ marginBottom: 12 }}>
+              <strong>Kill Switch активирован:</strong> связь с зарубежным туннелем отсутствует
+              или прервана. Запросы ИИ-агентов и зарубежных сайтов временно блокируются (HTTP 503),
+              чтобы не засветить ваш реальный IP и локацию — открытые программы и чаты не
+              закрываются. Нажмите «Подключить» или «Автоподбор маршрута» для возобновления.
+            </div>
+          )}
+
+          <div className="switch-card">
+            <div className="switch-card-info">
+              <span className="switch-card-title">
+                Kill Switch (защита от утечки IP без закрытия программ)
+              </span>
+              <span className="switch-card-desc">
+                Если прокси или <span className="mono">xray.exe</span> оборвётся, мост и{" "}
+                <span className="mono">proxy.pac</span> мгновенно заблокируют запросы ИИ-агентов
+                вместо перехода на прямой IP — IDE и чаты останутся открыты и сохранят работу.{" "}
+                <span className="mono">.ru</span> и локальная сеть продолжают работать напрямую.
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={Boolean(state.route.kill_switch_enabled)}
+              aria-label="Kill Switch — защита от утечки IP"
+              className={`toggle${state.route.kill_switch_enabled ? " on" : ""}`}
+              disabled={isBusy}
+              onClick={async () => {
+                setBusyKey("kill_switch");
+                try {
+                  const next = await setKillSwitch(!state.route.kill_switch_enabled);
+                  await onRefreshAll();
+                  onNotify(
+                    next.kill_switch_tripped ? "warn" : "success",
+                    next.kill_switch_enabled
+                      ? next.kill_switch_tripped
+                        ? "Kill Switch включён — ИИ-трафик заблокирован, пока не подключён рабочий прокси/туннель."
+                        : "Kill Switch включён: при обрыве обхода запросы агентов будут заблокированы без утечки IP."
+                      : "Kill Switch отключён.",
+                  );
+                } catch (err) {
+                  onNotify("error", String(err));
+                } finally {
+                  setBusyKey(null);
+                }
+              }}
+            />
           </div>
 
           <div className="switch-card">

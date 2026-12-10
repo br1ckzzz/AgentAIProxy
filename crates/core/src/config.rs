@@ -227,6 +227,8 @@ pub struct AppConfig {
     pub blocked_countries: Vec<String>,
     pub wintun_enabled: bool,
     pub wintun_allowed_exes: Option<Vec<String>>,
+    #[serde(default)]
+    pub kill_switch_enabled: bool,
     pub theme: ThemeMode,
     pub check_prereleases: bool,
     pub github_pat_secret_ref: Option<String>,
@@ -252,6 +254,7 @@ impl Default for AppConfig {
             blocked_countries: default_blocked_countries(),
             wintun_enabled: false,
             wintun_allowed_exes: None,
+            kill_switch_enabled: false,
             theme: ThemeMode::System,
             check_prereleases: false,
             github_pat_secret_ref: None,

@@ -124,6 +124,8 @@ export interface RouteStateSnapshot {
   public_pool_enabled: boolean;
   proxy_all_foreign?: boolean;
   bridge_paused?: boolean;
+  kill_switch_enabled?: boolean;
+  kill_switch_tripped?: boolean;
 }
 
 export interface SidecarStatus {

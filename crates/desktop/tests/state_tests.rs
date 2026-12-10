@@ -950,6 +950,49 @@ async fn update_app_paths_persists_overrides_and_resets_cleanly() {
 
         assert!(!coord.toggle_split_wintun(false).await.unwrap());
 
+        // Kill Switch trips when active route is Direct/SmartDns or bridge is paused,
+        // clears when a proxy upstream is active, and exports strict extension PAC without `; DIRECT`.
+        let ks_direct = coord.set_kill_switch(true).await.unwrap();
+        assert!(ks_direct.kill_switch_enabled);
+        assert!(
+            ks_direct.kill_switch_tripped,
+            "Direct profile must keep Kill Switch tripped"
+        );
+        let ext_cfg = std::fs::read_to_string(
+            tmp.path()
+                .join("local")
+                .join("browser-extension")
+                .join("config.js"),
+        )
+        .unwrap();
+        assert!(!ext_cfg.contains("; DIRECT"), "got: {ext_cfg}");
+
+        let ks_socks_id = coord
+            .import_uri("socks5://127.0.0.1:10899#KillSwitchTestSocks")
+            .await
+            .unwrap();
+        let ks_socks_snap = coord.activate_profile(&ks_socks_id).await.unwrap();
+        assert!(ks_socks_snap.kill_switch_enabled);
+        assert!(
+            !ks_socks_snap.kill_switch_tripped,
+            "Proxy upstream must clear Kill Switch trip"
+        );
+        let ks_paused = coord.set_bridge_connected(false).await.unwrap();
+        assert!(ks_paused.bridge_paused);
+        assert!(ks_paused.kill_switch_tripped);
+        assert!(
+            ks_paused.windows_pac_enabled,
+            "Kill Switch must keep PAC pointed at bridge when disconnecting"
+        );
+        let ks_resumed = coord.set_bridge_connected(true).await.unwrap();
+        assert!(!ks_resumed.bridge_paused);
+        assert!(!ks_resumed.kill_switch_tripped);
+        let ks_off = coord.set_kill_switch(false).await.unwrap();
+        assert!(!ks_off.kill_switch_enabled);
+        assert!(!ks_off.kill_switch_tripped);
+        coord.delete_profile(&ks_socks_id).await.unwrap();
+        let _ = coord.activate_profile("direct").await.unwrap();
+
         // probe_and_apply_dpi works cleanly in offline test mode
         let probe_res = coord
             .probe_and_apply_dpi(agent_ai_proxy_core::AiService::Antigravity, false)
