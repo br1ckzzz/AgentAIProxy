@@ -1,12 +1,13 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agent_ai_proxy_elevated_helper::{ElevatedClient, HelperRequest};
+use agent_ai_proxy_elevated_helper::ElevatedClient;
 use serde::{Deserialize, Serialize};
 
 use crate::{AppEntry, rollback_app, windows_pac};
 
-const ELEVATED_IPC_TIMEOUT: Duration = Duration::from_secs(3);
+const ELEVATED_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+const ELEVATED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Options controlling offline internet recovery.
 #[derive(Debug, Clone)]
@@ -153,35 +154,27 @@ fn teardown_elevated_helper(pid: u32, actions: &mut Vec<String>, errors: &mut Ve
     };
 
     rt.block_on(async move {
-        let client =
-            match tokio::time::timeout(ELEVATED_IPC_TIMEOUT, ElevatedClient::connect_existing(pid))
-                .await
-            {
-                Ok(Ok(c)) => c,
-                Ok(Err(_)) => return,
-                Err(_) => {
-                    errors.push(format!(
-                        "Timed out connecting to elevated helper pipe for PID {pid}"
-                    ));
-                    return;
-                }
-            };
-
-        for (label, req) in [
-            ("DisableSessionNrpt", HelperRequest::DisableSessionNrpt),
-            ("StopSplitTun", HelperRequest::StopSplitTun),
-            ("StopWinws", HelperRequest::StopWinws),
-            ("RestoreDns", HelperRequest::RestoreDns),
-        ] {
-            match tokio::time::timeout(ELEVATED_IPC_TIMEOUT, client.send(req)).await {
-                Ok(Ok(_)) => actions.push(format!("Sent {label} to elevated helper")),
-                Ok(Err(err)) => errors.push(format!("Elevated helper {label} failed: {err}")),
-                Err(_) => errors.push(format!("Elevated helper {label} timed out")),
+        let client = match tokio::time::timeout(
+            ELEVATED_CONNECT_TIMEOUT,
+            ElevatedClient::connect_existing(pid),
+        )
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(_)) => return,
+            Err(_) => {
+                errors.push(format!(
+                    "Timed out connecting to elevated helper pipe for PID {pid}"
+                ));
+                return;
             }
-        }
+        };
 
-        match tokio::time::timeout(ELEVATED_IPC_TIMEOUT, client.shutdown()).await {
-            Ok(Ok(())) => actions.push("Shut down resident elevated helper".to_string()),
+        match tokio::time::timeout(ELEVATED_SHUTDOWN_TIMEOUT, client.shutdown()).await {
+            Ok(Ok(())) => actions.push(
+                "Shut down resident elevated helper (stopped NRPT/Wintun/Winws and restored DNS)"
+                    .to_string(),
+            ),
             Ok(Err(err)) => errors.push(format!("Elevated helper shutdown failed: {err}")),
             Err(_) => errors.push("Elevated helper shutdown timed out".to_string()),
         }

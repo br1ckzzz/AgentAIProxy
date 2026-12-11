@@ -139,6 +139,25 @@ pub(super) fn profile_to_view(profile: &ProxyProfile, active: bool) -> ProxyProf
             last_latency_ms: profile.last_latency_ms,
             last_country: profile.last_country.clone(),
         },
+        ProfileKind::AmneziaWg { summary, .. } => ProxyProfileView {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            kind_label: if summary.obfuscated {
+                "amneziawg".to_string()
+            } else {
+                "wireguard".to_string()
+            },
+            host: Some(summary.host.clone()),
+            port: Some(summary.port),
+            transport: Some("udp".to_string()),
+            security: Some(if summary.obfuscated { "awg" } else { "wg" }.to_string()),
+            sni: summary.address.clone(),
+            has_secret: true,
+            enabled: profile.enabled,
+            active,
+            last_latency_ms: profile.last_latency_ms,
+            last_country: profile.last_country.clone(),
+        },
     }
 }
 
@@ -255,6 +274,10 @@ pub(super) fn profile_secret_ref(kind: &ProfileKind) -> Option<&str> {
         ProfileKind::Xray {
             raw_uri_secret_ref, ..
         } => Some(raw_uri_secret_ref.as_str()),
+        ProfileKind::AmneziaWg {
+            raw_config_secret_ref,
+            ..
+        } => Some(raw_config_secret_ref.as_str()),
         ProfileKind::Direct | ProfileKind::PublicPool | ProfileKind::SmartDnsOnly => None,
     }
 }
@@ -425,7 +448,7 @@ pub(super) fn extract_sidecar_binary_from_zip(
             .to_ascii_lowercase();
         let matched = match kind {
             SidecarKind::Wintun => norm.ends_with("amd64/wintun.dll") || norm == "wintun.dll",
-            SidecarKind::Xray => rel_path
+            SidecarKind::Xray | SidecarKind::Wireproxy => rel_path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.eq_ignore_ascii_case(target_file_name)),
@@ -686,6 +709,13 @@ pub(super) fn profile_remote_endpoint(kind: &ProfileKind) -> Option<(String, u16
             }
         }
         ProfileKind::Xray { summary, .. } => {
+            if summary.host.trim().is_empty() || summary.port == 0 {
+                None
+            } else {
+                Some((summary.host.clone(), summary.port))
+            }
+        }
+        ProfileKind::AmneziaWg { summary, .. } => {
             if summary.host.trim().is_empty() || summary.port == 0 {
                 None
             } else {

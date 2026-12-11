@@ -130,6 +130,8 @@ pub struct RouteStateSnapshot {
     pub kill_switch_enabled: bool,
     #[serde(default)]
     pub kill_switch_tripped: bool,
+    #[serde(default)]
+    pub route_ready: bool,
 }
 
 /// Verification and presence status for a pinned sidecar binary (`xray.exe`, `wintun.dll`).

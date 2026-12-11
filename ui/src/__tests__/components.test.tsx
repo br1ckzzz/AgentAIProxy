@@ -69,7 +69,7 @@ import { ConnectionPage } from "../pages/ConnectionPage";
 import { LogsPage } from "../pages/LogsPage";
 
 const BASE_STATE: AppStateSnapshot = {
-  version: "0.5.6",
+  version: "0.5.7",
   theme: "dark",
   check_prereleases: false,
   github_pat_configured: false,
@@ -92,6 +92,7 @@ const BASE_STATE: AppStateSnapshot = {
     bridge_paused: false,
     kill_switch_enabled: false,
     kill_switch_tripped: false,
+    route_ready: true,
   },
   routing: {
     ai_domains: [{ kind: "suffix", pattern: "openai.com" }],
@@ -251,6 +252,47 @@ describe("AppsPage component", () => {
         expect.stringContaining("Code Assist недоступен"),
       );
     });
+  });
+
+  it("disables proxy launch button when no active route is ready", () => {
+    const agApp: AppEntry = {
+      id: "antigravity-classic",
+      display_name: "Antigravity Classic",
+      family: "antigravity",
+      exe_path: "C:\\Apps\\Antigravity\\Antigravity.exe",
+      config_path: null,
+      is_cli: false,
+      is_msix: false,
+      installed: true,
+      configured: true,
+      custom: false,
+      chromium_flag_only: false,
+    };
+
+    render(
+      <AppsPage
+        route={{ ...BASE_STATE.route, route_ready: false }}
+        blockUpdaters={false}
+        apps={[agApp]}
+        scanningApps={false}
+        selectedService="antigravity"
+        onSelectService={vi.fn()}
+        autoRouting={false}
+        autoRouteProgress={null}
+        onRunAutoRoute={vi.fn()}
+        onTogglePublicPool={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onScanApps={vi.fn().mockResolvedValue(undefined)}
+        onRefreshState={vi.fn().mockResolvedValue(undefined)}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    const launchBtn = screen.getByRole("button", {
+      name: "Запустить через прокси",
+    }) as HTMLButtonElement;
+    expect(launchBtn.disabled).toBe(true);
+    expect(screen.getByText(/Маршрут не выбран/i)).toBeTruthy();
   });
 });
 

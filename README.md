@@ -89,7 +89,7 @@ powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1
 
 Результат в `dist/`:
 
-- `dist/AgentAIProxy-v0.5.6-windows-x64.zip` (`AgentAIProxy.exe`, `agent-ai-shim.exe`, `agent-ai-elevated-helper.exe`, `bin/xray.exe`, `bin/wintun.dll`, `browser-extension/`)
+- `dist/AgentAIProxy-v0.5.7-windows-x64.zip` (`AgentAIProxy.exe`, `agent-ai-shim.exe`, `agent-ai-elevated-helper.exe`, `bin/xray.exe`, `bin/wintun.dll`, `bin/wireproxy.exe`, `browser-extension/`)
 - `dist/SHA256SUMS.txt`
 
 Для ускорения повторной перепаковки доступны флаги `-SkipUiBuild`, `-SkipRustBuild` и `-OutDir <path>`.

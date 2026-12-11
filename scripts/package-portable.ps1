@@ -113,6 +113,13 @@ $PinnedSidecars = @(
         ArchiveUrl    = "https://www.wintun.net/builds/wintun-0.14.1.zip"
         ArchiveSha256 = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
         ArchiveEntry  = "wintun/bin/amd64/wintun.dll"
+    },
+    @{
+        Name          = "wireproxy.exe"
+        BinarySha256  = "c5890fedddc63a97ad123e2d490edbf5fd2a0edfccbc7db99b1c53c72efcb2f3"
+        ArchiveUrl    = "https://github.com/bropines/awg-wireproxy/releases/download/v2.1.0/awg-wireproxy_2.1.0_windows_amd64.zip"
+        ArchiveSha256 = "6d86151aea7befce55ebb2a1b74e0ccaf553c4ae44f224a4e4ceb0c8362ebd40"
+        ArchiveEntry  = "wireproxy.exe"
     }
 )
 
@@ -165,7 +172,8 @@ function Resolve-VerifiedSidecar {
         $archive = [System.IO.Compression.ZipFile]::OpenRead($zipTmp)
         try {
             $entry = $archive.Entries | Where-Object {
-                ($_.FullName.Replace('\', '/') -ieq $Spec.ArchiveEntry)
+                $norm = $_.FullName.Replace('\', '/')
+                ($norm -ieq $Spec.ArchiveEntry) -or ($Spec.ArchiveEntry -notlike '*/*' -and [System.IO.Path]::GetFileName($norm) -ieq $Spec.ArchiveEntry)
             } | Select-Object -First 1
             if ($null -eq $entry) {
                 throw ("Entry '{0}' not found inside archive for {1}." -f $Spec.ArchiveEntry, $name)

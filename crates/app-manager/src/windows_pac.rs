@@ -467,7 +467,7 @@ fn broadcast_environment_change() {
     let env_w = to_wide_null("Environment");
     let mut result: usize = 0;
     // SAFETY: `env_w` is a valid null-terminated UTF-16 string pointer cast to `LPARAM`,
-    // and `SendMessageTimeoutW` uses `SMTO_ABORTIFHUNG` with a 1000ms timeout.
+    // and `SendMessageTimeoutW` uses `SMTO_ABORTIFHUNG` with a short 150ms timeout so hung windows cannot stall recovery.
     unsafe {
         let _ = SendMessageTimeoutW(
             HWND_BROADCAST as HWND,
@@ -475,7 +475,7 @@ fn broadcast_environment_change() {
             0 as WPARAM,
             env_w.as_ptr() as LPARAM,
             SMTO_ABORTIFHUNG,
-            1000,
+            150,
             &raw mut result,
         );
     }

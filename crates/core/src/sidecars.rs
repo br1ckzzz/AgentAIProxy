@@ -13,6 +13,7 @@ use crate::Result;
 pub enum SidecarKind {
     Xray,
     Wintun,
+    Wireproxy,
 }
 
 /// Release-pinned sidecar metadata and SHA-256 verification checksums.
@@ -45,6 +46,15 @@ const PINNED_ARTIFACTS: &[PinnedArtifact] = &[
         sha256: "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
         archive_url: "https://www.wintun.net/builds/wintun-0.14.1.zip",
         archive_sha256: "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51",
+    },
+    PinnedArtifact {
+        id: "awg-wireproxy",
+        kind: SidecarKind::Wireproxy,
+        version: "v2.1.0",
+        file_name: "wireproxy.exe",
+        sha256: "c5890fedddc63a97ad123e2d490edbf5fd2a0edfccbc7db99b1c53c72efcb2f3",
+        archive_url: "https://github.com/bropines/awg-wireproxy/releases/download/v2.1.0/awg-wireproxy_2.1.0_windows_amd64.zip",
+        archive_sha256: "6d86151aea7befce55ebb2a1b74e0ccaf553c4ae44f224a4e4ceb0c8362ebd40",
     },
 ];
 

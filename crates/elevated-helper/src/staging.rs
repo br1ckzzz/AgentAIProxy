@@ -120,10 +120,9 @@ pub fn verify_staged_wintun(staged_dir: &Path) -> Result<PathBuf> {
 
 fn find_elevated_artifact_by_kind(kind: SidecarKind) -> Result<&'static PinnedArtifact> {
     match kind {
-        SidecarKind::Xray => Err(HelperError::Verification(
-            "SidecarKind::Xray is unprivileged and must not be staged for elevated execution"
-                .into(),
-        )),
+        SidecarKind::Xray | SidecarKind::Wireproxy => Err(HelperError::Verification(format!(
+            "SidecarKind::{kind:?} is unprivileged and must not be staged for elevated execution"
+        ))),
         SidecarKind::Wintun => pinned_artifacts()
             .iter()
             .find(|a| a.kind == kind)

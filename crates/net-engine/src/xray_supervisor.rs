@@ -1,9 +1,11 @@
+use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -23,16 +25,20 @@ const STARTUP_DEADLINE: Duration = Duration::from_secs(5);
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_LOG_LINE_BYTES: usize = 4096;
+static TEMP_CONF_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Supervised `xray-core` child process bound to a Windows Job Object and `127.0.0.1` SOCKS5 port.
+/// Supervised sidecar child process (`xray.exe` or `wireproxy.exe`) bound to a Windows Job Object
+/// and a `127.0.0.1` SOCKS5 port.
 ///
-/// Configuration is delivered strictly over stdin (`xray.exe run -c stdin:`) so secrets never
-/// touch disk, and all stdout/stderr lines are scrubbed through `redact_secrets()`.
+/// Xray configuration is delivered strictly over stdin (`xray.exe run -c stdin:`). Wireproxy
+/// configuration is written to an isolated temp file that is zero-wiped and deleted on stop/drop.
+/// All stdout/stderr lines are scrubbed through `redact_secrets()`.
 pub struct XraySupervisor {
     port: u16,
     child: Mutex<Option<Child>>,
     job: Option<KillOnDropJob>,
     drain_threads: Vec<JoinHandle<()>>,
+    temp_config_path: Option<PathBuf>,
 }
 
 impl XraySupervisor {
@@ -44,7 +50,7 @@ impl XraySupervisor {
         allow_unpinned: bool,
         logger: Option<Arc<LogRingBuffer>>,
     ) -> Result<Self> {
-        verify_xray_binary(xray_bin, allow_unpinned, logger.as_ref())?;
+        verify_sidecar_binary(xray_bin, SidecarKind::Xray, allow_unpinned, logger.as_ref())?;
 
         let port = allocate_loopback_port()?;
         let cfg = build_xray_json(outbound, port)?;
@@ -82,67 +88,119 @@ impl XraySupervisor {
         }
         // `stdin` is dropped above so Xray sees EOF and starts without touching disk.
 
-        let mut drain_threads = Vec::with_capacity(2);
-        if let Some(stdout) = child.stdout.take() {
-            let log_ref = logger.clone();
-            drain_threads.push(thread::spawn(move || {
-                drain_pipe(stdout, LogLevel::Info, log_ref);
-            }));
-        }
-        if let Some(stderr) = child.stderr.take() {
-            let log_ref = logger.clone();
-            drain_threads.push(thread::spawn(move || {
-                drain_pipe(stderr, LogLevel::Warn, log_ref);
-            }));
-        }
+        let mut drain_threads = spawn_drainers(&mut child, logger.clone());
+        wait_for_loopback_ready(
+            &mut child,
+            port,
+            "Xray",
+            &mut drain_threads,
+            logger.as_ref(),
+        )?;
 
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let deadline = Instant::now() + STARTUP_DEADLINE;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    join_drainers(&mut drain_threads);
-                    return Err(NetError::Xray(format!(
-                        "xray sidecar exited prematurely with {status}"
-                    )));
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    join_drainers(&mut drain_threads);
-                    return Err(NetError::Xray(format!(
-                        "failed to poll xray child status: {err}"
-                    )));
-                }
-            }
+        Ok(Self {
+            port,
+            child: Mutex::new(Some(child)),
+            job: Some(job),
+            drain_threads,
+            temp_config_path: None,
+        })
+    }
 
-            if let Ok(stream) = TcpStream::connect_timeout(&addr, PROBE_CONNECT_TIMEOUT) {
-                drop(stream);
-                log_line(
-                    logger.as_ref(),
-                    LogLevel::Info,
-                    &format!("Xray sidecar ready on 127.0.0.1:{port}"),
-                );
-                return Ok(Self {
-                    port,
-                    child: Mutex::new(Some(child)),
-                    job: Some(job),
-                    drain_threads,
-                });
-            }
+    /// Verifies `wireproxy_bin` (unless `allow_unpinned`), writes an ephemeral INI file with
+    /// `[Socks5] BindAddress = 127.0.0.1:<port>`, starts `wireproxy.exe -s -c <file>`, and waits
+    /// up to 5 seconds for `127.0.0.1:<port>` to accept connections.
+    pub fn start_wireproxy<F>(
+        wireproxy_bin: &Path,
+        build_ini: F,
+        allow_unpinned: bool,
+        logger: Option<Arc<LogRingBuffer>>,
+    ) -> Result<Self>
+    where
+        F: FnOnce(u16) -> Result<String>,
+    {
+        verify_sidecar_binary(
+            wireproxy_bin,
+            SidecarKind::Wireproxy,
+            allow_unpinned,
+            logger.as_ref(),
+        )?;
 
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                join_drainers(&mut drain_threads);
+        let port = allocate_loopback_port()?;
+        let ini = build_ini(port)?;
+        let seq = TEMP_CONF_SEQ.fetch_add(1, Ordering::Relaxed);
+        let conf_path =
+            std::env::temp_dir().join(format!(".agp-awg-{}-{seq}.conf", std::process::id()));
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&conf_path)
+                .map_err(|e| {
+                    NetError::Xray(format!("failed to create temp wireproxy config: {e}"))
+                })?;
+            if let Err(err) = file.write_all(ini.as_bytes()).and_then(|()| file.flush()) {
+                drop(file);
+                wipe_and_remove_file(&conf_path);
                 return Err(NetError::Xray(format!(
-                    "xray sidecar did not open 127.0.0.1:{port} within 5s"
+                    "failed to write temp wireproxy config: {err}"
                 )));
             }
-
-            thread::sleep(POLL_INTERVAL);
         }
+
+        let job = match KillOnDropJob::new() {
+            Ok(j) => j,
+            Err(err) => {
+                wipe_and_remove_file(&conf_path);
+                return Err(err.into());
+            }
+        };
+
+        let mut cmd = Command::new(wireproxy_bin);
+        cmd.arg("-s")
+            .arg("-c")
+            .arg(&conf_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                wipe_and_remove_file(&conf_path);
+                return Err(NetError::Xray(format!(
+                    "failed to spawn wireproxy binary: {err}"
+                )));
+            }
+        };
+
+        if let Err(err) = job.assign_pid(child.id()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            wipe_and_remove_file(&conf_path);
+            return Err(err.into());
+        }
+
+        let mut drain_threads = spawn_drainers(&mut child, logger.clone());
+        if let Err(err) = wait_for_loopback_ready(
+            &mut child,
+            port,
+            "AmneziaWG/wireproxy",
+            &mut drain_threads,
+            logger.as_ref(),
+        ) {
+            wipe_and_remove_file(&conf_path);
+            return Err(err);
+        }
+
+        Ok(Self {
+            port,
+            child: Mutex::new(Some(child)),
+            job: Some(job),
+            drain_threads,
+            temp_config_path: Some(conf_path),
+        })
     }
 
     /// Returns the ephemeral `127.0.0.1` SOCKS5 port owned by this Xray instance.
@@ -161,7 +219,7 @@ impl XraySupervisor {
         matches!(child.try_wait(), Ok(None))
     }
 
-    /// Terminates the supervised Xray process, closes its Job Object, and joins log drainers.
+    /// Terminates the supervised sidecar process, wipes any temp config, closes its Job Object, and joins log drainers.
     pub fn stop(&mut self) {
         if let Ok(mut guard) = self.child.lock()
             && let Some(mut child) = guard.take()
@@ -171,6 +229,9 @@ impl XraySupervisor {
         }
         self.job.take();
         join_drainers(&mut self.drain_threads);
+        if let Some(conf_path) = self.temp_config_path.take() {
+            wipe_and_remove_file(&conf_path);
+        }
     }
 }
 
@@ -180,41 +241,127 @@ impl Drop for XraySupervisor {
     }
 }
 
-fn verify_xray_binary(
-    xray_bin: &Path,
+fn spawn_drainers(child: &mut Child, logger: Option<Arc<LogRingBuffer>>) -> Vec<JoinHandle<()>> {
+    let mut drain_threads = Vec::with_capacity(2);
+    if let Some(stdout) = child.stdout.take() {
+        let log_ref = logger.clone();
+        drain_threads.push(thread::spawn(move || {
+            drain_pipe(stdout, LogLevel::Info, log_ref);
+        }));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let log_ref = logger;
+        drain_threads.push(thread::spawn(move || {
+            drain_pipe(stderr, LogLevel::Warn, log_ref);
+        }));
+    }
+    drain_threads
+}
+
+fn wait_for_loopback_ready(
+    child: &mut Child,
+    port: u16,
+    label: &str,
+    drain_threads: &mut Vec<JoinHandle<()>>,
+    logger: Option<&Arc<LogRingBuffer>>,
+) -> Result<()> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let deadline = Instant::now() + STARTUP_DEADLINE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                join_drainers(drain_threads);
+                return Err(NetError::Xray(format!(
+                    "{label} sidecar exited prematurely with {status}"
+                )));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                join_drainers(drain_threads);
+                return Err(NetError::Xray(format!(
+                    "failed to poll {label} child status: {err}"
+                )));
+            }
+        }
+
+        if let Ok(stream) = TcpStream::connect_timeout(&addr, PROBE_CONNECT_TIMEOUT) {
+            drop(stream);
+            log_line(
+                logger,
+                LogLevel::Info,
+                &format!("{label} sidecar ready on 127.0.0.1:{port}"),
+            );
+            return Ok(());
+        }
+
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            join_drainers(drain_threads);
+            return Err(NetError::Xray(format!(
+                "{label} sidecar did not open 127.0.0.1:{port} within 5s"
+            )));
+        }
+
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn wipe_and_remove_file(path: &Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let len = usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024);
+        if len > 0
+            && let Ok(mut file) = OpenOptions::new().write(true).open(path)
+        {
+            let zeros = vec![0u8; len];
+            let _ = file.write_all(&zeros);
+            let _ = file.flush();
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+fn verify_sidecar_binary(
+    bin_path: &Path,
+    kind: SidecarKind,
     allow_unpinned: bool,
     logger: Option<&Arc<LogRingBuffer>>,
 ) -> Result<()> {
-    let meta = std::fs::metadata(xray_bin).map_err(|e| {
+    let meta = std::fs::metadata(bin_path).map_err(|e| {
         NetError::Xray(format!(
-            "xray binary unavailable at `{}`: {e}",
-            xray_bin.display()
+            "{kind:?} binary unavailable at `{}`: {e}",
+            bin_path.display()
         ))
     })?;
     if !meta.is_file() {
         return Err(NetError::Xray(format!(
-            "xray binary path is not a file: `{}`",
-            xray_bin.display()
+            "{kind:?} binary path is not a file: `{}`",
+            bin_path.display()
         )));
     }
 
     let pinned = pinned_artifacts()
         .iter()
-        .find(|a| a.kind == SidecarKind::Xray)
-        .ok_or_else(|| NetError::Xray("no pinned Xray artifact found in manifest".to_string()))?;
+        .find(|a| a.kind == kind)
+        .ok_or_else(|| NetError::Xray(format!("no pinned {kind:?} artifact found in manifest")))?;
 
-    let matches = verify_file_sha256(xray_bin, pinned.sha256)?;
+    let matches = verify_file_sha256(bin_path, pinned.sha256)?;
     if !matches {
         if allow_unpinned {
             log_line(
                 logger,
                 LogLevel::Warn,
-                "Running unpinned xray binary because allow_unpinned=true",
+                &format!(
+                    "Running unpinned {} binary because allow_unpinned=true",
+                    pinned.file_name
+                ),
             );
         } else {
             return Err(NetError::Xray(format!(
-                "xray binary SHA-256 verification failed (expected pinned {} {})",
-                pinned.version, pinned.sha256
+                "{} binary SHA-256 verification failed (expected pinned {} {})",
+                pinned.file_name, pinned.version, pinned.sha256
             )));
         }
     }

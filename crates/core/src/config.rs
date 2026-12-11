@@ -51,6 +51,17 @@ pub struct XraySummary {
     pub remark: Option<String>,
 }
 
+/// Non-secret summary fields extracted from an AmneziaWG / WireGuard config for UI display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AmneziaWgSummary {
+    pub host: String,
+    pub port: u16,
+    pub address: Option<String>,
+    pub obfuscated: bool,
+    pub remark: Option<String>,
+}
+
 /// Connection profile kind. Secrets are referenced via DPAPI `secret_ref`, never stored inline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -72,6 +83,10 @@ pub enum ProfileKind {
         protocol: XrayProtocol,
         raw_uri_secret_ref: String,
         summary: XraySummary,
+    },
+    AmneziaWg {
+        raw_config_secret_ref: String,
+        summary: AmneziaWgSummary,
     },
     PublicPool,
     SmartDnsOnly,

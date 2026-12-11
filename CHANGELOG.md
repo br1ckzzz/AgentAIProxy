@@ -3,6 +3,22 @@
 Все заметные изменения проекта `AgentAIProxy` документируются в этом файле.
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версионирование следует [Semantic Versioning](https://semver.org/).
 
+## [0.5.7] - 2026-12-12
+
+### Добавлено
+- **Поддержка AmneziaWG и ссылок `vpn://`:**
+  - Реализован декодер ссылок Amnezia `vpn://...` (Qt `qCompress` + `zlib` + JSON) в `crates/net-engine/src/amnezia.rs` для контейнеров AmneziaWG / WireGuard (`amnezia-awg`, `amnezia-awg2`, `amnezia-wireguard`) и Amnezia Xray (`amnezia-xray` → `vless://`), а также импорт URI `amneziawg://`, `awg://`, `wireguard://`, `wg://` и сырых INI-конфигов `[Interface]`/`[Peer]` с параметрами обфускации (`Jc`, `Jmin`, `Jmax`, `S1`–`S4`, `H1`–`H4`, `I1`–`I5`).
+  - Добавлен пиннованный sidecar `awg-wireproxy` `v2.1.0` (`wireproxy.exe` с проверкой SHA-256), запуск через `XraySupervisor::start_wireproxy` с затиранием временного конфига нулями при остановке, хранение конфигов в DPAPI и маскирование `vpn://`, `PrivateKey` и `PresharedKey` в `redact_secrets`.
+  - В `external_proxies.rs` добавлено распознавание процессов `amneziavpn.exe` / `amneziawg.exe` и каталога `%APPDATA%\AmneziaVPN.ORG`.
+  - В UI добавлен импорт `vpn://` / `amneziawg://` / `.conf` и карточка/баннер загрузки `wireproxy.exe`; `wireproxy.exe` включён в переносимый архив (`scripts/package-portable.ps1`).
+- **Блокировка запуска «Запустить через прокси» без выбранного маршрута:**
+  - В `RouteStateSnapshot` добавлено поле `route_ready` (`AppCoordinator::is_route_ready`), а `AppCoordinator::launch_app` отклоняет запуск приложения при отсутствии готового маршрута, на паузе или при сработавшем Kill Switch; кнопка «Запустить через прокси» в `AppsPage.tsx` отключается с подсказкой причины.
+
+### Исправлено
+- **Быстрое восстановление интернета (`recover_internet` / `RestoreDns` / `teardown_locked`):**
+  - Исправлена причина долгого восстановления сети: `elevated-helper` больше не сбрасывает DNS-настройки всех сетевых адаптеров Windows, если применялся только сессионный NRPT/Wintun (`!state.manual_dns_active`).
+  - Восстановление из DNS-снимка (`restore_from_snapshot`) и сброс объединены в один вызов PowerShell вместо отдельного процесса на каждый адаптер; `teardown_elevated_helper` сразу вызывает `client.shutdown()` с короткими таймаутами, а `SendMessageTimeoutW(..., WM_SETTINGCHANGE)` использует таймаут 150 мс вместо 1000 мс.
+
 ## [0.5.6] - 2026-12-10
 
 ### Добавлено

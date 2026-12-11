@@ -348,6 +348,7 @@ mod tests {
             bridge_paused: false,
             kill_switch_enabled: false,
             kill_switch_tripped: false,
+            route_ready: true,
         };
         let tip = format_tray_tooltip(&snap);
         assert!(tip.contains(env!("CARGO_PKG_VERSION")));

@@ -5,6 +5,9 @@ use agent_ai_proxy_app_manager::external_proxies::discover_external_proxies;
 use agent_ai_proxy_core::{
     LogLevel, ProfileKind, ProfileSubscription, ProxyProfile, SocksVersion, redact_secrets,
 };
+use agent_ai_proxy_net_engine::amnezia::{
+    ImportedAmneziaPayload, ParsedAmneziaWg, parse_amnezia_or_wireguard,
+};
 use agent_ai_proxy_net_engine::finder::parse_proxy_uri_to_upstream;
 use agent_ai_proxy_net_engine::probe::probe_tcp_endpoint;
 use agent_ai_proxy_net_engine::upstream::UpstreamTarget;
@@ -65,38 +68,27 @@ impl AppCoordinator {
 
         let lower = trimmed.to_ascii_lowercase();
         let sub_id = subscription_id.map(str::to_string);
-        let profile = if lower.starts_with("vless://")
+        let profile = if lower.starts_with("vpn://")
+            || lower.starts_with("amneziawg://")
+            || lower.starts_with("awg://")
+            || lower.starts_with("wireguard://")
+            || lower.starts_with("wg://")
+            || (trimmed.contains("[Interface]") && trimmed.contains("[Peer]"))
+        {
+            match parse_amnezia_or_wireguard(trimmed)? {
+                ImportedAmneziaPayload::XrayUri(uri) => {
+                    self.build_xray_profile_from_uri(&uri, sub_id)?
+                }
+                ImportedAmneziaPayload::AmneziaWg(awg) => {
+                    self.build_amneziawg_profile(*awg, sub_id)?
+                }
+            }
+        } else if lower.starts_with("vless://")
             || lower.starts_with("vmess://")
             || lower.starts_with("trojan://")
             || lower.starts_with("ss://")
         {
-            let parsed = parse_share_uri(trimmed)?;
-            let summary = parsed.summary();
-            let id =
-                generate_profile_id("xray", summary.remark.as_deref().unwrap_or(&summary.host));
-            let secret_key = format!("profile:{id}:uri");
-            self.secrets.put(&secret_key, trimmed)?;
-            let name = summary
-                .remark
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| {
-                    format!("{:?} {}:{}", parsed.protocol, summary.host, summary.port)
-                });
-
-            ProxyProfile {
-                id,
-                name,
-                kind: ProfileKind::Xray {
-                    protocol: parsed.protocol,
-                    raw_uri_secret_ref: secret_key,
-                    summary,
-                },
-                enabled: true,
-                last_latency_ms: None,
-                last_country: None,
-                subscription_id: sub_id,
-            }
+            self.build_xray_profile_from_uri(trimmed, sub_id)?
         } else {
             let (without_frag, remark) = match trimmed.split_once('#') {
                 Some((head, frag)) => {
@@ -188,6 +180,72 @@ impl AppCoordinator {
         };
 
         Ok(profile)
+    }
+
+    fn build_xray_profile_from_uri(
+        &self,
+        raw_uri: &str,
+        sub_id: Option<String>,
+    ) -> Result<ProxyProfile> {
+        let parsed = parse_share_uri(raw_uri)?;
+        let summary = parsed.summary();
+        let id = generate_profile_id("xray", summary.remark.as_deref().unwrap_or(&summary.host));
+        let secret_key = format!("profile:{id}:uri");
+        self.secrets.put(&secret_key, raw_uri)?;
+        let name = summary
+            .remark
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{:?} {}:{}", parsed.protocol, summary.host, summary.port));
+
+        Ok(ProxyProfile {
+            id,
+            name,
+            kind: ProfileKind::Xray {
+                protocol: parsed.protocol,
+                raw_uri_secret_ref: secret_key,
+                summary,
+            },
+            enabled: true,
+            last_latency_ms: None,
+            last_country: None,
+            subscription_id: sub_id,
+        })
+    }
+
+    fn build_amneziawg_profile(
+        &self,
+        parsed: ParsedAmneziaWg,
+        sub_id: Option<String>,
+    ) -> Result<ProxyProfile> {
+        let summary = parsed.summary();
+        let id = generate_profile_id("awg", summary.remark.as_deref().unwrap_or(&summary.host));
+        let secret_key = format!("profile:{id}:awg");
+        let normalized_ini = parsed.to_normalized_ini();
+        self.secrets.put(&secret_key, &normalized_ini)?;
+        let proto_tag = if summary.obfuscated {
+            "AmneziaWG"
+        } else {
+            "WireGuard"
+        };
+        let name = summary
+            .remark
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{proto_tag} {}:{}", summary.host, summary.port));
+
+        Ok(ProxyProfile {
+            id,
+            name,
+            kind: ProfileKind::AmneziaWg {
+                raw_config_secret_ref: secret_key,
+                summary,
+            },
+            enabled: true,
+            last_latency_ms: None,
+            last_country: None,
+            subscription_id: sub_id,
+        })
     }
 
     pub async fn scan_external_vpn_proxies(&self) -> Result<ExternalProxyScanResult> {
@@ -371,6 +429,63 @@ impl AppCoordinator {
                 } else {
                     return Err(DesktopError::InvalidInput(
                         "Xray profile requires `raw_uri`".to_string(),
+                    ));
+                }
+            }
+            "amneziawg" | "awg" | "wireguard" | "wg" => {
+                if let Some(raw_cfg) = input
+                    .raw_uri
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match parse_amnezia_or_wireguard(raw_cfg)? {
+                        ImportedAmneziaPayload::AmneziaWg(parsed) => {
+                            let summary = parsed.summary();
+                            let secret_key = format!("profile:{id}:awg");
+                            self.secrets.put(&secret_key, &parsed.to_normalized_ini())?;
+                            ProfileKind::AmneziaWg {
+                                raw_config_secret_ref: secret_key,
+                                summary,
+                            }
+                        }
+                        ImportedAmneziaPayload::XrayUri(uri) => {
+                            let parsed = parse_share_uri(&uri)?;
+                            let summary = parsed.summary();
+                            let secret_key = format!("profile:{id}:uri");
+                            self.secrets.put(&secret_key, &uri)?;
+                            ProfileKind::Xray {
+                                protocol: parsed.protocol,
+                                raw_uri_secret_ref: secret_key,
+                                summary,
+                            }
+                        }
+                    }
+                } else if let Some(ProfileKind::AmneziaWg {
+                    raw_config_secret_ref,
+                    mut summary,
+                }) = existing_profile.as_ref().map(|p| p.kind.clone())
+                {
+                    if let Some(h) = input
+                        .host
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        summary.host = h.to_string();
+                    }
+                    if let Some(p) = input.port.filter(|&p| p > 0) {
+                        summary.port = p;
+                    }
+                    summary.remark = Some(name.to_string());
+                    ProfileKind::AmneziaWg {
+                        raw_config_secret_ref,
+                        summary,
+                    }
+                } else {
+                    return Err(DesktopError::InvalidInput(
+                        "AmneziaWG profile requires vpn:// link, amneziawg:// URI, or WireGuard .conf config"
+                            .to_string(),
                     ));
                 }
             }

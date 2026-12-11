@@ -11,6 +11,7 @@ use agent_ai_proxy_core::{
     redact_secrets, verify_file_sha256,
 };
 use agent_ai_proxy_elevated_helper::HelperRequest;
+use agent_ai_proxy_net_engine::amnezia::{ImportedAmneziaPayload, parse_amnezia_or_wireguard};
 use agent_ai_proxy_net_engine::autoroute::{
     AutoRouteAttempt, AutoRouteProgress, AutoRouteRequest, AutoRouteResult, AutoRouter, RouteTier,
 };
@@ -138,6 +139,42 @@ impl AppCoordinator {
                 (
                     UpstreamTarget::Xray { socks_port: port },
                     format!("xray://{}:{}", summary.host, summary.port),
+                    Some(supervisor),
+                    DpiStrategy::Off,
+                )
+            }
+            ProfileKind::AmneziaWg {
+                raw_config_secret_ref,
+                summary,
+            } => {
+                let raw_cfg = self.secrets.get(raw_config_secret_ref)?.ok_or_else(|| {
+                    DesktopError::NotFound("AmneziaWG profile config secret missing".into())
+                })?;
+                let ImportedAmneziaPayload::AmneziaWg(parsed) =
+                    parse_amnezia_or_wireguard(&raw_cfg)?
+                else {
+                    return Err(DesktopError::InvalidInput(
+                        "stored AmneziaWG secret did not decode to WireGuard/AWG config".into(),
+                    ));
+                };
+                let wp_bin = self.ensure_sidecar_ready(SidecarKind::Wireproxy).await?;
+                let logger = Arc::clone(&self.logger);
+                let supervisor = tokio::task::spawn_blocking(move || {
+                    XraySupervisor::start_wireproxy(
+                        &wp_bin,
+                        |port| parsed.to_wireproxy_ini(port),
+                        false,
+                        Some(logger),
+                    )
+                })
+                .await
+                .map_err(|e| {
+                    DesktopError::InvalidInput(format!("AmneziaWG start task failed: {e}"))
+                })??;
+                let port = supervisor.socks_port();
+                (
+                    UpstreamTarget::Xray { socks_port: port },
+                    format!("awg://{}:{}", summary.host, summary.port),
                     Some(supervisor),
                     DpiStrategy::Off,
                 )
@@ -746,6 +783,10 @@ impl AppCoordinator {
             .profiles
             .iter()
             .any(|p| p.enabled && matches!(p.kind, ProfileKind::Xray { .. }));
+        let has_enabled_awg = cfg
+            .profiles
+            .iter()
+            .any(|p| p.enabled && matches!(p.kind, ProfileKind::AmneziaWg { .. }));
         let xray_bin = if has_enabled_xray {
             match self.ensure_sidecar_ready(SidecarKind::Xray).await {
                 Ok(p) => Some(p),
@@ -764,6 +805,24 @@ impl AppCoordinator {
             let p = self.paths.local_bin_dir().join("xray.exe");
             p.is_file().then_some(p)
         };
+        let wireproxy_bin = if has_enabled_awg {
+            match self.ensure_sidecar_ready(SidecarKind::Wireproxy).await {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    self.logger.push(
+                        LogLevel::Warn,
+                        "AutoRoute",
+                        format!(
+                            "Failed to prepare wireproxy.exe sidecar; AmneziaWG profiles will be skipped: {err}"
+                        ),
+                    );
+                    None
+                }
+            }
+        } else {
+            let p = self.paths.local_bin_dir().join("wireproxy.exe");
+            p.is_file().then_some(p)
+        };
         // Use a dedicated temporary slot so `AutoRouter` never drops an old `XraySupervisor`
         // while holding `self.xray_slot` on a Tokio worker thread.
         let temp_xray_slot: Arc<Mutex<Option<XraySupervisor>>> = Arc::new(Mutex::new(None));
@@ -779,6 +838,7 @@ impl AppCoordinator {
             cache_max_age_secs: 1800,
             probe_timeout: AUTO_ROUTE_PROBE_TIMEOUT,
             xray_bin,
+            wireproxy_bin,
             allow_unpinned_xray: false,
             secrets: Some(Arc::clone(&self.secrets)),
             routing: Arc::clone(&self.routing),

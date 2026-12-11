@@ -508,6 +508,11 @@ export function buildVlessUriFromForm(
 }
 
 const SUPPORTED_URI_PREFIXES = [
+  "vpn://",
+  "amneziawg://",
+  "awg://",
+  "wireguard://",
+  "wg://",
   "vless://",
   "vmess://",
   "trojan://",
@@ -533,6 +538,10 @@ function isSupportedProxyUri(line: string): boolean {
 export function extractUrisFromPaste(raw: string): string[] {
   const trimmed = raw.trim();
   if (!trimmed) return [];
+
+  if (trimmed.includes("[Interface]") && trimmed.includes("[Peer]")) {
+    return [trimmed];
+  }
 
   const directLines = trimmed
     .split(/\r?\n/)

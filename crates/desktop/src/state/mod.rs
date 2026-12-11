@@ -18,6 +18,7 @@ use agent_ai_proxy_core::{
 };
 use agent_ai_proxy_dns_engine::DomainDnsRouter;
 use agent_ai_proxy_elevated_helper::{ElevatedClient, HelperError, HelperRequest, HelperResponse};
+use agent_ai_proxy_net_engine::amnezia::{ImportedAmneziaPayload, parse_amnezia_or_wireguard};
 use agent_ai_proxy_net_engine::bridge::{AsyncDomainLookup, LocalProxyBridge};
 use agent_ai_proxy_net_engine::finder::{TunnelCache, parse_proxy_uri_to_upstream};
 use agent_ai_proxy_net_engine::probe::probe_tcp_endpoint;
@@ -123,7 +124,7 @@ pub struct AppCoordinator {
     bridge: Arc<LocalProxyBridge>,
     xray_slot: Arc<Mutex<Option<XraySupervisor>>>,
     sidecar_hash_cache: Mutex<HashMap<SidecarKind, SidecarHashCacheEntry>>,
-    sidecar_download_locks: [AsyncMutex<()>; 2],
+    sidecar_download_locks: [AsyncMutex<()>; 3],
     route_op_lock: AsyncMutex<()>,
     elevated_client: AsyncMutex<Option<ElevatedClient>>,
     logger: Arc<LogRingBuffer>,
@@ -259,7 +260,11 @@ impl AppCoordinator {
             bridge: Arc::new(bridge),
             xray_slot: Arc::new(Mutex::new(initial_xray)),
             sidecar_hash_cache: Mutex::new(HashMap::new()),
-            sidecar_download_locks: [AsyncMutex::new(()), AsyncMutex::new(())],
+            sidecar_download_locks: [
+                AsyncMutex::new(()),
+                AsyncMutex::new(()),
+                AsyncMutex::new(()),
+            ],
             route_op_lock: AsyncMutex::new(()),
             elevated_client: AsyncMutex::new(None),
             logger,
@@ -378,7 +383,9 @@ impl AppCoordinator {
                                     coord.xray_slot.lock().unwrap_or_else(|p| p.into_inner());
                                 slot.as_ref().is_some_and(XraySupervisor::is_alive)
                             };
-                            (!alive).then(|| "процесс xray.exe остановился".to_string())
+                            (!alive).then(|| {
+                                "процесс туннеля (xray.exe / wireproxy.exe) остановился".to_string()
+                            })
                         }
                         _ if tick_count.is_multiple_of(2) => {
                             if let Some((host, port)) = upstream_host_port(&upstream) {
@@ -566,8 +573,33 @@ impl AppCoordinator {
     // General & Updates
     // -------------------------------------------------------------------------
 
+    pub fn is_route_ready(&self) -> bool {
+        let flags = self.flags.read().unwrap_or_else(|p| p.into_inner());
+        if flags.bridge_paused || self.bridge.kill_switch_tripped() {
+            return false;
+        }
+        let Some(active_id) = flags.effective_active_profile_id.as_deref() else {
+            return false;
+        };
+        match self.bridge.current_upstream() {
+            UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. } => {
+                active_id != "public-pool"
+                    && (flags.last_latency_ms.is_some() || flags.exit_ip.is_some())
+            }
+            UpstreamTarget::Http { .. }
+            | UpstreamTarget::Https { .. }
+            | UpstreamTarget::Socks4 { .. }
+            | UpstreamTarget::Socks4a { .. }
+            | UpstreamTarget::Socks5 { .. }
+            | UpstreamTarget::Socks5h { .. }
+            | UpstreamTarget::Socks5s { .. }
+            | UpstreamTarget::Xray { .. } => true,
+        }
+    }
+
     pub fn route_state_snapshot(&self) -> RouteStateSnapshot {
         let cfg = self.snapshot_config();
+        let route_ready = self.is_route_ready();
         let flags = self.flags.read().unwrap_or_else(|p| p.into_inner());
         let active_id = flags.effective_active_profile_id.clone();
         let active_name = active_id
@@ -600,6 +632,7 @@ impl AppCoordinator {
             bridge_paused: flags.bridge_paused,
             kill_switch_enabled: cfg.kill_switch_enabled,
             kill_switch_tripped: self.bridge.kill_switch_tripped(),
+            route_ready,
         }
     }
 
@@ -1174,6 +1207,96 @@ impl AppCoordinator {
                     }
                 }
             }
+            ProfileKind::AmneziaWg {
+                raw_config_secret_ref,
+                summary,
+            } => {
+                if is_test {
+                    logger.push(
+                        LogLevel::Warn,
+                        "Startup",
+                        format!(
+                            "Skipping AmneziaWG startup for persisted profile `{}` in test mode; falling back to Direct + DPI Desync",
+                            profile.id
+                        ),
+                    );
+                    return direct_fallback();
+                }
+
+                let Ok(Some(raw_cfg)) = secrets.get(raw_config_secret_ref) else {
+                    logger.push(
+                        LogLevel::Warn,
+                        "Startup",
+                        format!(
+                            "Persisted AmneziaWG profile `{}` secret is missing; falling back to Direct + DPI Desync",
+                            profile.id
+                        ),
+                    );
+                    return direct_fallback();
+                };
+
+                let Ok(ImportedAmneziaPayload::AmneziaWg(parsed)) =
+                    parse_amnezia_or_wireguard(&raw_cfg)
+                else {
+                    logger.push(
+                        LogLevel::Warn,
+                        "Startup",
+                        format!(
+                            "Failed to parse persisted AmneziaWG profile `{}`; falling back to Direct + DPI Desync",
+                            profile.id
+                        ),
+                    );
+                    return direct_fallback();
+                };
+
+                let wp_bin = paths.local_bin_dir().join("wireproxy.exe");
+                let logger_clone = Arc::clone(logger);
+                let started = tokio::task::spawn_blocking(move || {
+                    XraySupervisor::start_wireproxy(
+                        &wp_bin,
+                        |port| parsed.to_wireproxy_ini(port),
+                        false,
+                        Some(logger_clone),
+                    )
+                })
+                .await;
+
+                match started {
+                    Ok(Ok(sup)) => {
+                        let socks_port = sup.socks_port();
+                        (
+                            UpstreamTarget::Xray { socks_port },
+                            DpiStrategy::Off,
+                            format!("awg://{}:{}", summary.host, summary.port),
+                            Some(profile.id.clone()),
+                            Some(sup),
+                        )
+                    }
+                    Ok(Err(err)) => {
+                        logger.push(
+                            LogLevel::Warn,
+                            "Startup",
+                            format!(
+                                "Could not start wireproxy for persisted profile `{}` ({}); falling back to Direct + DPI Desync",
+                                profile.id,
+                                redact_secrets(&err.to_string())
+                            ),
+                        );
+                        direct_fallback()
+                    }
+                    Err(err) => {
+                        logger.push(
+                            LogLevel::Warn,
+                            "Startup",
+                            format!(
+                                "wireproxy startup task failed for persisted profile `{}` ({err}); falling back to Direct + DPI Desync",
+                                profile.id
+                            ),
+                        );
+                        direct_fallback()
+                    }
+                }
+            }
             ProfileKind::PublicPool => {
                 if !is_test {
                     let cache = TunnelCache::load(&paths.tunnel_cache_file()).unwrap_or_default();
@@ -1221,6 +1344,9 @@ impl AppCoordinator {
             } => format!("{}://{host}:{port}", socks_scheme(*version)),
             ProfileKind::Xray { summary, .. } => {
                 format!("xray://{}:{}", summary.host, summary.port)
+            }
+            ProfileKind::AmneziaWg { summary, .. } => {
+                format!("awg://{}:{}", summary.host, summary.port)
             }
         }
     }

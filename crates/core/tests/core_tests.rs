@@ -80,19 +80,22 @@ fn dpapi_secret_store_roundtrips_without_plaintext_on_disk() {
 
 #[test]
 fn redact_secrets_masks_urls_uuids_headers_and_tokens() {
-    let raw = "dial http://alice:s3cr3t@1.2.3.4:8080 vless://11111111-2222-3333-4444-555555555555@h:443?pbk=AbCdEf12345&sid=deadbeef Proxy-Authorization: Basic YWJjZA== ghp_1234567890abcdef1234567890abcdef1234";
+    let raw = "dial http://alice:s3cr3t@1.2.3.4:8080 vless://11111111-2222-3333-4444-555555555555@h:443?pbk=AbCdEf12345&sid=deadbeef Proxy-Authorization: Basic YWJjZA== ghp_1234567890abcdef1234567890abcdef1234 vpn://00012345SecretBlob PrivateKey = secretPrivKey123== PresharedKey=secretPsk456==";
     let clean = redact_secrets(raw);
     assert!(!clean.contains("s3cr3t"));
     assert!(!clean.contains("11111111-2222"));
     assert!(!clean.contains("AbCdEf12345"));
     assert!(!clean.contains("YWJjZA=="));
     assert!(!clean.contains("ghp_123456"));
+    assert!(!clean.contains("SecretBlob"));
+    assert!(!clean.contains("secretPrivKey123=="));
+    assert!(!clean.contains("secretPsk456=="));
 }
 
 #[test]
 fn pinned_sidecars_contain_expected_xray_and_wintun_hashes() {
     let artifacts = pinned_artifacts();
-    assert_eq!(artifacts.len(), 2);
+    assert_eq!(artifacts.len(), 3);
     let xray = artifacts.iter().find(|a| a.id == "xray-core").unwrap();
     assert_eq!(
         xray.sha256,
@@ -102,6 +105,11 @@ fn pinned_sidecars_contain_expected_xray_and_wintun_hashes() {
     assert_eq!(
         wintun.sha256,
         "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
+    );
+    let wireproxy = artifacts.iter().find(|a| a.id == "awg-wireproxy").unwrap();
+    assert_eq!(
+        wireproxy.sha256,
+        "c5890fedddc63a97ad123e2d490edbf5fd2a0edfccbc7db99b1c53c72efcb2f3"
     );
 
     let tmp = tempfile::tempdir().unwrap();

@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+pub mod amnezia;
 pub mod autoroute;
 pub mod bridge;
 pub mod dpi_probe;

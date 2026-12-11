@@ -41,6 +41,8 @@ pub fn classify_vpn_client_exe(exe_lower: &str) -> Option<(&'static str, &'stati
         }
         "sing-box.exe" => Some(("sing-box", "sing-box")),
         "xray.exe" | "v2ray.exe" => Some(("xray", "Xray / V2Ray")),
+        "amneziavpn.exe" | "amnezia.exe" => Some(("amnezia", "AmneziaVPN")),
+        "amneziawg.exe" => Some(("amneziawg", "AmneziaWG")),
         _ => None,
     }
 }
@@ -163,6 +165,7 @@ pub fn default_external_vpn_config_roots() -> Vec<PathBuf> {
         roots.push(appdata.join("sing-box"));
         roots.push(appdata.join("v2rayN"));
         roots.push(appdata.join("Happ"));
+        roots.push(appdata.join("AmneziaVPN.ORG"));
     }
     if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())

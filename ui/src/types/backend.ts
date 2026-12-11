@@ -5,7 +5,7 @@ export type ThemeMode = "system" | "dark" | "light";
 
 export type AiService = "antigravity" | "gemini" | "codex" | "claude" | "cursor";
 
-export type SidecarKind = "xray" | "wintun";
+export type SidecarKind = "xray" | "wintun" | "wireproxy";
 
 export type AppFamily =
   | "antigravity"
@@ -126,6 +126,7 @@ export interface RouteStateSnapshot {
   bridge_paused?: boolean;
   kill_switch_enabled?: boolean;
   kill_switch_tripped?: boolean;
+  route_ready?: boolean;
 }
 
 export interface SidecarStatus {

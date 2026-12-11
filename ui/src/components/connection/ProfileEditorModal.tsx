@@ -6,6 +6,7 @@ export type EditorProtocol =
   | "vmess"
   | "trojan"
   | "ss"
+  | "amneziawg"
   | "http"
   | "https"
   | "socks4"
@@ -126,6 +127,7 @@ export function ProfileEditorModal({
               onChange={(e) => onChangeEditorProtocol(e.target.value as EditorProtocol)}
             >
               <option value="vless">VLESS (Xray: Reality / TLS / gRPC / XHTTP / WS)</option>
+              <option value="amneziawg">AmneziaWG / WireGuard (vpn://, amneziawg://, .conf)</option>
               <option value="vmess">VMess (Xray URI)</option>
               <option value="trojan">Trojan (Xray URI)</option>
               <option value="ss">Shadowsocks (SIP002 URI)</option>
@@ -410,6 +412,21 @@ export function ProfileEditorModal({
               </label>
             )}
           </>
+        ) : editorProtocol === "amneziawg" ? (
+          <div className="field">
+            <label htmlFor="raw-xray-uri">
+              Ссылка vpn:// / amneziawg:// / wireguard:// или содержимое .conf
+            </label>
+            <textarea
+              id="raw-xray-uri"
+              rows={7}
+              className="textarea mono"
+              style={showEditorSecrets ? undefined : ({ WebkitTextSecurity: "disc" } as React.CSSProperties)}
+              placeholder={"vpn://... или\n[Interface]\nPrivateKey = ...\nAddress = ...\n\n[Peer]\nPublicKey = ...\nEndpoint = host:port"}
+              value={rawXrayUri}
+              onChange={(e) => onChangeRawXrayUri(e.target.value)}
+            />
+          </div>
         ) : editorProtocol === "vmess" ||
           editorProtocol === "trojan" ||
           editorProtocol === "ss" ? (

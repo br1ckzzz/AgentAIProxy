@@ -28,6 +28,14 @@ static RE_VMESS_URI: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"vmess://[A-Za-z0-9+/=_-]+")
         .unwrap_or_else(|e| unreachable!("valid static regex: {e}"))
 });
+static RE_VPN_URI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bvpn://[A-Za-z0-9+/=_-]+")
+        .unwrap_or_else(|e| unreachable!("valid static regex: {e}"))
+});
+static RE_WG_KV: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(PrivateKey|PresharedKey|private_key|preshared_key)\s*[=:]\s*([^\s&#"']+)"#)
+        .unwrap_or_else(|e| unreachable!("valid static regex: {e}"))
+});
 static RE_UUID: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
         .unwrap_or_else(|e| unreachable!("valid static regex: {e}"))
@@ -49,9 +57,11 @@ static RE_GITHUB_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 /// headers, and GitHub tokens from arbitrary log/diagnostic strings.
 pub fn redact_secrets(input: &str) -> String {
     let s = RE_VMESS_URI.replace_all(input, "vmess://[REDACTED]");
+    let s = RE_VPN_URI.replace_all(&s, "vpn://[REDACTED]");
     let s = RE_URL_USERINFO.replace_all(&s, "${1}[REDACTED]@");
     let s = RE_SS_BARE_URI.replace_all(&s, "ss://[REDACTED]${2}");
     let s = RE_UUID.replace_all(&s, "[REDACTED_UUID]");
+    let s = RE_WG_KV.replace_all(&s, "${1}=[REDACTED]");
     let s = RE_SENSITIVE_KV.replace_all(&s, "${1}${2}=[REDACTED]");
     let s = RE_AUTH_HEADER.replace_all(&s, "${1}: [REDACTED]");
     RE_GITHUB_TOKEN

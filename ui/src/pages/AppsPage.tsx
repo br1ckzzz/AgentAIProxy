@@ -163,6 +163,18 @@ export function AppsPage({
     setEditConfigPath(selectedApp?.config_path ?? "");
   }, [selectedApp?.id, selectedApp?.exe_path, selectedApp?.config_path]);
 
+  const routeReady =
+    route.route_ready ??
+    (!(route.bridge_paused ?? false) &&
+      !(route.kill_switch_tripped ?? false) &&
+      Boolean(route.active_profile_id));
+
+  const routeNotReadyReason = route.kill_switch_tripped
+    ? "Kill Switch заблокировал трафик — выберите рабочий маршрут или отключите Kill Switch."
+    : route.bridge_paused
+      ? "Мост отключён — подключите мост или запустите автоподбор перед запуском приложения."
+      : "Маршрут не выбран — выберите прокси/VPN-профиль или нажмите «Автоподбор маршрута» во вкладке «Подключение».";
+
   useEffect(() => {
     setLastReport(null);
     setLastProbe(null);
@@ -559,7 +571,8 @@ export function AppsPage({
                   <button
                     type="button"
                     className="btn btn-success"
-                    disabled={busyAction !== null || !selectedApp.installed}
+                    disabled={busyAction !== null || !selectedApp.installed || !routeReady}
+                    title={!routeReady ? routeNotReadyReason : undefined}
                     onClick={() =>
                       void runSelectedAction("launch", async () => {
                         let preflightNote: string | null = null;
@@ -670,6 +683,12 @@ export function AppsPage({
                     {busyAction === "probe" ? "Проверка…" : "Маршрут: проверить"}
                   </button>
                 </div>
+
+                {!routeReady && (
+                  <div className="notice notice-warn" role="status" style={{ marginTop: 10 }}>
+                    {routeNotReadyReason}
+                  </div>
+                )}
 
                 <label className="checkbox-row">
                   <input

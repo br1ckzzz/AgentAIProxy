@@ -318,6 +318,9 @@ impl AppCoordinator {
                 flags.split_wintun_enabled = false;
                 flags.system_nrpt_enabled = false;
                 flags.winws_active = false;
+                flags.exit_ip = None;
+                flags.exit_country = None;
+                flags.last_latency_ms = None;
             }
             let updated = {
                 let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
@@ -347,6 +350,7 @@ impl AppCoordinator {
         match kind {
             SidecarKind::Xray => &self.sidecar_download_locks[0],
             SidecarKind::Wintun => &self.sidecar_download_locks[1],
+            SidecarKind::Wireproxy => &self.sidecar_download_locks[2],
         }
     }
 

@@ -414,6 +414,7 @@ export function ConnectionPage({
     const label = profile.kind_label.toLowerCase();
     let proto: EditorProtocol = "socks5";
     if (label.includes("vless")) proto = "vless";
+    else if (label.includes("amneziawg") || label.includes("wireguard")) proto = "amneziawg";
     else if (label.includes("vmess")) proto = "vmess";
     else if (label.includes("trojan")) proto = "trojan";
     else if (label.includes("shadowsocks") || label === "ss") proto = "ss";
@@ -458,7 +459,7 @@ export function ConnectionPage({
   const handleImportPaste = async () => {
     const uris = extractUrisFromPaste(pasteUri);
     if (uris.length === 0) {
-      onNotify("warn", "Вставьте ссылку профиля (vless://, vmess://, trojan://, ss://, socks5://, http://) или base64-подписку.");
+      onNotify("warn", "Вставьте ссылку профиля (vpn://, amneziawg://, vless://, vmess://, trojan://, ss://, socks5://, http://), WireGuard .conf или base64-подписку.");
       return;
     }
     setBusyKey("import");
@@ -534,12 +535,17 @@ export function ConnectionPage({
           enabled: true,
         });
       } else if (
+        editorProtocol === "amneziawg" ||
         editorProtocol === "vmess" ||
         editorProtocol === "trojan" ||
         editorProtocol === "ss"
       ) {
         if (!editingId && !rawXrayUri.trim()) {
-          setEditorError(`Вставьте полную ссылку ${editorProtocol}:// для сохранения профиля.`);
+          setEditorError(
+            editorProtocol === "amneziawg"
+              ? "Вставьте ссылку vpn://, amneziawg:// или конфиг [Interface]/[Peer]."
+              : `Вставьте полную ссылку ${editorProtocol}:// для сохранения профиля.`,
+          );
           setBusyKey(null);
           return;
         }
@@ -713,9 +719,13 @@ export function ConnectionPage({
   };
 
   const XRAY_KIND_LABELS = new Set(["vless", "vmess", "trojan", "ss", "shadowsocks"]);
+  const AWG_KIND_LABELS = new Set(["amneziawg", "wireguard"]);
   const xraySidecar = state.sidecars.find((s) => s.kind === "xray");
   const xrayReady = Boolean(xraySidecar?.installed && xraySidecar?.verified);
   const hasXrayProfile = profiles.some((p) => XRAY_KIND_LABELS.has(p.kind_label.toLowerCase()));
+  const wireproxySidecar = state.sidecars.find((s) => s.kind === "wireproxy");
+  const wireproxyReady = Boolean(wireproxySidecar?.installed && wireproxySidecar?.verified);
+  const hasAwgProfile = profiles.some((p) => AWG_KIND_LABELS.has(p.kind_label.toLowerCase()));
 
   const prepSummaryParts: string[] = [];
   if (lastActionResult?.launch_prep) {
@@ -826,14 +836,14 @@ export function ConnectionPage({
 
         <div className="field">
           <label htmlFor="quick-uri-paste">
-            Быстрый импорт URI или base64-подписки (vless://, vmess://, trojan://, ss://, socks5://, http://)
+            Быстрый импорт URI, .conf или base64-подписки (vpn://, amneziawg://, vless://, vmess://, trojan://, ss://, socks5://)
           </label>
           <div className="input-with-btn">
             <input
               id="quick-uri-paste"
               type={showPasteSecret ? "text" : "password"}
               className="input mono"
-              placeholder="Вставьте vless://... или base64-подписку"
+              placeholder="Вставьте vpn://..., vless://..., [Interface]... или base64-подписку"
               value={pasteUri}
               onChange={(e) => setPasteUri(e.target.value)}
             />
@@ -939,11 +949,31 @@ export function ConnectionPage({
           </div>
         )}
 
+        {hasAwgProfile && !wireproxyReady && (
+          <div className="inline-alert warn toolbar">
+            <span>
+              Для запуска AmneziaWG / WireGuard нужен{" "}
+              <span className="mono">wireproxy.exe</span>: при нажатии «Активировать» он загрузится
+              и проверится по SHA-256 автоматически, либо скачайте его заранее.
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={busyKey !== null}
+              onClick={() => void handleDownloadSidecar("wireproxy")}
+            >
+              {busyKey === "sidecar_wireproxy" ? "Загрузка wireproxy.exe…" : "Скачать wireproxy.exe"}
+            </button>
+          </div>
+        )}
+
         <div className="profile-grid">
           {profiles.map((p) => {
             const isBuiltin =
               p.id === "public-pool" || p.id === "smart-dns-only" || p.id === "direct";
-            const isXrayKind = XRAY_KIND_LABELS.has(p.kind_label.toLowerCase());
+            const kindLower = p.kind_label.toLowerCase();
+            const isXrayKind = XRAY_KIND_LABELS.has(kindLower);
+            const isAwgKind = AWG_KIND_LABELS.has(kindLower);
             return (
               <div key={p.id} className={`profile-card${p.active ? " active" : ""}`}>
                 <div className="toolbar">
@@ -1003,7 +1033,9 @@ export function ConnectionPage({
                       : busyKey === `act_${p.id}`
                         ? isXrayKind && !xrayReady
                           ? "Загрузка Xray…"
-                          : "Проверка…"
+                          : isAwgKind && !wireproxyReady
+                            ? "Загрузка wireproxy…"
+                            : "Проверка…"
                         : "Активировать"}
                   </button>
                   {!isBuiltin && (

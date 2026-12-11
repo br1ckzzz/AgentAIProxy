@@ -10,6 +10,7 @@ use agent_ai_proxy_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::amnezia::{ImportedAmneziaPayload, parse_amnezia_or_wireguard};
 use crate::bridge::{AsyncDomainLookup, LocalProxyBridge};
 use crate::finder::{
     TunnelCache, TunnelFinder, VerifiedTunnel, default_public_proxy_sources,
@@ -53,6 +54,7 @@ pub struct AutoRouteRequest {
     pub cache_max_age_secs: i64,
     pub probe_timeout: Duration,
     pub xray_bin: Option<PathBuf>,
+    pub wireproxy_bin: Option<PathBuf>,
     pub allow_unpinned_xray: bool,
     pub secrets: Option<Arc<SecretStore>>,
     pub routing: Arc<RwLock<RoutingConfig>>,
@@ -116,6 +118,7 @@ pub struct AutoRouteResult {
 enum CandidateUpstream {
     Ready(UpstreamTarget),
     LazyXray { raw_uri_secret_ref: String },
+    LazyAmneziaWg { raw_config_secret_ref: String },
 }
 
 struct PlannedCandidate {
@@ -561,6 +564,70 @@ where
                 }
             }
         }
+        CandidateUpstream::LazyAmneziaWg {
+            raw_config_secret_ref,
+        } => {
+            let secrets = req.secrets.clone();
+            let wireproxy_bin = req.wireproxy_bin.clone();
+            let allow_unpinned = req.allow_unpinned_xray;
+
+            let started =
+                tokio::task::spawn_blocking(move || -> Result<(UpstreamTarget, XraySupervisor)> {
+                    let store = secrets.as_deref().ok_or_else(|| {
+                        NetError::AutoRouteFailed(
+                            "SecretStore required for AmneziaWG profile".to_string(),
+                        )
+                    })?;
+                    let raw_cfg = store.get(&raw_config_secret_ref)?.ok_or_else(|| {
+                        NetError::AutoRouteFailed("missing AmneziaWG config secret".to_string())
+                    })?;
+                    let ImportedAmneziaPayload::AmneziaWg(parsed) =
+                        parse_amnezia_or_wireguard(&raw_cfg)?
+                    else {
+                        return Err(NetError::InvalidTarget(
+                            "expected WireGuard/AmneziaWG config in secret".to_string(),
+                        ));
+                    };
+                    let bin = wireproxy_bin.as_deref().ok_or_else(|| {
+                        NetError::Xray(
+                            "wireproxy binary path not configured for AmneziaWG profile".into(),
+                        )
+                    })?;
+                    let supervisor = XraySupervisor::start_wireproxy(
+                        bin,
+                        |port| parsed.to_wireproxy_ini(port),
+                        allow_unpinned,
+                        None,
+                    )?;
+                    let socks_port = supervisor.socks_port();
+                    Ok((UpstreamTarget::Xray { socks_port }, supervisor))
+                })
+                .await;
+
+            match started {
+                Ok(Ok((u, sup))) => (u, Some(sup)),
+                Ok(Err(err)) => {
+                    attempts.push(AutoRouteAttempt {
+                        tier,
+                        candidate_label: label,
+                        ok: false,
+                        rolled_back: false,
+                        detail: err.to_string(),
+                    });
+                    return None;
+                }
+                Err(join_err) => {
+                    attempts.push(AutoRouteAttempt {
+                        tier,
+                        candidate_label: label,
+                        ok: false,
+                        rolled_back: false,
+                        detail: format!("AmneziaWG startup task failed: {join_err}"),
+                    });
+                    return None;
+                }
+            }
+        }
     };
 
     let candidate_probe = probe_fn(
@@ -735,7 +802,10 @@ fn push_private_profiles(
                 && !seen_profile_ids.contains(&p.id)
                 && matches!(
                     p.kind,
-                    ProfileKind::Http { .. } | ProfileKind::Socks { .. } | ProfileKind::Xray { .. }
+                    ProfileKind::Http { .. }
+                        | ProfileKind::Socks { .. }
+                        | ProfileKind::Xray { .. }
+                        | ProfileKind::AmneziaWg { .. }
                 )
         })
         .collect();
@@ -971,6 +1041,28 @@ fn resolve_profile_candidate(
                 remote_endpoint: endpoint,
                 upstream: CandidateUpstream::LazyXray {
                     raw_uri_secret_ref: raw_uri_secret_ref.clone(),
+                },
+                dpi: DpiStrategy::Off,
+                tunnel: None,
+            })
+        }
+        ProfileKind::AmneziaWg {
+            raw_config_secret_ref,
+            summary,
+        } => {
+            let endpoint = if summary.host.trim().is_empty() || summary.port == 0 {
+                None
+            } else {
+                Some((summary.host.clone(), summary.port))
+            };
+            Ok(PlannedCandidate {
+                tier,
+                profile_id: Some(profile.id.clone()),
+                label: profile.name.clone(),
+                target_label: format!("awg://{}:{}", summary.host, summary.port),
+                remote_endpoint: endpoint,
+                upstream: CandidateUpstream::LazyAmneziaWg {
+                    raw_config_secret_ref: raw_config_secret_ref.clone(),
                 },
                 dpi: DpiStrategy::Off,
                 tunnel: None,

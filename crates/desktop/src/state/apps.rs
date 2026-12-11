@@ -273,6 +273,11 @@ impl AppCoordinator {
     }
 
     pub async fn launch_app(&self, app_id: &str) -> Result<u32> {
+        if !self.is_route_ready() {
+            return Err(DesktopError::InvalidInput(
+                "Не выбран рабочий маршрут. Выберите прокси/VPN-профиль или выполните автоподбор во вкладке «Подключение».".to_string(),
+            ));
+        }
         let app = self.resolve_app_entry(app_id).await?;
         let port = self.bridge.bound_port();
         let app_name = app.display_name.clone();

@@ -250,6 +250,16 @@ pub async fn remove_owned_nrpt() -> Result<()> {
     Ok(())
 }
 
+/// Removes `AgentAIProxy`-owned NRPT rules and flushes the Windows DNS cache in one call.
+pub async fn remove_owned_nrpt_and_flush() -> Result<()> {
+    let script = format!(
+        "{}\nipconfig /flushdns | Out-Null",
+        build_remove_owned_nrpt_script()
+    );
+    run_powershell(&script).await?;
+    Ok(())
+}
+
 /// Applies static IPv4/IPv6 DNS servers to a single validated network adapter.
 pub async fn apply_manual_adapter_dns(
     adapter_name: &str,
@@ -278,29 +288,6 @@ pub async fn apply_manual_adapter_dns(
     Ok(())
 }
 
-/// Builds the PowerShell script to restore DNS servers on one snapshot adapter without masking errors.
-pub(crate) fn build_restore_adapter_dns_script(
-    exists_check: &str,
-    target_arg: &str,
-    valid_ips: &[String],
-) -> String {
-    let set_stmt = if valid_ips.is_empty() {
-        format!("Set-DnsClientServerAddress {target_arg} -ResetServerAddresses")
-    } else {
-        format!(
-            "Set-DnsClientServerAddress {target_arg} -ServerAddresses @({})",
-            valid_ips.join(", ")
-        )
-    };
-    format!(
-        "$ErrorActionPreference = 'Stop'\n\
-         $adapter = {exists_check} -ErrorAction SilentlyContinue\n\
-         if ($null -ne $adapter) {{\n\
-             {set_stmt}\n\
-         }}"
-    )
-}
-
 /// Builds the PowerShell script that resets adapter DNS settings to DHCP across IP-enabled adapters.
 pub(crate) fn build_full_reset_dns_script() -> String {
     r#"$ErrorActionPreference = 'Stop'
@@ -322,11 +309,20 @@ if ($errs.Count -gt 0) {
     .to_string()
 }
 
-/// Restores adapter DNS settings and removes AgentAIProxy NRPT rules from a saved snapshot.
-pub async fn restore_from_snapshot(snapshot: &NrptSnapshot) -> Result<()> {
-    remove_owned_nrpt().await?;
+/// Builds a single PowerShell script that removes owned NRPT rules, restores adapter DNS from
+/// `snapshot`, flushes the DNS cache once, and fails loudly if any adapter restore fails.
+pub(crate) fn build_restore_from_snapshot_script(snapshot: &NrptSnapshot) -> String {
+    let mut script = String::from(
+        "$ErrorActionPreference = 'Stop'\n\
+         $errs = @()\n",
+    );
+    script.push_str(&format!(
+        "$rules = @(Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{NRPT_COMMENT_OWNER}' }})\n\
+         foreach ($rule in $rules) {{\n\
+             Remove-DnsClientNrptRule -Name $rule.Name -Force\n\
+         }}\n"
+    ));
 
-    let mut errors = Vec::new();
     for adapter in &snapshot.adapters {
         let mut valid_ips = Vec::new();
         for s in adapter
@@ -355,31 +351,50 @@ pub async fn restore_from_snapshot(snapshot: &NrptSnapshot) -> Result<()> {
             )
         };
 
-        let script = build_restore_adapter_dns_script(&exists_check, &target_arg, &valid_ips);
-        if let Err(err) = run_powershell(&script).await {
-            errors.push(format!("{}: {err}", adapter.interface_alias));
-        }
+        let set_stmt = if valid_ips.is_empty() {
+            format!("Set-DnsClientServerAddress {target_arg} -ResetServerAddresses")
+        } else {
+            format!(
+                "Set-DnsClientServerAddress {target_arg} -ServerAddresses @({})",
+                valid_ips.join(", ")
+            )
+        };
+        let label = escape_ps_single_quoted(&adapter.interface_alias);
+        script.push_str(&format!(
+            "try {{\n\
+                 $adapter = {exists_check} -ErrorAction SilentlyContinue\n\
+                 if ($null -ne $adapter) {{\n\
+                     {set_stmt}\n\
+                 }}\n\
+             }} catch {{\n\
+                 $errs += '{label}: ' + $_.Exception.Message\n\
+             }}\n"
+        ));
     }
 
-    if let Err(err) =
-        run_powershell("$ErrorActionPreference = 'Stop'\nipconfig /flushdns | Out-Null").await
-    {
-        errors.push(format!("flushdns: {err}"));
-    }
+    script.push_str(
+        "ipconfig /flushdns | Out-Null\n\
+         if ($errs.Count -gt 0) {\n\
+             throw ('DNS snapshot restore reported errors: ' + ($errs -join '; '))\n\
+         }",
+    );
+    script
+}
 
-    if !errors.is_empty() {
-        return Err(DnsError::WindowsDns(format!(
-            "DNS snapshot restore reported errors: {}",
-            errors.join("; ")
-        )));
-    }
+/// Restores adapter DNS settings and removes AgentAIProxy NRPT rules from a saved snapshot in one pass.
+pub async fn restore_from_snapshot(snapshot: &NrptSnapshot) -> Result<()> {
+    let script = build_restore_from_snapshot_script(snapshot);
+    run_powershell(&script).await?;
     Ok(())
 }
 
 /// Removes all AgentAIProxy NRPT rules, resets all active network adapters to DHCP DNS, and flushes cache.
 pub async fn full_reset_dns_and_nrpt() -> Result<()> {
-    remove_owned_nrpt().await?;
-    let script = build_full_reset_dns_script();
+    let script = format!(
+        "{}\n{}",
+        build_remove_owned_nrpt_script(),
+        build_full_reset_dns_script()
+    );
     run_powershell(&script).await?;
     Ok(())
 }
@@ -472,8 +487,8 @@ fn unix_millis_u64() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_full_reset_dns_script, build_remove_owned_nrpt_script,
-        build_restore_adapter_dns_script,
+        AdapterDnsBackup, NrptSnapshot, build_full_reset_dns_script,
+        build_remove_owned_nrpt_script, build_restore_from_snapshot_script,
     };
 
     #[test]
@@ -482,20 +497,38 @@ mod tests {
         assert!(nrpt.contains("$ErrorActionPreference = 'Stop'"));
         assert!(!nrpt.contains("SilentlyContinue"));
 
-        let restore = build_restore_adapter_dns_script(
-            "Get-NetAdapter -InterfaceIndex 12",
-            "-InterfaceIndex 12",
-            &["'1.1.1.1'".to_string()],
-        );
-        assert!(restore.contains("$ErrorActionPreference = 'Stop'"));
-        assert!(restore.contains(
-            "Set-DnsClientServerAddress -InterfaceIndex 12 -ServerAddresses @('1.1.1.1')"
-        ));
-        assert!(!restore.contains("Set-DnsClientServerAddress -InterfaceIndex 12 -ServerAddresses @('1.1.1.1') -ErrorAction SilentlyContinue"));
-
         let full = build_full_reset_dns_script();
         assert!(full.contains("$ErrorActionPreference = 'Stop'"));
         assert!(full.contains("-ErrorAction Stop"));
         assert!(full.contains("throw ("));
+
+        let batched = build_restore_from_snapshot_script(&NrptSnapshot {
+            id: "snap-1".to_string(),
+            created_at_unix_ms: 0,
+            reg_backup_path: None,
+            adapters: vec![
+                AdapterDnsBackup {
+                    interface_alias: "Ethernet".to_string(),
+                    interface_index: 12,
+                    ipv4_servers: vec!["1.1.1.1".to_string()],
+                    ipv6_servers: vec![],
+                },
+                AdapterDnsBackup {
+                    interface_alias: "Wi-Fi".to_string(),
+                    interface_index: 7,
+                    ipv4_servers: vec![],
+                    ipv6_servers: vec![],
+                },
+            ],
+        });
+        assert!(batched.contains("Remove-DnsClientNrptRule"));
+        assert!(batched.contains(
+            "Set-DnsClientServerAddress -InterfaceIndex 12 -ServerAddresses @('1.1.1.1')"
+        ));
+        assert!(
+            batched.contains("Set-DnsClientServerAddress -InterfaceIndex 7 -ResetServerAddresses")
+        );
+        assert!(batched.contains("ipconfig /flushdns"));
+        assert!(batched.contains("DNS snapshot restore reported errors:"));
     }
 }

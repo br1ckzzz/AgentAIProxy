@@ -447,10 +447,13 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
         }
         HelperRequest::RestoreDns => {
             let wintun_stopped = state.stop_wintun_if_running().await?;
-            if let Some(snap) = state.dns_snapshot.take() {
+            let snap = state.dns_snapshot.take();
+            if state.manual_dns_active
+                && let Some(snap) = snap
+            {
                 windows_dns::restore_from_snapshot(&snap).await?;
             } else {
-                windows_dns::remove_owned_nrpt().await?;
+                windows_dns::remove_owned_nrpt_and_flush().await?;
             }
             state.nrpt_active = false;
             state.manual_dns_active = false;
@@ -616,10 +619,13 @@ async fn teardown_locked(state: &mut HelperState) {
     state.dns_router = None;
     state.fake_ip.clear();
 
-    if let Some(snap) = state.dns_snapshot.take() {
+    let snap = state.dns_snapshot.take();
+    if state.manual_dns_active
+        && let Some(snap) = snap
+    {
         let _ = windows_dns::restore_from_snapshot(&snap).await;
     } else if state.nrpt_active {
-        let _ = windows_dns::remove_owned_nrpt().await;
+        let _ = windows_dns::remove_owned_nrpt_and_flush().await;
     }
     state.nrpt_active = false;
     state.manual_dns_active = false;

@@ -1200,3 +1200,65 @@ async fn shutdown_resets_pac_proxy_env_wintun_and_nrpt_flags() {
     .await
     .expect("test timed out");
 }
+
+#[tokio::test]
+async fn launch_app_requires_ready_route() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        let initial = coord.route_state_snapshot();
+        assert!(!initial.route_ready);
+
+        let blocked = coord
+            .launch_app("nonexistent-app")
+            .await
+            .expect_err("launch_app must reject when no route is selected/verified");
+        assert!(blocked.to_string().contains("маршрут"));
+
+        let socks_id = coord
+            .import_uri("socks5://127.0.0.1:10899#ReadyRouteTest")
+            .await
+            .unwrap();
+        let ready = coord.activate_profile(&socks_id).await.unwrap();
+        assert!(ready.route_ready);
+
+        let paused = coord.set_bridge_connected(false).await.unwrap();
+        assert!(!paused.route_ready);
+        let blocked_paused = coord
+            .launch_app("nonexistent-app")
+            .await
+            .expect_err("launch_app must reject while bridge is paused");
+        assert!(blocked_paused.to_string().contains("маршрут"));
+
+        let resumed = coord.set_bridge_connected(true).await.unwrap();
+        assert!(resumed.route_ready);
+        let not_found_after_ready = coord
+            .launch_app("nonexistent-app")
+            .await
+            .expect_err("once route is ready, app resolution proceeds and fails on unknown id");
+        assert!(!not_found_after_ready.to_string().contains("маршрут"));
+
+        // Importing AmneziaWG URI & INI stores normalized config encrypted via DPAPI (never plaintext in config)
+        let awg_id = coord
+            .import_uri("amneziawg://superSecretWgPrivKey%3D@awg.example.net:51820?publicKey=pubKey999%3D&address=10.8.1.5/32&jc=4&s1=15&s2=25&h1=111&h2=222&h3=333&h4=444#FriendAWG")
+            .await
+            .unwrap();
+        let profiles = coord.list_profiles();
+        let awg_view = profiles.iter().find(|p| p.id == awg_id).unwrap();
+        assert_eq!(awg_view.kind_label, "amneziawg");
+        assert_eq!(awg_view.host.as_deref(), Some("awg.example.net"));
+        assert_eq!(awg_view.port, Some(51820));
+        assert!(awg_view.has_secret);
+
+        let cfg_raw =
+            std::fs::read_to_string(tmp.path().join("config").join("config.v1.json")).unwrap();
+        assert!(!cfg_raw.contains("superSecretWgPrivKey"));
+
+        coord.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
