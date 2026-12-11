@@ -404,7 +404,21 @@ impl AppCoordinator {
     ) -> Result<ServiceProbeResult> {
         let blocked = self.snapshot_config().blocked_countries;
         let port = self.bridge.bound_port();
-        Ok(run_service_diagnostics(port, service, &blocked).await)
+        let probe = run_service_diagnostics(port, service, &blocked).await;
+        {
+            let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            if probe.ok {
+                flags.exit_ip = probe.exit_ip.clone();
+                flags.exit_country = probe.exit_country.clone();
+                flags.last_latency_ms = Some(probe.latency_ms);
+            } else {
+                flags.exit_ip = None;
+                flags.exit_country = None;
+                flags.last_latency_ms = None;
+            }
+        }
+        self.emit_route_state();
+        Ok(probe)
     }
 
     pub async fn run_client_audit_cmd(&self) -> Result<Vec<ClientAuditItem>> {

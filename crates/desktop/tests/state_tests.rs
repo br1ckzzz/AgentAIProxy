@@ -1222,8 +1222,27 @@ async fn launch_app_requires_ready_route() {
             .import_uri("socks5://127.0.0.1:10899#ReadyRouteTest")
             .await
             .unwrap();
-        let ready = coord.activate_profile(&socks_id).await.unwrap();
-        assert!(ready.route_ready);
+        let unverified = coord.activate_profile(&socks_id).await.unwrap();
+        assert!(
+            !unverified.route_ready,
+            "unverified profile with gray status must keep launch blocked"
+        );
+        let blocked_unverified = coord
+            .launch_app("nonexistent-app")
+            .await
+            .expect_err("launch_app must reject unverified profile");
+        assert!(blocked_unverified.to_string().contains("маршрут"));
+
+        let verified_res = coord
+            .activate_and_verify_profile(
+                "direct",
+                agent_ai_proxy_core::AiService::Antigravity,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(verified_res.probe.ok);
+        assert!(verified_res.route.route_ready);
 
         let paused = coord.set_bridge_connected(false).await.unwrap();
         assert!(!paused.route_ready);

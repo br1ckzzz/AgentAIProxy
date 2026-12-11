@@ -293,6 +293,36 @@ describe("AppsPage component", () => {
     }) as HTMLButtonElement;
     expect(launchBtn.disabled).toBe(true);
     expect(screen.getByText(/Маршрут не выбран/i)).toBeTruthy();
+
+    cleanup();
+    render(
+      <AppsPage
+        route={{
+          ...BASE_STATE.route,
+          active_profile_id: "public-pool",
+          exit_ip: null,
+          last_latency_ms: null,
+          route_ready: undefined,
+        }}
+        blockUpdaters={false}
+        apps={[agApp]}
+        scanningApps={false}
+        selectedService="antigravity"
+        onSelectService={vi.fn()}
+        autoRouting={false}
+        autoRouteProgress={null}
+        onRunAutoRoute={vi.fn()}
+        onTogglePublicPool={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onScanApps={vi.fn().mockResolvedValue(undefined)}
+        onRefreshState={vi.fn().mockResolvedValue(undefined)}
+        onNotify={vi.fn()}
+      />,
+    );
+    expect(
+      (screen.getByRole("button", { name: "Запустить через прокси" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
   });
 });
 

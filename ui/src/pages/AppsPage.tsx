@@ -167,7 +167,8 @@ export function AppsPage({
     route.route_ready ??
     (!(route.bridge_paused ?? false) &&
       !(route.kill_switch_tripped ?? false) &&
-      Boolean(route.active_profile_id));
+      Boolean(route.active_profile_id) &&
+      Boolean(route.exit_ip || route.last_latency_ms !== null));
 
   const routeNotReadyReason = route.kill_switch_tripped
     ? "Kill Switch заблокировал трафик — выберите рабочий маршрут или отключите Kill Switch."

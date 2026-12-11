@@ -571,7 +571,10 @@ textarea:focus-visible,
 }
 
 .btn:disabled {
-  opacity: 0.52;
+  background: var(--bg-soft);
+  border-color: var(--border);
+  color: var(--muted);
+  opacity: 0.55;
   cursor: not-allowed;
 }
 

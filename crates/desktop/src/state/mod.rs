@@ -581,10 +581,12 @@ impl AppCoordinator {
         let Some(active_id) = flags.effective_active_profile_id.as_deref() else {
             return false;
         };
+        if flags.last_latency_ms.is_none() && flags.exit_ip.is_none() {
+            return false;
+        }
         match self.bridge.current_upstream() {
             UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. } => {
                 active_id != "public-pool"
-                    && (flags.last_latency_ms.is_some() || flags.exit_ip.is_some())
             }
             UpstreamTarget::Http { .. }
             | UpstreamTarget::Https { .. }
