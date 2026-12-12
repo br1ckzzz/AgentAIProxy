@@ -1549,3 +1549,156 @@ fn setup_app_creates_verifies_and_rolls_back_launcher_shortcut_for_msix_app() {
 
 #[allow(dead_code)]
 fn _unused(_p: PathBuf) {}
+
+#[test]
+fn windows_pac_update_user_path_at_preserves_expand_sz_and_handles_types() {
+    struct RegCleanup(String);
+    impl Drop for RegCleanup {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("reg")
+                .args(["delete", &format!(r"HKCU\{}", self.0), "/f"])
+                .output();
+        }
+    }
+
+    let subkey = format!(r"Software\AgentAIProxy\TestPath_{}", std::process::id());
+    let _cleanup = RegCleanup(subkey.clone());
+    let _ = std::process::Command::new("reg")
+        .args(["delete", &format!(r"HKCU\{subkey}"), "/f"])
+        .output();
+
+    let shims_dir = PathBuf::from(r"C:\Users\dev\AppData\Local\AgentAIProxy\shims");
+
+    // Removing when subkey does not exist is a no-op and does not create key
+    assert!(!windows_pac::update_user_path_at(&subkey, &shims_dir, false, false).unwrap());
+
+    // Preseed REG_EXPAND_SZ with %SystemRoot%\System32 and verify prepend preserves REG_EXPAND_SZ and placeholder
+    let seed = std::process::Command::new("reg")
+        .args([
+            "add",
+            &format!(r"HKCU\{subkey}"),
+            "/v",
+            "Path",
+            "/t",
+            "REG_EXPAND_SZ",
+            "/d",
+            r"%SystemRoot%\System32",
+            "/f",
+        ])
+        .output()
+        .unwrap();
+    assert!(seed.status.success());
+
+    assert!(windows_pac::update_user_path_at(&subkey, &shims_dir, true, false).unwrap());
+    assert!(
+        !windows_pac::update_user_path_at(&subkey, &shims_dir, true, false).unwrap(),
+        "second prepend must be idempotent"
+    );
+
+    let queried = std::process::Command::new("reg")
+        .args(["query", &format!(r"HKCU\{subkey}"), "/v", "Path"])
+        .output()
+        .unwrap();
+    assert!(queried.status.success());
+    let out = String::from_utf8_lossy(&queried.stdout);
+    assert!(out.contains("REG_EXPAND_SZ"), "got: {out}");
+    assert!(out.contains(r"%SystemRoot%\System32"), "got: {out}");
+    assert!(out.contains("AgentAIProxy"), "got: {out}");
+
+    assert!(windows_pac::update_user_path_at(&subkey, &shims_dir, false, false).unwrap());
+
+    // Unexpected REG_DWORD must fail instead of clobbering data
+    let seed_dword = std::process::Command::new("reg")
+        .args([
+            "add",
+            &format!(r"HKCU\{subkey}"),
+            "/v",
+            "Path",
+            "/t",
+            "REG_DWORD",
+            "/d",
+            "1",
+            "/f",
+        ])
+        .output()
+        .unwrap();
+    assert!(seed_dword.status.success());
+    assert!(windows_pac::update_user_path_at(&subkey, &shims_dir, true, false).is_err());
+}
+
+#[test]
+fn recovery_discovers_orphaned_app_backups_and_scanner_detects_new_clients() {
+    let tmp = tempfile::tempdir().unwrap();
+    let appdata = tmp.path().join("appdata");
+    let local = tmp.path().join("local");
+    let pf = tmp.path().join("pf");
+    let pf86 = tmp.path().join("pf86");
+    let user = tmp.path().join("user");
+    let backup_dir = tmp.path().join("backups");
+
+    // 1. Orphaned manifest in backup_dir must be picked up by recover_internet dry_run even when app_entries is empty
+    let orphan_backup = backup_dir.join("orphan-deleted-custom");
+    std::fs::create_dir_all(&orphan_backup).unwrap();
+    std::fs::write(orphan_backup.join("manifest.json"), "{}").unwrap();
+    let report = recover_internet(RecoveryOptions {
+        dry_run: true,
+        gui_pid: None,
+        backup_dir: backup_dir.clone(),
+        app_entries: Vec::new(),
+    });
+    assert!(
+        report
+            .actions
+            .iter()
+            .any(|a| a.contains("orphan-deleted-custom")),
+        "expected orphaned backup recovery action, got: {:?}",
+        report.actions
+    );
+
+    // 2. Scanner finds Win32 ChatGPT Classic.exe, pnpm Codex CLI, and embedded Claude Code
+    let chatgpt_classic = local
+        .join("Programs")
+        .join("ChatGPT Classic")
+        .join("ChatGPT Classic.exe");
+    std::fs::create_dir_all(chatgpt_classic.parent().unwrap()).unwrap();
+    std::fs::write(&chatgpt_classic, b"exe").unwrap();
+
+    let pnpm_codex = local.join("pnpm").join("codex.cmd");
+    std::fs::create_dir_all(pnpm_codex.parent().unwrap()).unwrap();
+    std::fs::write(&pnpm_codex, b"@echo off").unwrap();
+
+    let embedded_claude = appdata
+        .join("Claude")
+        .join("claude-code")
+        .join("1.0.99")
+        .join("claude.exe");
+    std::fs::create_dir_all(embedded_claude.parent().unwrap()).unwrap();
+    std::fs::write(&embedded_claude, b"exe").unwrap();
+
+    let apps = scan_installed_apps_in(
+        &ScanRoots {
+            appdata: Some(appdata),
+            local_appdata: Some(local),
+            program_files: Some(pf),
+            program_files_x86: Some(pf86),
+            user_profile: Some(user),
+            path_dirs: Vec::new(),
+            backup_dir: Some(backup_dir),
+        },
+        &[],
+        false,
+    );
+
+    let codex_desktop = apps.iter().find(|a| a.id == "codex-desktop").unwrap();
+    assert_eq!(
+        codex_desktop.exe_path.as_deref(),
+        Some(chatgpt_classic.as_path())
+    );
+    let codex_cli = apps.iter().find(|a| a.id == "codex-cli").unwrap();
+    assert_eq!(codex_cli.exe_path.as_deref(), Some(pnpm_codex.as_path()));
+    let claude_code = apps.iter().find(|a| a.id == "claude-code").unwrap();
+    assert_eq!(
+        claude_code.exe_path.as_deref(),
+        Some(embedded_claude.as_path())
+    );
+}

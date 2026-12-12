@@ -25,7 +25,12 @@ import type {
   RouteStateSnapshot,
   ServiceProbeResult,
 } from "../types/backend";
-import { formatAppFamily, formatCountryBadge, formatLatency } from "../utils/uiHelpers";
+import {
+  formatAppFamily,
+  formatCountryBadge,
+  formatLatency,
+  formatProbeFailureKind,
+} from "../utils/uiHelpers";
 
 type AppFilter = "all" | "installed" | "configured";
 
@@ -41,6 +46,7 @@ interface AppsPageProps {
   togglingConnection?: boolean;
   onRunAutoRoute: () => void;
   onToggleConnection?: (connected: boolean) => void;
+  onTogglePin?: (pinned: boolean) => void;
   onTogglePublicPool: (enabled: boolean) => void;
   onOpenSettings: () => void;
   onScanApps: () => Promise<void>;
@@ -106,6 +112,7 @@ export function AppsPage({
   togglingConnection = false,
   onRunAutoRoute,
   onToggleConnection,
+  onTogglePin,
   onTogglePublicPool,
   onOpenSettings,
   onScanApps,
@@ -390,6 +397,7 @@ export function AppsPage({
         togglingConnection={togglingConnection}
         onRunAutoRoute={onRunAutoRoute}
         onToggleConnection={onToggleConnection}
+        onTogglePin={onTogglePin}
         onTogglePublicPool={onTogglePublicPool}
         onOpenSettings={onOpenSettings}
       />
@@ -531,7 +539,12 @@ export function AppsPage({
                       <button
                         type="button"
                         className="btn btn-danger btn-sm"
-                        disabled={busyAction !== null}
+                        disabled={busyAction !== null || selectedApp.configured}
+                        title={
+                          selectedApp.configured
+                            ? "Сначала нажмите «Отменить настройку», чтобы откатить ярлыки и конфиги"
+                            : undefined
+                        }
                         onClick={() =>
                           void runSelectedAction("remove", async () => {
                             await removeCustomApp(selectedApp.id);
@@ -861,11 +874,17 @@ export function AppsPage({
                     {lastProbe.failure && <div style={{ marginTop: 4 }}>{lastProbe.failure}</div>}
                     {lastProbe.details.length > 0 && (
                       <ul style={{ margin: "6px 0 0 18px", padding: 0 }}>
-                        {lastProbe.details.map((d) => (
-                          <li key={d.host} className="mono" style={{ fontSize: 12 }}>
-                            {d.ok ? "✓" : "✕"} {d.host}: {d.detail} ({formatLatency(d.latency_ms)})
-                          </li>
-                        ))}
+                        {lastProbe.details.map((d) => {
+                          const kindLabel = formatProbeFailureKind(d.failure_kind);
+                          return (
+                            <li key={d.host} className="mono" style={{ fontSize: 12 }}>
+                              {d.ok ? "✓" : "✕"} {d.host}
+                              {d.required === false ? " (опц.)" : ""}: {d.detail}
+                              {!d.ok && kindLabel ? ` [${kindLabel}]` : ""} (
+                              {formatLatency(d.latency_ms)})
+                            </li>
+                          );
+                        })}
                       </ul>
                     )}
                   </div>

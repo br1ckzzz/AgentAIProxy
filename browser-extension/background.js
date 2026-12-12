@@ -246,37 +246,91 @@ async function updateBadge(status, port, fullProxyMode) {
   await chrome.action.setTitle({ title: cfg.title });
 }
 
+async function applyChromeProxySettings(proxyValue) {
+  await chrome.proxy.settings.set({
+    value: proxyValue,
+    scope: "regular"
+  });
+  const proxyInfo = await chrome.proxy.settings.get({ incognito: false });
+  const levelOfControl = proxyInfo ? proxyInfo.levelOfControl : null;
+  if (levelOfControl && levelOfControl !== "controlled_by_this_extension") {
+    return { ok: false, levelOfControl, conflict: true };
+  }
+  return { ok: true, levelOfControl, conflict: false };
+}
+
+function makeStrictPac(pacScript, port, wantFull) {
+  const candidate = wantFull ? buildAllBrowserPac(port, true) : pacScript;
+  if (typeof candidate === "string" && candidate.includes("PROXY 127.0.0.1:")) {
+    return candidate.replace(/;\s*DIRECT/g, "");
+  }
+  return buildAllBrowserPac(port, true);
+}
+
 let applyQueue = Promise.resolve();
 let stateVersion = 0;
 
-function applyProxyState() {
-  const targetVersion = stateVersion;
-  const run = applyQueue.then(() => applyProxyStateInner(targetVersion));
+function enqueueProxyTask(mutator) {
+  const version = ++stateVersion;
+  const run = applyQueue.then(async () => {
+    if (typeof mutator === "function") {
+      await mutator();
+    }
+    return applyProxyStateInner(version);
+  });
   applyQueue = run.catch(() => {});
   return run;
 }
 
+function applyProxyState() {
+  return enqueueProxyTask(null);
+}
+
 async function applyPausedState(cfg) {
   await syncBridgeFullMode(cfg.bridgePort, false);
-  await chrome.proxy.settings.set({
-    value: { mode: "direct" },
-    scope: "regular"
-  });
+  const stored = await chrome.storage.local.get({ killSwitchMode: false });
+  const killSwitchMode = Boolean(stored.killSwitchMode);
+  let status = "disabled";
+  let error = null;
+  let levelOfControl = null;
+
+  try {
+    const proxyVal = killSwitchMode
+      ? {
+          mode: "pac_script",
+          pacScript: { data: toAsciiPacScript(makeStrictPac(cfg.pacScript, cfg.bridgePort, false)) }
+        }
+      : { mode: "direct" };
+    const res = await applyChromeProxySettings(proxyVal);
+    levelOfControl = res.levelOfControl;
+    if (res.conflict) {
+      status = "proxy_conflict";
+      error = "Прокси перехвачен другим расширением или политикой";
+    } else if (killSwitchMode) {
+      status = "kill_switch_blocked";
+      error = "Kill Switch активен — ИИ-запросы блокируются без утечки IP";
+    }
+  } catch (err) {
+    error = err && err.message ? err.message : String(err);
+  }
+
   const nextState = {
     enabled: false,
     fullProxyMode: false,
-    status: "disabled",
+    proxyAllForeign: false,
+    killSwitchMode,
+    status,
     bridgePort: cfg.bridgePort,
     bridgeReachable: null,
     latencyMs: null,
     lastCheckedAt: Date.now(),
     proxyRuleCount: 0,
     pacSource: "none",
-    levelOfControl: "controlled_by_this_extension",
-    error: null,
+    levelOfControl,
+    error,
     activePacRules: { direct: [], updater: [], proxy: [] }
   };
-  await updateBadge("disabled", cfg.bridgePort, false);
+  await updateBadge(status, cfg.bridgePort, false);
   await chrome.storage.local.set(nextState);
   return nextState;
 }
@@ -286,7 +340,8 @@ async function applyProxyStateInner(expectedVersion) {
   const stored = await chrome.storage.local.get({
     enabled: true,
     fullProxyMode: false,
-    killSwitchMode: false
+    killSwitchMode: false,
+    proxyAllForeign: false
   });
 
   if (!stored.enabled) {
@@ -294,123 +349,201 @@ async function applyProxyStateInner(expectedVersion) {
   }
 
   await updateBadge("checking", cfg.bridgePort, false);
-  const probe = await probeBridge(cfg.bridgePort);
+  let nextState;
+  try {
+    const wantFull = Boolean(stored.fullProxyMode);
+    let probe = await probeBridge(cfg.bridgePort);
+    const resolvedPort = probe.port || cfg.bridgePort;
 
-  const latest = await chrome.storage.local.get({
-    enabled: true,
-    fullProxyMode: false,
-    killSwitchMode: false
-  });
-  if (!latest.enabled) {
-    return applyPausedState(cfg);
-  }
-  if (stateVersion !== expectedVersion) {
-    return latest;
-  }
-
-  const effectivePac = probe.pacText || cfg.pacScript;
-  const pacSource = probe.pacText ? "live" : "bundled";
-  const activePacRules = {
-    direct: extractPacRuleArray(effectivePac, "_DIRECT_RULES"),
-    updater: extractPacRuleArray(effectivePac, "_UPDATER_RULES"),
-    proxy: extractPacRuleArray(effectivePac, "_PROXY_RULES")
-  };
-  const proxyRuleCount = activePacRules.proxy.length + activePacRules.updater.length;
-  const wantFull = Boolean(latest.fullProxyMode);
-  const resolvedPort = probe.port || cfg.bridgePort;
-
-  let status;
-  let error = probe.error;
-  let levelOfControl = null;
-  let killSwitchMode = Boolean(latest.killSwitchMode);
-
-  if (probe.reachable) {
-    const [synced, bridgeMode] = await Promise.all([
-      syncBridgeFullMode(resolvedPort, wantFull),
-      fetchBridgeMode(resolvedPort)
-    ]);
-    if (bridgeMode && typeof bridgeMode.kill_switch === "boolean") {
-      killSwitchMode = bridgeMode.kill_switch;
+    if (stateVersion !== expectedVersion) {
+      return await chrome.storage.local.get(null);
     }
-    const basePac = wantFull ? buildAllBrowserPac(resolvedPort, killSwitchMode) : effectivePac;
-    const pacToApply = killSwitchMode ? basePac.replace(/;\s*DIRECT/g, "") : basePac;
-    try {
-      await chrome.proxy.settings.set({
-        value: {
-          mode: "pac_script",
-          pacScript: { data: toAsciiPacScript(pacToApply) }
-        },
-        scope: "regular"
-      });
-      const proxyInfo = await chrome.proxy.settings.get({ incognito: false });
-      levelOfControl = proxyInfo ? proxyInfo.levelOfControl : null;
-      if (levelOfControl && levelOfControl !== "controlled_by_this_extension") {
-        status = "proxy_conflict";
-        error = "Прокси перехвачен другим расширением или политикой";
-      } else if (killSwitchMode && bridgeMode && bridgeMode.tripped) {
-        status = "kill_switch_blocked";
-        error = "Kill Switch сработал: связь с обходом потеряна";
-      } else {
-        status = "pac_active";
-        error =
-          wantFull && !synced
-            ? "Перезапустите обновлённый AgentAIProxy, чтобы мост пропускал все домены"
-            : null;
+
+    let synced = true;
+    let bridgeMode = null;
+    if (probe.reachable) {
+      [synced, bridgeMode] = await Promise.all([
+        syncBridgeFullMode(resolvedPort, wantFull),
+        fetchBridgeMode(resolvedPort)
+      ]);
+      // Re-fetch live /proxy.pac AFTER syncing full mode so exiting full mode picks up
+      // selective AI rules immediately instead of applying stale all-browser PAC.
+      const refreshed = await probeSinglePort(resolvedPort);
+      if (refreshed.reachable && refreshed.pacText) {
+        probe = refreshed;
       }
-    } catch (setErr) {
-      status = "direct_fallback";
-      error = setErr && setErr.message ? setErr.message : String(setErr);
     }
-  } else if (killSwitchMode) {
-    const strictBase = wantFull ? buildAllBrowserPac(resolvedPort, true) : effectivePac;
-    const strictPac = strictBase.replace(/;\s*DIRECT/g, "");
-    await chrome.proxy.settings.set({
-      value: {
-        mode: "pac_script",
-        pacScript: { data: toAsciiPacScript(strictPac) }
-      },
-      scope: "regular"
-    });
-    status = "kill_switch_blocked";
-    error = "Мост недоступен — Kill Switch блокирует запросы без утечки IP";
-  } else {
-    await chrome.proxy.settings.set({
-      value: { mode: "direct" },
-      scope: "regular"
-    });
-    status = "direct_fallback";
+
+    if (stateVersion !== expectedVersion) {
+      return await chrome.storage.local.get(null);
+    }
+
+    const effectivePac = probe.pacText || cfg.pacScript;
+    const pacSource = probe.pacText ? "live" : "bundled";
+    const activePacRules = {
+      direct: extractPacRuleArray(effectivePac, "_DIRECT_RULES"),
+      updater: extractPacRuleArray(effectivePac, "_UPDATER_RULES"),
+      proxy: extractPacRuleArray(effectivePac, "_PROXY_RULES")
+    };
+    const proxyRuleCount = activePacRules.proxy.length + activePacRules.updater.length;
+
+    let status = "direct_fallback";
+    let error = probe.error;
+    let levelOfControl = null;
+    let killSwitchMode = Boolean(stored.killSwitchMode);
+    let proxyAllForeign = Boolean(stored.proxyAllForeign);
+
+    if (probe.reachable) {
+      if (bridgeMode && typeof bridgeMode.kill_switch === "boolean") {
+        killSwitchMode = bridgeMode.kill_switch;
+      }
+      if (bridgeMode && typeof bridgeMode.proxy_all_foreign === "boolean") {
+        proxyAllForeign = bridgeMode.proxy_all_foreign;
+      }
+
+      if (bridgeMode && bridgeMode.paused && !killSwitchMode) {
+        try {
+          const res = await applyChromeProxySettings({ mode: "direct" });
+          levelOfControl = res.levelOfControl;
+          status = res.conflict ? "proxy_conflict" : "disabled";
+          error = res.conflict
+            ? "Прокси перехвачен другим расширением или политикой"
+            : "Мост в AgentAIProxy отключён (режим напрямую)";
+        } catch (setErr) {
+          status = "direct_fallback";
+          error = setErr && setErr.message ? setErr.message : String(setErr);
+        }
+      } else {
+        const basePac = wantFull
+          ? buildAllBrowserPac(resolvedPort, killSwitchMode)
+          : effectivePac;
+        const pacToApply = killSwitchMode
+          ? makeStrictPac(basePac, resolvedPort, wantFull)
+          : basePac;
+        try {
+          const res = await applyChromeProxySettings({
+            mode: "pac_script",
+            pacScript: { data: toAsciiPacScript(pacToApply) }
+          });
+          levelOfControl = res.levelOfControl;
+          if (res.conflict) {
+            status = "proxy_conflict";
+            error = "Прокси перехвачен другим расширением или политикой";
+          } else if (killSwitchMode && bridgeMode && (bridgeMode.tripped || bridgeMode.paused)) {
+            status = "kill_switch_blocked";
+            error = "Kill Switch сработал: связь с обходом потеряна";
+          } else if (bridgeMode && bridgeMode.upstream_ok === false && bridgeMode.upstream_kind === "direct") {
+            status = "pac_active";
+            error = "Мост отвечает, но активен Direct (выберите прокси/VPN в AgentAIProxy)";
+          } else if (wantFull && !synced) {
+            status = "pac_active";
+            error = "Перезапустите обновлённый AgentAIProxy, чтобы мост пропускал все домены";
+          } else if (!bridgeMode) {
+            status = "pac_active";
+            error = "Мост ответил, но статус транспорта (/extension-mode) не получен";
+          } else {
+            status = "pac_active";
+            error = null;
+          }
+        } catch (setErr) {
+          status = "direct_fallback";
+          error = setErr && setErr.message ? setErr.message : String(setErr);
+        }
+      }
+    } else if (killSwitchMode) {
+      const strictPac = makeStrictPac(effectivePac, resolvedPort, wantFull);
+      try {
+        const res = await applyChromeProxySettings({
+          mode: "pac_script",
+          pacScript: { data: toAsciiPacScript(strictPac) }
+        });
+        levelOfControl = res.levelOfControl;
+        if (res.conflict) {
+          status = "proxy_conflict";
+          error = "Прокси перехвачен другим расширением (Kill Switch не применён)";
+        } else {
+          status = "kill_switch_blocked";
+          error = "Мост недоступен — Kill Switch блокирует запросы без утечки IP";
+        }
+      } catch (setErr) {
+        status = "kill_switch_blocked";
+        error = setErr && setErr.message ? setErr.message : String(setErr);
+      }
+    } else {
+      try {
+        const res = await applyChromeProxySettings({ mode: "direct" });
+        levelOfControl = res.levelOfControl;
+        if (res.conflict) {
+          status = "proxy_conflict";
+          error = "Прокси перехвачен другим расширением или политикой";
+        } else {
+          status = "direct_fallback";
+        }
+      } catch (setErr) {
+        status = "direct_fallback";
+        error = setErr && setErr.message ? setErr.message : String(setErr);
+      }
+    }
+
+    nextState = {
+      enabled: true,
+      fullProxyMode: wantFull,
+      proxyAllForeign,
+      killSwitchMode,
+      status,
+      bridgePort: resolvedPort,
+      bridgeReachable: probe.reachable,
+      latencyMs: probe.latencyMs,
+      lastCheckedAt: Date.now(),
+      proxyRuleCount,
+      pacSource: wantFull ? "full" : pacSource,
+      levelOfControl,
+      error,
+      activePacRules
+    };
+  } catch (unexpectedErr) {
+    nextState = {
+      enabled: true,
+      fullProxyMode: Boolean(stored.fullProxyMode),
+      proxyAllForeign: Boolean(stored.proxyAllForeign),
+      killSwitchMode: Boolean(stored.killSwitchMode),
+      status: "direct_fallback",
+      bridgePort: cfg.bridgePort,
+      bridgeReachable: false,
+      latencyMs: null,
+      lastCheckedAt: Date.now(),
+      proxyRuleCount: 0,
+      pacSource: "none",
+      levelOfControl: null,
+      error: unexpectedErr && unexpectedErr.message ? unexpectedErr.message : String(unexpectedErr),
+      activePacRules: { direct: [], updater: [], proxy: [] }
+    };
   }
 
-  const nextState = {
-    enabled: true,
-    fullProxyMode: wantFull,
-    killSwitchMode,
-    status,
-    bridgePort: resolvedPort,
-    bridgeReachable: probe.reachable,
-    latencyMs: probe.latencyMs,
-    lastCheckedAt: Date.now(),
-    proxyRuleCount,
-    pacSource: wantFull ? "full" : pacSource,
-    levelOfControl,
-    error,
-    activePacRules
-  };
-
-  await updateBadge(status, resolvedPort, wantFull);
+  await updateBadge(nextState.status, nextState.bridgePort, nextState.fullProxyMode);
   await chrome.storage.local.set(nextState);
   return nextState;
 }
 
+function ensureHealthAlarm() {
+  chrome.alarms.get("agent-ai-proxy-health", (alarm) => {
+    if (!alarm) {
+      chrome.alarms.create("agent-ai-proxy-health", { periodInMinutes: 0.5 });
+    }
+  });
+}
+
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.alarms.create("agent-ai-proxy-health", { periodInMinutes: 0.5 });
+  ensureHealthAlarm();
   void applyProxyState();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  chrome.alarms.create("agent-ai-proxy-health", { periodInMinutes: 0.5 });
+  ensureHealthAlarm();
   void applyProxyState();
 });
+
+ensureHealthAlarm();
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "agent-ai-proxy-health") {
@@ -426,21 +559,24 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (msg && msg.type === "toggle") {
-    stateVersion += 1;
-    const enabled = Boolean(msg.enabled);
-    const patch = enabled ? { enabled: true } : { enabled: false, fullProxyMode: false };
-    chrome.storage.local
-      .set(patch)
-      .then(() => applyProxyState())
+    enqueueProxyTask(async () => {
+      const enabled = typeof msg.enabled === "boolean"
+        ? msg.enabled
+        : !(await chrome.storage.local.get({ enabled: true })).enabled;
+      const patch = enabled ? { enabled: true } : { enabled: false, fullProxyMode: false };
+      await chrome.storage.local.set(patch);
+    })
       .then((state) => sendResponse({ ok: true, state }))
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;
   }
   if (msg && msg.type === "setFullProxyMode") {
-    stateVersion += 1;
-    chrome.storage.local
-      .set({ enabled: true, fullProxyMode: Boolean(msg.fullProxyMode) })
-      .then(() => applyProxyState())
+    enqueueProxyTask(async () => {
+      const fullProxyMode = typeof msg.fullProxyMode === "boolean"
+        ? msg.fullProxyMode
+        : !(await chrome.storage.local.get({ fullProxyMode: false })).fullProxyMode;
+      await chrome.storage.local.set({ enabled: true, fullProxyMode });
+    })
       .then((state) => sendResponse({ ok: true, state }))
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;

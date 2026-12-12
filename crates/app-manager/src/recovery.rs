@@ -1,10 +1,11 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use agent_ai_proxy_elevated_helper::ElevatedClient;
 use serde::{Deserialize, Serialize};
 
-use crate::{AppEntry, rollback_app, windows_pac};
+use crate::{AppEntry, AppFamily, rollback_app, windows_pac};
 
 const ELEVATED_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const ELEVATED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
@@ -38,6 +39,8 @@ pub fn recover_internet(opts: RecoveryOptions) -> RecoveryReport {
     let mut actions = Vec::new();
     let mut errors = Vec::new();
 
+    let entries = collect_recovery_entries(&opts.app_entries, &opts.backup_dir);
+
     if opts.dry_run {
         match windows_pac::active_owned_pac() {
             Ok(Some(url)) => {
@@ -61,7 +64,7 @@ pub fn recover_internet(opts: RecoveryOptions) -> RecoveryReport {
             ));
         }
 
-        for app in &opts.app_entries {
+        for app in &entries {
             let Ok(clean_id) = crate::validate_app_id(&app.id) else {
                 errors.push(format!("Skipped invalid app id `{}`", app.id));
                 continue;
@@ -103,7 +106,7 @@ pub fn recover_internet(opts: RecoveryOptions) -> RecoveryReport {
         teardown_elevated_helper(pid, &mut actions, &mut errors);
     }
 
-    for app in &opts.app_entries {
+    for app in &entries {
         let Ok(clean_id) = crate::validate_app_id(&app.id) else {
             errors.push(format!("Skipped invalid app id `{}`", app.id));
             continue;
@@ -137,6 +140,45 @@ pub fn recover_internet(opts: RecoveryOptions) -> RecoveryReport {
         actions,
         errors,
     }
+}
+
+fn collect_recovery_entries(
+    app_entries: &[AppEntry],
+    backup_dir: &std::path::Path,
+) -> Vec<AppEntry> {
+    let mut entries = app_entries.to_vec();
+    let mut seen: HashSet<String> = app_entries
+        .iter()
+        .map(|a| a.id.trim().to_ascii_lowercase())
+        .collect();
+    if let Ok(rd) = std::fs::read_dir(backup_dir) {
+        for item in rd.flatten() {
+            let path = item.path();
+            if !path.is_dir() || !path.join("manifest.json").is_file() {
+                continue;
+            }
+            let dir_name = item.file_name().to_string_lossy().into_owned();
+            let Ok(clean_id) = crate::validate_app_id(&dir_name) else {
+                continue;
+            };
+            if seen.insert(clean_id.to_ascii_lowercase()) {
+                entries.push(AppEntry {
+                    id: clean_id.to_string(),
+                    display_name: clean_id.to_string(),
+                    family: AppFamily::Custom,
+                    exe_path: None,
+                    config_path: None,
+                    is_cli: false,
+                    is_msix: false,
+                    installed: false,
+                    configured: true,
+                    custom: true,
+                    chromium_flag_only: false,
+                });
+            }
+        }
+    }
+    entries
 }
 
 fn teardown_elevated_helper(pid: u32, actions: &mut Vec<String>, errors: &mut Vec<String>) {

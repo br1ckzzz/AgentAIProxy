@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agent_ai_proxy_app_manager::diagnostics::{ClientAuditItem, SystemConflictReport};
+use agent_ai_proxy_app_manager::diagnostics::{
+    ClientAuditItem, DiagnosticsReport, SystemConflictReport,
+};
 use agent_ai_proxy_app_manager::recovery::RecoveryReport;
 use agent_ai_proxy_app_manager::updater::UpdateStatus;
 use agent_ai_proxy_app_manager::{AppEntry, RollbackReport, SetupReport, VerifyReport};
@@ -18,9 +20,9 @@ use tauri::State;
 
 use crate::state::{
     ActionRouteResult, AntigravitySwitchResult, AppCoordinator, AppStateSnapshot, CustomAppInput,
-    DpiProbeReportView, ExternalProxyScanResult, ProfilePingResult, ProxyProfileView,
-    RouteStateSnapshot, SaveProfileInput, SidecarStatus, SubscriptionRefreshResult,
-    SubscriptionView,
+    DpiProbeReportView, ExternalProxyScanResult, ManualDnsApplyResult, ProfilePingResult,
+    ProxyProfileView, RouteStateSnapshot, SaveProfileInput, SidecarStatus,
+    SubscriptionRefreshResult, SubscriptionView,
 };
 
 type CmdResult<T> = std::result::Result<T, String>;
@@ -423,6 +425,14 @@ pub async fn set_kill_switch(
 }
 
 #[tauri::command]
+pub async fn set_route_pinned(
+    state: State<'_, Arc<AppCoordinator>>,
+    pinned: bool,
+) -> CmdResult<RouteStateSnapshot> {
+    state.set_route_pinned(pinned).await.map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn save_bridge_ports(
     state: State<'_, Arc<AppCoordinator>>,
     bridge_port: Option<u16>,
@@ -553,7 +563,7 @@ pub async fn apply_manual_adapter_dns(
     adapters: Vec<String>,
     ipv4: Vec<String>,
     ipv6: Vec<String>,
-) -> CmdResult<String> {
+) -> CmdResult<ManualDnsApplyResult> {
     state
         .apply_manual_adapter_dns_cmd(adapters, ipv4, ipv6)
         .await
@@ -637,6 +647,17 @@ pub async fn run_system_conflict_scan(
     state: State<'_, Arc<AppCoordinator>>,
 ) -> CmdResult<SystemConflictReport> {
     state.run_system_conflict_scan_cmd().await.map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn run_full_diagnostics(
+    state: State<'_, Arc<AppCoordinator>>,
+    service: AiService,
+) -> CmdResult<DiagnosticsReport> {
+    state
+        .run_full_diagnostics_cmd(service)
+        .await
+        .map_err(map_err)
 }
 
 // =============================================================================

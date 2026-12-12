@@ -183,6 +183,31 @@ pub async fn create_snapshot(backup_dir: &Path) -> Result<NrptSnapshot> {
     Ok(snapshot)
 }
 
+/// Loads the newest `snapshot-*.json` from `backup_dir`, if present and valid.
+pub fn load_latest_snapshot(backup_dir: &Path) -> Option<NrptSnapshot> {
+    let entries = std::fs::read_dir(backup_dir).ok()?;
+    let mut snapshots: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("snapshot-") && name.ends_with(".json") {
+                Some((name, e.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    snapshots.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in snapshots {
+        if let Ok(raw) = std::fs::read(&path)
+            && let Ok(snap) = serde_json::from_slice::<NrptSnapshot>(&raw)
+        {
+            return Some(snap);
+        }
+    }
+    None
+}
+
 /// Applies session-scoped Windows NRPT rules (`Comment = "AgentAIProxy"`) for `domains`.
 ///
 /// Note: Windows NRPT `NameServers` targets port 53 on `127.0.0.1`; `local_dns_port` must be `53`
@@ -260,32 +285,101 @@ pub async fn remove_owned_nrpt_and_flush() -> Result<()> {
     Ok(())
 }
 
+/// Builds a single PowerShell script with pre-flight adapter/family validation, batched DNS
+/// assignment, cache flush, and post-flight readback verification across all `adapters`.
+pub(crate) fn build_manual_adapter_dns_batch_script(
+    adapters: &[String],
+    v4: &[Ipv4Addr],
+    v6: &[Ipv6Addr],
+) -> Result<String> {
+    if adapters.is_empty() {
+        return Err(DnsError::InvalidInput(
+            "at least one network adapter name is required".to_string(),
+        ));
+    }
+    validate_manual_adapter_ips(v4, v6)?;
+
+    let mut alias_literals = Vec::with_capacity(adapters.len());
+    for a in adapters {
+        validate_adapter_name(a)?;
+        alias_literals.push(format!("'{}'", escape_ps_single_quoted(a.trim())));
+    }
+
+    let v4_literals: Vec<String> = v4.iter().map(|ip| format!("'{ip}'")).collect();
+    let v6_literals: Vec<String> = v6.iter().map(|ip| format!("'{ip}'")).collect();
+
+    Ok(format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         $aliases = @({})\n\
+         $v4List = @({})\n\
+         $v6List = @({})\n\
+         $resolved = @()\n\
+         foreach ($alias in $aliases) {{\n\
+             $a = Get-NetAdapter -Name $alias -ErrorAction SilentlyContinue | Where-Object {{ $_.Status -ne 'Not Present' }} | Select-Object -First 1\n\
+             if ($null -eq $a) {{\n\
+                 throw ('Pre-flight: adapter not found or not present: ' + $alias)\n\
+             }}\n\
+             if ($v4List.Count -gt 0) {{\n\
+                 $if4 = Get-NetIPInterface -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue\n\
+                 if ($null -eq $if4) {{\n\
+                     throw ('Pre-flight: IPv4 interface disabled on adapter: ' + $alias)\n\
+                 }}\n\
+             }}\n\
+             if ($v6List.Count -gt 0) {{\n\
+                 $if6 = Get-NetIPInterface -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue\n\
+                 if ($null -eq $if6) {{\n\
+                     throw ('Pre-flight: IPv6 interface disabled on adapter: ' + $alias)\n\
+                 }}\n\
+             }}\n\
+             $resolved += $a\n\
+         }}\n\
+         $allAddrs = @($v4List + $v6List)\n\
+         foreach ($a in $resolved) {{\n\
+             Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ServerAddresses $allAddrs -ErrorAction Stop\n\
+         }}\n\
+         ipconfig /flushdns | Out-Null\n\
+         foreach ($a in $resolved) {{\n\
+             if ($v4List.Count -gt 0) {{\n\
+                 $actual4 = @((Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv4 -ErrorAction Stop).ServerAddresses)\n\
+                 foreach ($expected in $v4List) {{\n\
+                     if ($actual4 -notcontains $expected) {{\n\
+                         throw ('Post-flight verification failed on ' + $a.Name + ' IPv4: missing ' + $expected)\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             if ($v6List.Count -gt 0) {{\n\
+                 $actual6 = @((Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv6 -ErrorAction Stop).ServerAddresses)\n\
+                 foreach ($expected in $v6List) {{\n\
+                     if ($actual6 -notcontains $expected) {{\n\
+                         throw ('Post-flight verification failed on ' + $a.Name + ' IPv6: missing ' + $expected)\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+         }}",
+        alias_literals.join(", "),
+        v4_literals.join(", "),
+        v6_literals.join(", "),
+    ))
+}
+
+/// Applies static IPv4/IPv6 DNS servers to multiple validated adapters in a single verified batch.
+pub async fn apply_manual_adapter_dns_batch(
+    adapters: &[String],
+    v4: &[Ipv4Addr],
+    v6: &[Ipv6Addr],
+) -> Result<()> {
+    let script = build_manual_adapter_dns_batch_script(adapters, v4, v6)?;
+    run_powershell(&script).await?;
+    Ok(())
+}
+
 /// Applies static IPv4/IPv6 DNS servers to a single validated network adapter.
 pub async fn apply_manual_adapter_dns(
     adapter_name: &str,
     v4: &[Ipv4Addr],
     v6: &[Ipv6Addr],
 ) -> Result<()> {
-    validate_adapter_name(adapter_name)?;
-    validate_manual_adapter_ips(v4, v6)?;
-
-    let mut addr_literals = Vec::with_capacity(v4.len() + v6.len());
-    for ip in v4 {
-        addr_literals.push(format!("'{ip}'"));
-    }
-    for ip in v6 {
-        addr_literals.push(format!("'{ip}'"));
-    }
-
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'\n\
-         Set-DnsClientServerAddress -InterfaceAlias '{}' -ServerAddresses @({})\n\
-         ipconfig /flushdns | Out-Null",
-        escape_ps_single_quoted(adapter_name.trim()),
-        addr_literals.join(", ")
-    );
-    run_powershell(&script).await?;
-    Ok(())
+    apply_manual_adapter_dns_batch(&[adapter_name.to_string()], v4, v6).await
 }
 
 /// Builds the PowerShell script that resets adapter DNS settings to DHCP across IP-enabled adapters.
@@ -488,8 +582,10 @@ fn unix_millis_u64() -> u64 {
 mod tests {
     use super::{
         AdapterDnsBackup, NrptSnapshot, build_full_reset_dns_script,
-        build_remove_owned_nrpt_script, build_restore_from_snapshot_script,
+        build_manual_adapter_dns_batch_script, build_remove_owned_nrpt_script,
+        build_restore_from_snapshot_script,
     };
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
     fn cleanup_scripts_fail_loudly_without_silently_continuing_mutating_cmdlets() {
@@ -530,5 +626,30 @@ mod tests {
         );
         assert!(batched.contains("ipconfig /flushdns"));
         assert!(batched.contains("DNS snapshot restore reported errors:"));
+    }
+
+    #[test]
+    fn manual_adapter_dns_batch_script_includes_preflight_and_readback_verification() {
+        let script = build_manual_adapter_dns_batch_script(
+            &["Ethernet".to_string(), "Wi-Fi".to_string()],
+            &[Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)],
+            &[Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)],
+        )
+        .unwrap();
+
+        assert!(script.contains("$ErrorActionPreference = 'Stop'"));
+        assert!(script.contains("Pre-flight: adapter not found or not present:"));
+        assert!(script.contains("Pre-flight: IPv4 interface disabled on adapter:"));
+        assert!(script.contains("Pre-flight: IPv6 interface disabled on adapter:"));
+        assert!(script.contains("Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex"));
+        assert!(script.contains("Post-flight verification failed on"));
+        assert!(script.contains("'Ethernet'"));
+        assert!(script.contains("'Wi-Fi'"));
+        assert!(script.contains("'1.1.1.1'"));
+        assert!(script.contains("'2606:4700:4700::1111'"));
+
+        assert!(
+            build_manual_adapter_dns_batch_script(&[], &[Ipv4Addr::new(1, 1, 1, 1)], &[]).is_err()
+        );
     }
 }

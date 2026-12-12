@@ -315,6 +315,7 @@ impl AppCoordinator {
         let coord = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
             let mut tick_count: u64 = 0;
+            let mut consecutive_tcp_failures: u32 = 0;
             let mut last_emitted_tripped = coord.bridge.kill_switch_tripped();
             loop {
                 tokio::select! {
@@ -328,6 +329,7 @@ impl AppCoordinator {
                 tick_count = tick_count.wrapping_add(1);
 
                 if !coord.bridge.kill_switch_enabled() {
+                    consecutive_tcp_failures = 0;
                     last_emitted_tripped = false;
                     continue;
                 }
@@ -339,36 +341,88 @@ impl AppCoordinator {
                     coord.emit_route_state();
                     continue;
                 }
-                if cur_tripped {
-                    continue;
-                }
 
-                let Ok(_op_guard) = coord.route_op_lock.try_lock() else {
-                    continue;
-                };
-
-                let upstream = coord.bridge.current_upstream();
-                let is_paused = coord
-                    .flags
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .bridge_paused;
-                let blocked_country = {
-                    let cfg = coord.snapshot_config();
-                    let exit = coord
+                // Capture snapshot under `try_lock`, then immediately drop `_op_guard` before
+                // doing any network I/O so we never hold `route_op_lock` across a 1.2s probe.
+                let snapshot = {
+                    let Ok(_op_guard) = coord.route_op_lock.try_lock() else {
+                        continue;
+                    };
+                    let upstream = coord.bridge.current_upstream();
+                    let is_paused = coord
                         .flags
                         .read()
                         .unwrap_or_else(|p| p.into_inner())
-                        .exit_country
-                        .clone();
-                    exit.as_deref().is_some_and(|c| {
-                        cfg.blocked_countries
-                            .iter()
-                            .any(|b| b.eq_ignore_ascii_case(c))
-                    })
+                        .bridge_paused;
+                    let blocked_country = {
+                        let cfg = coord.snapshot_config();
+                        let exit = coord
+                            .flags
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .exit_country
+                            .clone();
+                        exit.as_deref().is_some_and(|c| {
+                            cfg.blocked_countries
+                                .iter()
+                                .any(|b| b.eq_ignore_ascii_case(c))
+                        })
+                    };
+                    let xray_alive = if matches!(upstream, UpstreamTarget::Xray { .. }) {
+                        let slot = coord.xray_slot.lock().unwrap_or_else(|p| p.into_inner());
+                        slot.as_ref().is_some_and(XraySupervisor::is_alive)
+                    } else {
+                        true
+                    };
+                    (upstream, is_paused, blocked_country, xray_alive)
                 };
 
-                let mut trip_reason: Option<String> = if is_paused {
+                let (upstream, is_paused, blocked_country, xray_alive) = snapshot;
+
+                if cur_tripped {
+                    // Attempt recovery only if the bridge isn't paused, exit country isn't blocked,
+                    // and the active non-direct upstream is healthy again.
+                    if is_paused || blocked_country {
+                        continue;
+                    }
+                    let recovered = match &upstream {
+                        UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. } => false,
+                        UpstreamTarget::Xray { socks_port } => {
+                            xray_alive
+                                && probe_tcp_endpoint(
+                                    "127.0.0.1",
+                                    *socks_port,
+                                    Duration::from_millis(500),
+                                )
+                                .await
+                                .is_ok()
+                        }
+                        _ if tick_count.is_multiple_of(2) => {
+                            if let Some((host, port)) = upstream_host_port(&upstream) {
+                                probe_tcp_endpoint(&host, port, Duration::from_millis(1200))
+                                    .await
+                                    .is_ok()
+                            } else {
+                                true
+                            }
+                        }
+                        _ => false,
+                    };
+                    if recovered && coord.route_op_lock.try_lock().is_ok() {
+                        consecutive_tcp_failures = 0;
+                        coord.bridge.set_kill_switch_tripped(false);
+                        last_emitted_tripped = false;
+                        coord.logger.push(
+                            LogLevel::Info,
+                            "KillSwitch",
+                            "Связь с туннелем восстановилась — Kill Switch снят",
+                        );
+                        coord.emit_route_state();
+                    }
+                    continue;
+                }
+
+                let mut immediate_trip_reason: Option<String> = if is_paused {
                     Some("обход отключён/на паузе".to_string())
                 } else if blocked_country {
                     Some("выходной IP оказался в заблокированной стране".to_string())
@@ -377,27 +431,51 @@ impl AppCoordinator {
                         UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. } => {
                             Some("активен прямой маршрут вместо туннеля".to_string())
                         }
-                        UpstreamTarget::Xray { .. } => {
-                            let alive = {
-                                let slot =
-                                    coord.xray_slot.lock().unwrap_or_else(|p| p.into_inner());
-                                slot.as_ref().is_some_and(XraySupervisor::is_alive)
-                            };
-                            (!alive).then(|| {
-                                "процесс туннеля (xray.exe / wireproxy.exe) остановился".to_string()
-                            })
+                        UpstreamTarget::Xray { socks_port } => {
+                            if !xray_alive {
+                                Some(
+                                    "процесс туннеля (xray.exe / wireproxy.exe) остановился"
+                                        .to_string(),
+                                )
+                            } else if probe_tcp_endpoint(
+                                "127.0.0.1",
+                                *socks_port,
+                                Duration::from_millis(500),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                consecutive_tcp_failures =
+                                    consecutive_tcp_failures.saturating_add(1);
+                                (consecutive_tcp_failures >= 2).then(|| {
+                                    format!(
+                                        "локальный порт туннеля 127.0.0.1:{socks_port} не отвечает"
+                                    )
+                                })
+                            } else {
+                                consecutive_tcp_failures = 0;
+                                None
+                            }
                         }
                         _ if tick_count.is_multiple_of(2) => {
                             if let Some((host, port)) = upstream_host_port(&upstream) {
                                 match probe_tcp_endpoint(&host, port, Duration::from_millis(1200))
                                     .await
                                 {
-                                    Ok(_) => None,
-                                    Err(err) => Some(format!(
-                                        "внешний узел {host}:{port} недоступен ({err})"
-                                    )),
+                                    Ok(_) => {
+                                        consecutive_tcp_failures = 0;
+                                        None
+                                    }
+                                    Err(err) => {
+                                        consecutive_tcp_failures =
+                                            consecutive_tcp_failures.saturating_add(1);
+                                        (consecutive_tcp_failures >= 2).then(|| {
+                                            format!("внешний узел {host}:{port} недоступен ({err})")
+                                        })
+                                    }
                                 }
                             } else {
+                                consecutive_tcp_failures = 0;
                                 None
                             }
                         }
@@ -405,7 +483,9 @@ impl AppCoordinator {
                     }
                 };
 
-                if let Some(reason) = trip_reason.take() {
+                if let Some(reason) = immediate_trip_reason.take()
+                    && coord.route_op_lock.try_lock().is_ok()
+                {
                     coord.bridge.set_kill_switch_tripped(true);
                     last_emitted_tripped = true;
                     coord.logger.push(
@@ -523,13 +603,12 @@ impl AppCoordinator {
         self.refresh_tray_now();
     }
 
-    pub(super) fn persist_config(&self, _cfg: &AppConfig) -> Result<()> {
+    pub(super) fn persist_config(&self, cfg: &AppConfig) -> Result<()> {
         let _persist_guard = self
             .config_persist_lock
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let latest = self.snapshot_config();
-        self.config_store.save_atomic(&latest)?;
+        self.config_store.save_atomic(cfg)?;
         Ok(())
     }
 
@@ -635,6 +714,7 @@ impl AppCoordinator {
             kill_switch_enabled: cfg.kill_switch_enabled,
             kill_switch_tripped: self.bridge.kill_switch_tripped(),
             route_ready,
+            route_pinned: cfg.route_pinned,
         }
     }
 

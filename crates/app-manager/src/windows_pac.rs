@@ -1,7 +1,8 @@
+use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HWND, LPARAM, WPARAM,
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, LPARAM, WPARAM,
 };
 use windows_sys::Win32::Networking::WinInet::{
     INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW,
@@ -56,6 +57,126 @@ pub fn set_user_proxy_env(port: u16) -> Result<()> {
 /// Returns `true` if any owned variable was removed.
 pub fn clear_owned_proxy_env() -> Result<bool> {
     clear_owned_proxy_env_at(USER_ENV_SUBKEY, OWNERSHIP_STATE_SUBKEY, true)
+}
+
+/// Adds or removes `shims_dir` in per-user `HKCU\Environment\Path` using native Win32 Registry APIs
+/// (preserving `REG_EXPAND_SZ` / `REG_SZ`, without invoking `powershell.exe`) and broadcasts `WM_SETTINGCHANGE`.
+pub fn update_user_path(shims_dir: &Path, prepend: bool) -> Result<bool> {
+    update_user_path_at(USER_ENV_SUBKEY, shims_dir, prepend, true)
+}
+
+#[doc(hidden)]
+#[allow(unsafe_code)]
+pub fn update_user_path_at(
+    env_subkey: &str,
+    shims_dir: &Path,
+    prepend: bool,
+    notify: bool,
+) -> Result<bool> {
+    let dir_str = shims_dir.to_string_lossy();
+    if dir_str.trim().is_empty() {
+        return Ok(false);
+    }
+
+    let subkey_w = to_wide_null_checked(env_subkey)?;
+    let name_w = to_wide_null_checked("Path")?;
+    let mut hkey: HKEY = null_mut();
+    let access = KEY_READ | KEY_WRITE;
+
+    let open_status = if prepend {
+        // SAFETY: `subkey_w` is NUL-terminated UTF-16 under `HKEY_CURRENT_USER`; `hkey` receives
+        // an owned handle immediately wrapped in `RegKeyGuard`.
+        unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                null(),
+                REG_OPTION_NON_VOLATILE,
+                access,
+                null(),
+                &raw mut hkey,
+                null_mut(),
+            )
+        }
+    } else {
+        // SAFETY: `subkey_w` is NUL-terminated UTF-16 under `HKEY_CURRENT_USER`.
+        unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                access,
+                &raw mut hkey,
+            )
+        }
+    };
+    if open_status == ERROR_FILE_NOT_FOUND {
+        return Ok(false);
+    }
+    if open_status != ERROR_SUCCESS {
+        return Err(AppManagerError::Win32 {
+            op: if prepend {
+                "RegCreateKeyExW(Path)"
+            } else {
+                "RegOpenKeyExW(Path)"
+            },
+            code: open_status,
+        });
+    }
+
+    let changed = {
+        let _guard = RegKeyGuard(hkey);
+        let existing = reg_read_sz_from_handle(hkey, &name_w, true)?;
+        let (current, val_type) = match existing {
+            Some((s, kind)) => (s, kind),
+            None => {
+                if !prepend {
+                    return Ok(false);
+                }
+                (String::new(), REG_EXPAND_SZ)
+            }
+        };
+
+        let updated = if prepend {
+            crate::configurator::prepend_dir_to_path_value(&current, shims_dir)
+        } else {
+            crate::configurator::remove_dir_from_path_value(&current, shims_dir)
+        };
+        if updated == current {
+            false
+        } else {
+            let data_w = to_wide_null_checked(&updated)?;
+            let byte_len =
+                u32::try_from(data_w.len() * std::mem::size_of::<u16>()).map_err(|_| {
+                    AppManagerError::InvalidInput("Path registry value too long".to_string())
+                })?;
+            // SAFETY: `hkey` is open with `KEY_WRITE`, `name_w` and `data_w` are NUL-terminated UTF-16
+            // with exact byte length `byte_len`, preserving `val_type` (`REG_EXPAND_SZ` / `REG_SZ`).
+            let set_status = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    name_w.as_ptr(),
+                    0,
+                    val_type,
+                    data_w.as_ptr().cast::<u8>(),
+                    byte_len,
+                )
+            };
+            if set_status != ERROR_SUCCESS {
+                return Err(AppManagerError::Win32 {
+                    op: "RegSetValueExW(Path)",
+                    code: set_status,
+                });
+            }
+            true
+        }
+    };
+
+    if changed && notify {
+        broadcast_environment_change();
+    }
+    Ok(changed)
 }
 
 /// Returns `true` if `AgentAIProxy` currently owns proxy variables in `HKCU\Environment`.
@@ -199,7 +320,110 @@ pub fn clear_owned_proxy_env_at(
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+    s.encode_utf16()
+        .filter(|&u| u != 0)
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn to_wide_null_checked(s: &str) -> Result<Vec<u16>> {
+    if s.contains('\0') {
+        return Err(AppManagerError::InvalidInput(
+            "registry string must not contain interior NUL bytes".to_string(),
+        ));
+    }
+    Ok(s.encode_utf16().chain(std::iter::once(0)).collect())
+}
+
+const MAX_REG_READ_RETRIES: usize = 4;
+
+#[allow(unsafe_code)]
+fn reg_read_sz_from_handle(
+    hkey: HKEY,
+    name_w: &[u16],
+    strict_string_type: bool,
+) -> Result<Option<(String, u32)>> {
+    let mut val_type: u32 = 0;
+    let mut byte_len: u32 = 0;
+    // SAFETY: Querying size only (`lpData = null_mut()`).
+    let size_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            null_mut(),
+            &raw mut val_type,
+            null_mut(),
+            &raw mut byte_len,
+        )
+    };
+    if size_status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if size_status != ERROR_SUCCESS && size_status != ERROR_MORE_DATA {
+        return Err(AppManagerError::Win32 {
+            op: "RegQueryValueExW(size)",
+            code: size_status,
+        });
+    }
+    if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+        if strict_string_type {
+            return Err(AppManagerError::InvalidInput(format!(
+                "unexpected registry value type {val_type} (expected REG_SZ or REG_EXPAND_SZ)"
+            )));
+        }
+        return Ok(None);
+    }
+
+    let mut cur_bytes = byte_len.max(2);
+    for attempt in 0..MAX_REG_READ_RETRIES {
+        let word_len = (cur_bytes as usize).div_ceil(2).max(1);
+        let mut buf = vec![0u16; word_len];
+        let mut actual_bytes = u32::try_from(buf.len() * std::mem::size_of::<u16>())
+            .map_err(|_| AppManagerError::InvalidInput("registry value too large".to_string()))?;
+
+        // SAFETY: `buf` is allocated with `actual_bytes` capacity matching `hkey` and `name_w`.
+        let read_status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                null_mut(),
+                &raw mut val_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &raw mut actual_bytes,
+            )
+        };
+        if read_status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if read_status == ERROR_MORE_DATA && attempt + 1 < MAX_REG_READ_RETRIES {
+            cur_bytes = actual_bytes.max(cur_bytes.saturating_mul(2));
+            continue;
+        }
+        if read_status != ERROR_SUCCESS {
+            return Err(AppManagerError::Win32 {
+                op: "RegQueryValueExW",
+                code: read_status,
+            });
+        }
+        if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+            if strict_string_type {
+                return Err(AppManagerError::InvalidInput(format!(
+                    "unexpected registry value type {val_type} after read"
+                )));
+            }
+            return Ok(None);
+        }
+
+        let used_words = (actual_bytes as usize) / 2;
+        let slice = &buf[..used_words.min(buf.len())];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        return Ok(Some((String::from_utf16_lossy(&slice[..end]), val_type)));
+    }
+
+    Err(AppManagerError::Win32 {
+        op: "RegQueryValueExW(ERROR_MORE_DATA)",
+        code: ERROR_MORE_DATA,
+    })
 }
 
 struct RegKeyGuard(HKEY);
@@ -275,8 +499,8 @@ fn reg_write_sz(subkey: &str, value_name: &str, data: &str) -> Result<()> {
 
 #[allow(unsafe_code)]
 pub(crate) fn reg_read_sz(subkey: &str, value_name: &str) -> Result<Option<String>> {
-    let subkey_w = to_wide_null(subkey);
-    let name_w = to_wide_null(value_name);
+    let subkey_w = to_wide_null_checked(subkey)?;
+    let name_w = to_wide_null_checked(value_name)?;
 
     let mut hkey: HKEY = null_mut();
     // SAFETY: `subkey_w` is null-terminated UTF-16; `hkey` receives an owned handle wrapped in `RegKeyGuard`.
@@ -299,63 +523,7 @@ pub(crate) fn reg_read_sz(subkey: &str, value_name: &str) -> Result<Option<Strin
         });
     }
     let _guard = RegKeyGuard(hkey);
-
-    let mut val_type: u32 = 0;
-    let mut byte_len: u32 = 0;
-    // SAFETY: Querying size only (`lpData = null_mut()`).
-    let size_status = unsafe {
-        RegQueryValueExW(
-            hkey,
-            name_w.as_ptr(),
-            null_mut(),
-            &raw mut val_type,
-            null_mut(),
-            &raw mut byte_len,
-        )
-    };
-    if size_status == ERROR_FILE_NOT_FOUND {
-        return Ok(None);
-    }
-    if size_status != ERROR_SUCCESS && size_status != ERROR_MORE_DATA {
-        return Err(AppManagerError::Win32 {
-            op: "RegQueryValueExW(size)",
-            code: size_status,
-        });
-    }
-    if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
-        return Ok(None);
-    }
-
-    let word_len = (byte_len as usize).div_ceil(2).max(1);
-    let mut buf = vec![0u16; word_len];
-    let mut actual_bytes = u32::try_from(buf.len() * std::mem::size_of::<u16>())
-        .map_err(|_| AppManagerError::InvalidInput("registry value too large".to_string()))?;
-
-    // SAFETY: `buf` is allocated with `actual_bytes` capacity matching `hkey` and `name_w`.
-    let read_status = unsafe {
-        RegQueryValueExW(
-            hkey,
-            name_w.as_ptr(),
-            null_mut(),
-            &raw mut val_type,
-            buf.as_mut_ptr().cast::<u8>(),
-            &raw mut actual_bytes,
-        )
-    };
-    if read_status == ERROR_FILE_NOT_FOUND {
-        return Ok(None);
-    }
-    if read_status != ERROR_SUCCESS {
-        return Err(AppManagerError::Win32 {
-            op: "RegQueryValueExW",
-            code: read_status,
-        });
-    }
-
-    let used_words = (actual_bytes as usize) / 2;
-    let slice = &buf[..used_words.min(buf.len())];
-    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-    Ok(Some(String::from_utf16_lossy(&slice[..end])))
+    Ok(reg_read_sz_from_handle(hkey, &name_w, false)?.map(|(val, _)| val))
 }
 
 #[allow(unsafe_code)]
@@ -470,7 +638,7 @@ fn broadcast_environment_change() {
     // and `SendMessageTimeoutW` uses `SMTO_ABORTIFHUNG` with a short 150ms timeout so hung windows cannot stall recovery.
     unsafe {
         let _ = SendMessageTimeoutW(
-            HWND_BROADCAST as HWND,
+            HWND_BROADCAST,
             WM_SETTINGCHANGE,
             0 as WPARAM,
             env_w.as_ptr() as LPARAM,

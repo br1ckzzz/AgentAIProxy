@@ -18,6 +18,7 @@ import type {
   EndpointProbeDetail,
   ExternalProxyScanResult,
   LogEntry,
+  ManualDnsApplyResult,
   ProfilePingResult,
   ProxyProfileView,
   RecoveryReport,
@@ -59,7 +60,7 @@ async function callBackend<T>(cmd: string, args?: Record<string, unknown>, fallb
 // =============================================================================
 
 const PREVIEW_STATE: AppStateSnapshot = {
-  version: "0.5.7",
+  version: "0.5.8",
   theme: "dark",
   check_prereleases: false,
   github_pat_configured: false,
@@ -82,6 +83,8 @@ const PREVIEW_STATE: AppStateSnapshot = {
     bridge_paused: false,
     kill_switch_enabled: false,
     kill_switch_tripped: false,
+    route_ready: false,
+    route_pinned: false,
   },
   routing: {
     ai_domains: [
@@ -253,8 +256,8 @@ export const setTheme = (theme: ThemeMode): Promise<ThemeMode> =>
 
 export const checkUpdates = (includePrereleases?: boolean): Promise<UpdateStatus> =>
   callBackend("check_updates", { includePrereleases }, () => ({
-    current_version: "0.5.7",
-    latest_version: "0.5.7",
+    current_version: "0.5.8",
+    latest_version: "0.5.8",
     update_available: false,
     release_url: "https://github.com/br1ckzzz/AgentAIProxy/releases",
     asset_url: null,
@@ -490,6 +493,12 @@ export const setKillSwitch = (enabled: boolean): Promise<RouteStateSnapshot> =>
     kill_switch_tripped: false,
   }));
 
+export const setRoutePinned = (pinned: boolean): Promise<RouteStateSnapshot> =>
+  callBackend("set_route_pinned", { pinned }, () => ({
+    ...PREVIEW_STATE.route,
+    route_pinned: pinned,
+  }));
+
 export const saveBridgePorts = (
   bridgePort: number | null,
   socksPort: number | null,
@@ -556,7 +565,15 @@ export const applyManualAdapterDns = (params: {
   adapters: string[];
   ipv4: string[];
   ipv6: string[];
-}): Promise<string> => callBackend("apply_manual_adapter_dns", params);
+}): Promise<ManualDnsApplyResult> =>
+  callBackend("apply_manual_adapter_dns", params, () => ({
+    applied: true,
+    applied_adapters: params.adapters.length > 0 ? params.adapters : ["Ethernet"],
+    rolled_back: false,
+    rollback_succeeded: null,
+    rollback_error: null,
+    message: "Предпросмотр: ручные DNS применены.",
+  }));
 
 export const restoreSystemDns = (): Promise<string> => callBackend("restore_system_dns");
 

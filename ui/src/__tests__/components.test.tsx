@@ -53,9 +53,13 @@ const mockApi = vi.hoisted(() => ({
   setBridgeConnected: vi.fn(),
   setKillSwitch: vi.fn(),
   setProxyAllForeign: vi.fn(),
+  setRoutePinned: vi.fn(),
   toggleSplitWintun: vi.fn(),
   toggleWindowsPac: vi.fn(),
   toggleWindowsProxyEnv: vi.fn(),
+  applyManualAdapterDns: vi.fn(),
+  runClientAudit: vi.fn(),
+  runSystemConflictScan: vi.fn(),
   clearLogs: vi.fn(),
   clearTrafficEvents: vi.fn(),
   exportRedactedLogs: vi.fn(),
@@ -65,14 +69,16 @@ const mockApi = vi.hoisted(() => ({
 
 vi.mock("../api/tauri", () => mockApi);
 
+import { RouteBanner } from "../components/RouteBanner";
 import { AccountsPage } from "../pages/AccountsPage";
 import { AppsPage } from "../pages/AppsPage";
 import { ConnectionPage } from "../pages/ConnectionPage";
+import { DiagnosticsPage } from "../pages/DiagnosticsPage";
 import { DnsPage } from "../pages/DnsPage";
 import { LogsPage } from "../pages/LogsPage";
 
 const BASE_STATE: AppStateSnapshot = {
-  version: "0.5.7",
+  version: "0.5.8",
   theme: "dark",
   check_prereleases: false,
   github_pat_configured: false,
@@ -801,5 +807,233 @@ describe("DnsPage component", () => {
     );
 
     expect(screen.getByText("Custom DoH")).toBeTruthy();
+  });
+
+  it("surfaces ManualDnsApplyResult automatic rollback status and refreshes state", async () => {
+    mockApi.applyManualAdapterDns.mockResolvedValue({
+      applied: false,
+      applied_adapters: ["Ethernet"],
+      rolled_back: true,
+      rollback_succeeded: true,
+      rollback_error: null,
+      message: "Post-flight verification failed on Ethernet",
+    });
+    const onRefreshState = vi.fn().mockResolvedValue(undefined);
+    const onNotify = vi.fn();
+
+    render(
+      <DnsPage
+        servers={[]}
+        activeDnsId={null}
+        systemNrptEnabled={false}
+        benchRows={{}}
+        benchmarking={false}
+        onStartBenchmark={vi.fn().mockResolvedValue([])}
+        onRefreshDns={vi.fn().mockResolvedValue(undefined)}
+        onRefreshState={onRefreshState}
+        onNotify={onNotify}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Ручная настройка адаптеров…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Применить (UAC)" }));
+
+    await waitFor(() => {
+      expect(mockApi.applyManualAdapterDns).toHaveBeenCalledTimes(1);
+      expect(onRefreshState).toHaveBeenCalledTimes(1);
+      expect(screen.getByText(/Post-flight verification failed on Ethernet · Выполнен авто-откат DNS/i)).toBeTruthy();
+      expect(onNotify).toHaveBeenCalledWith(
+        "warn",
+        expect.stringContaining("Выполнен авто-откат DNS"),
+      );
+    });
+  });
+});
+
+describe("Wave 1 UX guards (RouteBanner, ConnectionPage, AppsPage, DiagnosticsPage)", () => {
+  it("pins route, disables auto-route in RouteBanner when pinned, and disables deleting configured custom apps", async () => {
+    const pinnedRoute = { ...BASE_STATE.route, route_pinned: true };
+    const onTogglePin = vi.fn();
+
+    render(
+      <RouteBanner
+        route={pinnedRoute}
+        selectedService="codex"
+        onSelectService={vi.fn()}
+        autoRouting={false}
+        autoRouteProgress={null}
+        onRunAutoRoute={vi.fn()}
+        onTogglePin={onTogglePin}
+        onTogglePublicPool={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Закреплён")).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: "Автоподбор маршрута" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Открепить" }));
+    expect(onTogglePin).toHaveBeenCalledWith(false);
+
+    cleanup();
+
+    mockApi.setRoutePinned.mockResolvedValue(pinnedRoute);
+    const onRefreshAll = vi.fn().mockResolvedValue(undefined);
+    render(
+      <ConnectionPage
+        state={BASE_STATE}
+        profiles={[]}
+        selectedService="codex"
+        onSelectService={vi.fn()}
+        autoApplyLaunch={false}
+        onChangeAutoApplyLaunch={vi.fn()}
+        autoRouteProgress={null}
+        onClearAutoRouteProgress={vi.fn()}
+        tunnelScanProgress={null}
+        onRefreshApps={vi.fn().mockResolvedValue(undefined)}
+        onRefreshAll={onRefreshAll}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("switch", { name: "Закрепить текущий маршрут" }));
+    await waitFor(() => {
+      expect(mockApi.setRoutePinned).toHaveBeenCalledWith(true);
+      expect(onRefreshAll).toHaveBeenCalled();
+    });
+
+    cleanup();
+
+    const customConfigured: AppEntry = {
+      id: "custom-configured-app",
+      display_name: "My Configured Custom Tool",
+      family: "custom",
+      exe_path: "C:\\Tools\\custom.exe",
+      config_path: null,
+      is_cli: false,
+      is_msix: false,
+      installed: true,
+      configured: true,
+      custom: true,
+      chromium_flag_only: false,
+    };
+    mockApi.runServiceDiagnostics.mockResolvedValue({
+      ok: true,
+      latency_ms: 42,
+      exit_ip: "203.0.113.10",
+      exit_country: "NL",
+      details: [
+        {
+          host: "api.openai.com",
+          status: 401,
+          ok: true,
+          latency_ms: 42,
+          detail: "HTTP 401",
+          required: true,
+          failure_kind: null,
+        },
+        {
+          host: "chatgpt.com",
+          status: 403,
+          ok: false,
+          latency_ms: 60,
+          detail: "cf-mitigated",
+          required: false,
+          failure_kind: "bot_challenge",
+        },
+      ],
+      failure: null,
+    });
+
+    render(
+      <AppsPage
+        route={BASE_STATE.route}
+        blockUpdaters={false}
+        apps={[customConfigured]}
+        scanningApps={false}
+        selectedService="codex"
+        onSelectService={vi.fn()}
+        autoRouting={false}
+        autoRouteProgress={null}
+        onRunAutoRoute={vi.fn()}
+        onTogglePublicPool={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onScanApps={vi.fn().mockResolvedValue(undefined)}
+        onRefreshState={vi.fn().mockResolvedValue(undefined)}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    const deleteBtn = screen.getByRole("button", { name: "Удалить" }) as HTMLButtonElement;
+    expect(deleteBtn.disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Маршрут: проверить" }));
+    await waitFor(() => {
+      expect(screen.getByText(/chatgpt\.com \(опц\.\)/i)).toBeTruthy();
+      expect(screen.getByText(/\[Антибот \(Cloudflare\)\]/i)).toBeTruthy();
+    });
+  });
+
+  it("renders optional host classification and extended conflict fields on DiagnosticsPage", async () => {
+    mockApi.runServiceDiagnostics.mockResolvedValue({
+      ok: true,
+      latency_ms: 35,
+      exit_ip: "198.51.100.2",
+      exit_country: "DE",
+      details: [
+        {
+          host: "api.openai.com",
+          status: 401,
+          ok: true,
+          latency_ms: 35,
+          detail: "HTTP 401",
+          required: true,
+          failure_kind: null,
+        },
+        {
+          host: "chatgpt.com",
+          status: 403,
+          ok: false,
+          latency_ms: 55,
+          detail: "cf-mitigated",
+          required: false,
+          failure_kind: "bot_challenge",
+        },
+      ],
+      failure: null,
+    });
+    mockApi.runSystemConflictScan.mockResolvedValue({
+      port_53_in_use_by: null,
+      active_vpn_adapters: ["AmneziaVPN"],
+      has_fake_ip_dns: true,
+      proxy_loop_detected: false,
+      browser_doh_notes: [],
+      summary: "Обнаружены предупреждения",
+      scan_warnings: ["PowerShell adapter check failed"],
+      dead_loopback_proxies: ["127.0.0.1:7890"],
+      fake_ip_adapters: ["sing-tun"],
+    });
+
+    render(
+      <DiagnosticsPage
+        selectedService="codex"
+        onSelectService={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Проверить маршрут" }));
+    await waitFor(() => {
+      expect(screen.getByText(/chatgpt\.com \(опц\.\)/i)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Браузеры, порт 53 и VPN" }));
+    await waitFor(() => {
+      expect(screen.getAllByText(/Мёртвые loopback-прокси: 127\.0\.0\.1:7890/i).length).toBe(2);
+      expect(screen.getAllByText(/Fake-IP адаптеры: sing-tun/i).length).toBe(2);
+      expect(screen.getByText(/Предупреждения: PowerShell adapter check failed/i)).toBeTruthy();
+      expect(screen.getByText(/Предупреждение сканирования: PowerShell adapter check failed/i)).toBeTruthy();
+    });
   });
 });

@@ -929,7 +929,7 @@ async fn bridge_records_live_traffic_events_and_serves_valid_pac() {
         0,
         None,
         UpstreamTarget::Direct,
-        routing,
+        routing.clone(),
         DpiStrategy::Off,
         None,
         None,
@@ -1027,7 +1027,7 @@ async fn antigravity_preflight_probe_via_proxy_verifies_reachable_and_error_stat
         0,
         None,
         UpstreamTarget::Direct,
-        routing,
+        routing.clone(),
         DpiStrategy::Off,
         None,
         None,
@@ -1044,6 +1044,7 @@ async fn antigravity_preflight_probe_via_proxy_verifies_reachable_and_error_stat
         allow_2xx: false,
         allowed_statuses: vec![401],
         allowed_redirect_host: None,
+        required: true,
     };
 
     let ok_res =
@@ -1071,7 +1072,7 @@ async fn bridge_rejects_self_loop_connect_and_plain_http() {
         0,
         None,
         UpstreamTarget::Direct,
-        routing,
+        routing.clone(),
         DpiStrategy::Off,
         None,
         None,
@@ -1159,7 +1160,7 @@ async fn bridge_extension_mode_requires_header_and_toggles_full_proxy_for_non_ai
         0,
         None,
         UpstreamTarget::Direct,
-        routing,
+        routing.clone(),
         DpiStrategy::Off,
         None,
         None,
@@ -1386,7 +1387,7 @@ async fn bridge_kill_switch_blocks_ai_hosts_without_direct_leak_and_omits_pac_fa
         0,
         None,
         UpstreamTarget::Direct,
-        routing,
+        routing.clone(),
         DpiStrategy::Off,
         None,
         None,
@@ -1460,5 +1461,73 @@ async fn bridge_kill_switch_blocks_ai_hosts_without_direct_leak_and_omits_pac_fa
         "expected 503 after trip, got: {resp_tripped}"
     );
 
+    bridge.shutdown();
+}
+
+#[tokio::test]
+async fn extension_mode_endpoint_reports_bridge_id_and_upstream_health() {
+    let routing = Arc::new(RwLock::new(RoutingConfig::default()));
+    let bridge = LocalProxyBridge::start(
+        0,
+        None,
+        UpstreamTarget::Direct,
+        routing.clone(),
+        DpiStrategy::Off,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let port = bridge.bound_port();
+
+    let read_mode = |p: u16| async move {
+        let mut s = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+        s.write_all(
+            b"GET /extension-mode HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str::<serde_json::Value>(body).unwrap()
+    };
+
+    // With Direct upstream: upstream_kind == "direct", upstream_ok == false
+    let direct_json = read_mode(port).await;
+    assert_eq!(direct_json["bridge_id"], "agentaiproxy");
+    assert_eq!(direct_json["upstream_kind"], "direct");
+    assert_eq!(direct_json["upstream_ok"], false);
+    assert_eq!(direct_json["paused"], false);
+    assert_eq!(direct_json["proxy_all_foreign"], false);
+
+    // Swap to reachable local HTTP proxy + enable full proxy + pause -> verify fields
+    let live_up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_port = live_up.local_addr().unwrap().port();
+    bridge.swap_upstream(UpstreamTarget::Http {
+        host: "127.0.0.1".to_string(),
+        port: up_port,
+        auth: None,
+    });
+    bridge.set_full_proxy_mode(true);
+    bridge.set_paused(true);
+
+    let paused_json = read_mode(port).await;
+    assert_eq!(paused_json["bridge_id"], "agentaiproxy");
+    assert_eq!(paused_json["upstream_kind"], "proxy");
+    assert_eq!(paused_json["upstream_ok"], false);
+    assert_eq!(paused_json["full_proxy"], true);
+    assert_eq!(paused_json["proxy_all_foreign"], false);
+    assert_eq!(paused_json["paused"], true);
+
+    bridge.set_paused(false);
+    routing.write().unwrap().proxy_all_foreign = true;
+    let live_json = read_mode(port).await;
+    assert_eq!(live_json["upstream_kind"], "proxy");
+    assert_eq!(live_json["upstream_ok"], true);
+    assert_eq!(live_json["proxy_all_foreign"], true);
+    assert_eq!(live_json["paused"], false);
+
+    drop(live_up);
     bridge.shutdown();
 }

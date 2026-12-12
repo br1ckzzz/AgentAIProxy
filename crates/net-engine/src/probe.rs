@@ -14,7 +14,109 @@ const GEO_BLOCK_MARKERS: &[&str] = &[
     "user location is not supported",
     "unsupported_location",
     "unsupported_country",
+    "not available in your country",
+    "country_not_supported",
+    "region is not supported",
+    "not supported in your region",
+    "location_not_supported",
 ];
+
+const POLICY_OR_SAFETY_MARKERS: &[&str] = &["prohibited_content", "safety", "recitation"];
+const SUBSCRIPTION_OR_QUOTA_MARKERS: &[&str] = &[
+    "insufficient_quota",
+    "billing_hard_limit",
+    "no_active_subscription",
+    "subscription_required",
+];
+
+fn default_true() -> bool {
+    true
+}
+
+/// Machine-readable category describing why an endpoint probe failed or was blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeFailureKind {
+    Dns,
+    Tls,
+    Timeout,
+    ProxyTunnel,
+    GeoBlocked,
+    BotChallenge,
+    PolicyOrSafety,
+    SubscriptionOrQuota,
+    RedirectMismatch,
+    HttpError,
+    Unknown,
+}
+
+/// Deterministically classifies a free-form probe detail/error string into a `ProbeFailureKind`.
+pub fn classify_probe_failure(detail: &str) -> ProbeFailureKind {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("geo-blocked")
+        || lower.contains("blocked exit country")
+        || GEO_BLOCK_MARKERS.iter().any(|m| lower.contains(m))
+    {
+        return ProbeFailureKind::GeoBlocked;
+    }
+    if lower.contains("cf-mitigated")
+        || lower.contains("bot challenge")
+        || lower.contains("captcha")
+    {
+        return ProbeFailureKind::BotChallenge;
+    }
+    if lower.contains("policy/safety") || POLICY_OR_SAFETY_MARKERS.iter().any(|m| lower.contains(m))
+    {
+        return ProbeFailureKind::PolicyOrSafety;
+    }
+    if lower.contains("subscription/quota")
+        || SUBSCRIPTION_OR_QUOTA_MARKERS
+            .iter()
+            .any(|m| lower.contains(m))
+    {
+        return ProbeFailureKind::SubscriptionOrQuota;
+    }
+    if lower.contains("redirect") {
+        return ProbeFailureKind::RedirectMismatch;
+    }
+    if lower.contains("timed out")
+        || lower.contains("таймаут")
+        || lower.contains("timeout")
+        || lower.contains("deadline elapsed")
+    {
+        return ProbeFailureKind::Timeout;
+    }
+    if lower.contains("dns")
+        || lower.contains("failed to lookup")
+        || lower.contains("no such host")
+        || lower.contains("ошибка dns")
+    {
+        return ProbeFailureKind::Dns;
+    }
+    if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+        || lower.contains("unexpected eof")
+    {
+        return ProbeFailureKind::Tls;
+    }
+    if lower.contains("proxy")
+        || lower.contains("tunnel")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("error trying to connect")
+        || lower.contains("incomplete response")
+        || lower.contains("503")
+        || lower.contains("502")
+    {
+        return ProbeFailureKind::ProxyTunnel;
+    }
+    if lower.contains("http") || lower.contains("html block") || lower.contains("captive") {
+        return ProbeFailureKind::HttpError;
+    }
+    ProbeFailureKind::Unknown
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointProbeDetail {
@@ -23,6 +125,10 @@ pub struct EndpointProbeDetail {
     pub ok: bool,
     pub latency_ms: u32,
     pub detail: String,
+    #[serde(default = "default_true")]
+    pub required: bool,
+    #[serde(default)]
+    pub failure_kind: Option<ProbeFailureKind>,
 }
 
 impl EndpointProbeDetail {
@@ -33,6 +139,8 @@ impl EndpointProbeDetail {
             ok: true,
             latency_ms,
             detail: format!("HTTP {status}"),
+            required: true,
+            failure_kind: None,
         }
     }
 
@@ -48,6 +156,8 @@ impl EndpointProbeDetail {
             ok: true,
             latency_ms,
             detail: detail.into(),
+            required: true,
+            failure_kind: None,
         }
     }
 
@@ -57,13 +167,27 @@ impl EndpointProbeDetail {
         latency_ms: u32,
         detail: impl Into<String>,
     ) -> Self {
+        let msg = detail.into();
+        let kind = classify_probe_failure(&msg);
         Self {
             host: host.into(),
             status,
             ok: false,
             latency_ms,
-            detail: detail.into(),
+            detail: msg,
+            required: true,
+            failure_kind: Some(kind),
         }
+    }
+
+    pub fn with_required(mut self, required: bool) -> Self {
+        self.required = required;
+        self
+    }
+
+    pub fn with_failure_kind(mut self, kind: ProbeFailureKind) -> Self {
+        self.failure_kind = Some(kind);
+        self
     }
 }
 
@@ -173,17 +297,6 @@ pub fn evaluate_probe_verdict(
         };
     }
 
-    if normalized_country.is_none() && !blocked_countries.is_empty() {
-        return ServiceProbeResult {
-            ok: false,
-            latency_ms: avg_latency,
-            exit_ip: None,
-            exit_country: None,
-            details: details.to_vec(),
-            failure: Some("Exit-country verification failed (no country returned)".to_string()),
-        };
-    }
-
     if details.is_empty() {
         return ServiceProbeResult {
             ok: false,
@@ -195,7 +308,9 @@ pub fn evaluate_probe_verdict(
         };
     }
 
-    if let Some(failed) = details.iter().find(|d| !d.ok) {
+    // Check required endpoint failures BEFORE missing exit-country so transport/TLS/DNS/geo
+    // endpoint failures aren't masked by "Exit-country verification failed".
+    if let Some(failed) = details.iter().find(|d| !d.ok && d.required) {
         return ServiceProbeResult {
             ok: false,
             latency_ms: avg_latency,
@@ -203,6 +318,17 @@ pub fn evaluate_probe_verdict(
             exit_country: normalized_country,
             details: details.to_vec(),
             failure: Some(format!("{}: {}", failed.host, failed.detail)),
+        };
+    }
+
+    if normalized_country.is_none() && !blocked_countries.is_empty() {
+        return ServiceProbeResult {
+            ok: false,
+            latency_ms: avg_latency,
+            exit_ip: None,
+            exit_country: None,
+            details: details.to_vec(),
+            failure: Some("Exit-country verification failed (no country returned)".to_string()),
         };
     }
 
@@ -247,6 +373,25 @@ pub struct ServiceEndpointSpec {
     pub allow_2xx: bool,
     pub allowed_statuses: Vec<u16>,
     pub allowed_redirect_host: Option<&'static str>,
+    pub required: bool,
+}
+
+impl ServiceProbeResult {
+    /// Classifies the overall probe failure reason from failed required details or `failure` text.
+    pub fn classify_failure(&self) -> Option<ProbeFailureKind> {
+        if self.ok {
+            return None;
+        }
+        if let Some(kind) = self
+            .details
+            .iter()
+            .find(|d| !d.ok && d.required)
+            .and_then(|d| d.failure_kind)
+        {
+            return Some(kind);
+        }
+        self.failure.as_deref().map(classify_probe_failure)
+    }
 }
 
 pub fn endpoint_specs_for_service(service: AiService) -> Vec<ServiceEndpointSpec> {
@@ -261,6 +406,7 @@ pub fn endpoint_specs_for_service(service: AiService) -> Vec<ServiceEndpointSpec
                 allow_2xx: false,
                 allowed_statuses: vec![400],
                 allowed_redirect_host: Some("accounts.google.com"),
+                required: true,
             },
             ServiceEndpointSpec {
                 host: "oauth2.googleapis.com".to_string(),
@@ -271,6 +417,7 @@ pub fn endpoint_specs_for_service(service: AiService) -> Vec<ServiceEndpointSpec
                 allow_2xx: false,
                 allowed_statuses: vec![400, 401],
                 allowed_redirect_host: None,
+                required: true,
             },
             ServiceEndpointSpec {
                 host: "www.googleapis.com".to_string(),
@@ -281,6 +428,7 @@ pub fn endpoint_specs_for_service(service: AiService) -> Vec<ServiceEndpointSpec
                 allow_2xx: false,
                 allowed_statuses: vec![401],
                 allowed_redirect_host: None,
+                required: true,
             },
             ServiceEndpointSpec {
                 host: "cloudcode-pa.googleapis.com".to_string(),
@@ -291,6 +439,7 @@ pub fn endpoint_specs_for_service(service: AiService) -> Vec<ServiceEndpointSpec
                 allow_2xx: false,
                 allowed_statuses: vec![401],
                 allowed_redirect_host: None,
+                required: true,
             },
             ServiceEndpointSpec {
                 host: "daily-cloudcode-pa.googleapis.com".to_string(),
@@ -301,6 +450,7 @@ pub fn endpoint_specs_for_service(service: AiService) -> Vec<ServiceEndpointSpec
                 allow_2xx: false,
                 allowed_statuses: vec![401],
                 allowed_redirect_host: None,
+                required: false,
             },
             ServiceEndpointSpec {
                 host: "aicode.googleapis.com".to_string(),
@@ -311,6 +461,7 @@ pub fn endpoint_specs_for_service(service: AiService) -> Vec<ServiceEndpointSpec
                 allow_2xx: true,
                 allowed_statuses: vec![401, 404],
                 allowed_redirect_host: None,
+                required: false,
             },
         ],
         AiService::Gemini => vec![
@@ -323,6 +474,7 @@ pub fn endpoint_specs_for_service(service: AiService) -> Vec<ServiceEndpointSpec
                 allow_2xx: true,
                 allowed_statuses: Vec::new(),
                 allowed_redirect_host: Some("accounts.google.com"),
+                required: true,
             },
             ServiceEndpointSpec {
                 host: "geminiweb-pa.clients6.google.com".to_string(),
@@ -333,28 +485,57 @@ pub fn endpoint_specs_for_service(service: AiService) -> Vec<ServiceEndpointSpec
                 allow_2xx: true,
                 allowed_statuses: vec![400, 401, 404, 405],
                 allowed_redirect_host: None,
+                required: false,
             },
         ],
-        AiService::Codex => vec![ServiceEndpointSpec {
-            host: "api.openai.com".to_string(),
-            url: "https://api.openai.com/v1/models".to_string(),
-            method: Method::GET,
-            body: None,
-            extra_headers: Vec::new(),
-            allow_2xx: false,
-            allowed_statuses: vec![401],
-            allowed_redirect_host: None,
-        }],
-        AiService::Claude => vec![ServiceEndpointSpec {
-            host: "api.anthropic.com".to_string(),
-            url: "https://api.anthropic.com/v1/models".to_string(),
-            method: Method::GET,
-            body: None,
-            extra_headers: vec![("anthropic-version", "2023-06-01")],
-            allow_2xx: false,
-            allowed_statuses: vec![401],
-            allowed_redirect_host: None,
-        }],
+        AiService::Codex => vec![
+            ServiceEndpointSpec {
+                host: "api.openai.com".to_string(),
+                url: "https://api.openai.com/v1/models".to_string(),
+                method: Method::GET,
+                body: None,
+                extra_headers: Vec::new(),
+                allow_2xx: false,
+                allowed_statuses: vec![401],
+                allowed_redirect_host: None,
+                required: true,
+            },
+            ServiceEndpointSpec {
+                host: "chatgpt.com".to_string(),
+                url: "https://chatgpt.com/".to_string(),
+                method: Method::GET,
+                body: None,
+                extra_headers: Vec::new(),
+                allow_2xx: true,
+                allowed_statuses: vec![401],
+                allowed_redirect_host: Some("chatgpt.com"),
+                required: false,
+            },
+        ],
+        AiService::Claude => vec![
+            ServiceEndpointSpec {
+                host: "api.anthropic.com".to_string(),
+                url: "https://api.anthropic.com/v1/models".to_string(),
+                method: Method::GET,
+                body: None,
+                extra_headers: vec![("anthropic-version", "2023-06-01")],
+                allow_2xx: false,
+                allowed_statuses: vec![401],
+                allowed_redirect_host: None,
+                required: true,
+            },
+            ServiceEndpointSpec {
+                host: "claude.ai".to_string(),
+                url: "https://claude.ai/".to_string(),
+                method: Method::GET,
+                body: None,
+                extra_headers: Vec::new(),
+                allow_2xx: true,
+                allowed_statuses: vec![401],
+                allowed_redirect_host: Some("claude.ai"),
+                required: false,
+            },
+        ],
         AiService::Cursor => vec![ServiceEndpointSpec {
             host: "api2.cursor.sh".to_string(),
             url: "https://api2.cursor.sh/".to_string(),
@@ -364,6 +545,7 @@ pub fn endpoint_specs_for_service(service: AiService) -> Vec<ServiceEndpointSpec
             allow_2xx: true,
             allowed_statuses: vec![400, 401, 404, 405],
             allowed_redirect_host: None,
+            required: true,
         }],
     }
 }
@@ -431,19 +613,26 @@ pub async fn verify_service_endpoints_via_proxy(
         let mut set = JoinSet::new();
         for (idx, spec) in specs_owned.into_iter().enumerate() {
             let c = client.clone();
+            let host = spec.host.clone();
+            let required = spec.required;
             set.spawn(async move {
                 let detail = probe_single_endpoint(&c, &spec).await;
-                (idx, detail)
+                (idx, host, required, detail)
             });
         }
 
-        let geo_fut = fetch_exit_country(&client, &cf_url, &ip_url);
+        let geo_fut = tokio::time::timeout(timeout, fetch_exit_country(&client, &cf_url, &ip_url));
 
         let endpoints_fut = async move {
             let mut indexed = Vec::new();
             while let Some(joined) = set.join_next().await {
-                if let Ok(item) = joined {
-                    indexed.push(item);
+                if let Ok((idx, _host, _req, detail)) = joined {
+                    indexed.push((idx, detail));
+                } else {
+                    indexed.push((
+                        usize::MAX,
+                        EndpointProbeDetail::failed("probe-task", None, 0, "probe task aborted"),
+                    ));
                 }
             }
             indexed.sort_by_key(|(idx, _)| *idx);
@@ -453,10 +642,11 @@ pub async fn verify_service_endpoints_via_proxy(
                 .collect::<Vec<EndpointProbeDetail>>()
         };
 
-        tokio::join!(endpoints_fut, geo_fut)
+        let (details, geo_res) = tokio::join!(endpoints_fut, geo_fut);
+        (details, geo_res.ok().flatten())
     };
 
-    let outer_timeout = timeout.saturating_add(Duration::from_millis(250));
+    let outer_timeout = timeout.saturating_add(Duration::from_millis(400));
     match tokio::time::timeout(outer_timeout, run).await {
         Ok((details, geo_trace)) => {
             let exit_ip = geo_trace.as_ref().map(|g| g.ip.clone());
@@ -495,6 +685,7 @@ pub async fn probe_antigravity_code_assist_via_proxy(
             allow_2xx: false,
             allowed_statuses: vec![401],
             allowed_redirect_host: None,
+            required: true,
         });
     probe_single_endpoint_via_proxy(bridge_port, &spec, timeout, None).await
 }
@@ -507,7 +698,8 @@ pub async fn probe_single_endpoint_via_proxy(
     extra_root_cert: Option<Certificate>,
 ) -> EndpointProbeDetail {
     if bridge_port == 0 {
-        return EndpointProbeDetail::failed(spec.host.clone(), None, 0, "invalid bridge port 0");
+        return EndpointProbeDetail::failed(spec.host.clone(), None, 0, "invalid bridge port 0")
+            .with_required(spec.required);
     }
     let client = match build_proxy_probe_client(bridge_port, timeout, extra_root_cert) {
         Ok(c) => c,
@@ -517,7 +709,8 @@ pub async fn probe_single_endpoint_via_proxy(
                 None,
                 0,
                 format!("failed to construct probe HTTP client: {err}"),
-            );
+            )
+            .with_required(spec.required);
         }
     };
     let outer_timeout = timeout.saturating_add(Duration::from_millis(250));
@@ -527,8 +720,9 @@ pub async fn probe_single_endpoint_via_proxy(
             spec.host.clone(),
             None,
             u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
-            "Code Assist preflight timed out",
-        ),
+            format!("{} probe timed out", spec.host),
+        )
+        .with_required(spec.required),
     }
 }
 
@@ -563,7 +757,7 @@ async fn fetch_cf_country(client: &reqwest::Client, url: &str) -> Option<Cloudfl
     if !resp.status().is_success() {
         return None;
     }
-    let body = read_capped_body(resp, MAX_PROBE_BODY_BYTES).await;
+    let body = read_capped_body(resp, MAX_PROBE_BODY_BYTES).await.ok()?;
     parse_cloudflare_trace(&body)
 }
 
@@ -572,7 +766,7 @@ async fn fetch_ipinfo_country(client: &reqwest::Client, url: &str) -> Option<Clo
     if !resp.status().is_success() {
         return None;
     }
-    let body = read_capped_body(resp, MAX_PROBE_BODY_BYTES).await;
+    let body = read_capped_body(resp, MAX_PROBE_BODY_BYTES).await.ok()?;
     parse_ipinfo_json(&body)
 }
 
@@ -691,20 +885,54 @@ async fn probe_single_endpoint(
         Ok(r) => r,
         Err(err) => {
             let latency_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
-            return EndpointProbeDetail::failed(&spec.host, None, latency_ms, err.to_string());
+            return EndpointProbeDetail::failed(&spec.host, None, latency_ms, err.to_string())
+                .with_required(spec.required);
         }
     };
 
     let status = resp.status();
     let status_u16 = status.as_u16();
+    let cf_mitigated = resp
+        .headers()
+        .get("cf-mitigated")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("challenge"));
+    let content_type_is_html = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"));
     let location = resp
         .headers()
         .get(reqwest::header::LOCATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    let body = read_capped_body(resp, MAX_PROBE_BODY_BYTES).await;
+    let body = match read_capped_body(resp, MAX_PROBE_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(err) => {
+            let latency_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+            return EndpointProbeDetail::failed(
+                &spec.host,
+                Some(status_u16),
+                latency_ms,
+                format!("Incomplete response body: {err}"),
+            )
+            .with_required(spec.required);
+        }
+    };
     let latency_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+
+    if cf_mitigated {
+        return EndpointProbeDetail::failed(
+            &spec.host,
+            Some(status_u16),
+            latency_ms,
+            format!("Cloudflare bot challenge (cf-mitigated, HTTP {status_u16})"),
+        )
+        .with_required(spec.required)
+        .with_failure_kind(ProbeFailureKind::BotChallenge);
+    }
 
     if let Some(marker) = contains_geo_block_marker(&body) {
         return EndpointProbeDetail::failed(
@@ -712,7 +940,42 @@ async fn probe_single_endpoint(
             Some(status_u16),
             latency_ms,
             format!("Geo-blocked response ({marker})"),
-        );
+        )
+        .with_required(spec.required)
+        .with_failure_kind(ProbeFailureKind::GeoBlocked);
+    }
+
+    if let Some(marker) = contains_marker(&body, POLICY_OR_SAFETY_MARKERS) {
+        return EndpointProbeDetail::failed(
+            &spec.host,
+            Some(status_u16),
+            latency_ms,
+            format!("API policy/safety block ({marker})"),
+        )
+        .with_required(spec.required)
+        .with_failure_kind(ProbeFailureKind::PolicyOrSafety);
+    }
+
+    if let Some(marker) = contains_marker(&body, SUBSCRIPTION_OR_QUOTA_MARKERS) {
+        return EndpointProbeDetail::failed(
+            &spec.host,
+            Some(status_u16),
+            latency_ms,
+            format!("Account subscription/quota limit ({marker})"),
+        )
+        .with_required(spec.required)
+        .with_failure_kind(ProbeFailureKind::SubscriptionOrQuota);
+    }
+
+    if is_api_only_host(&spec.host) && (content_type_is_html || looks_like_html(&body)) {
+        return EndpointProbeDetail::failed(
+            &spec.host,
+            Some(status_u16),
+            latency_ms,
+            format!("HTML block/captive-portal page instead of API response (HTTP {status_u16})"),
+        )
+        .with_required(spec.required)
+        .with_failure_kind(ProbeFailureKind::HttpError);
     }
 
     if is_redirect_status(status) {
@@ -724,42 +987,51 @@ async fn probe_single_endpoint(
                         Some(status_u16),
                         latency_ms,
                         format!("Geo-blocked redirect ({marker})"),
-                    );
+                    )
+                    .with_required(spec.required)
+                    .with_failure_kind(ProbeFailureKind::GeoBlocked);
                 }
-                if redirect_matches_host(loc, &spec.url, expected_host) {
+                if redirect_matches_allowed(loc, &spec.url, expected_host) {
                     return EndpointProbeDetail::ok_with_detail(
                         &spec.host,
                         status_u16,
                         latency_ms,
-                        format!("HTTP {status_u16} -> {expected_host}"),
-                    );
+                        format!("HTTP {status_u16} -> {loc}"),
+                    )
+                    .with_required(spec.required);
                 }
                 return EndpointProbeDetail::failed(
                     &spec.host,
                     Some(status_u16),
                     latency_ms,
                     format!("Unexpected redirect target `{loc}`"),
-                );
+                )
+                .with_required(spec.required)
+                .with_failure_kind(ProbeFailureKind::RedirectMismatch);
             }
             return EndpointProbeDetail::failed(
                 &spec.host,
                 Some(status_u16),
                 latency_ms,
                 format!("HTTP {status_u16} missing Location header"),
-            );
+            )
+            .with_required(spec.required)
+            .with_failure_kind(ProbeFailureKind::RedirectMismatch);
         }
         return EndpointProbeDetail::failed(
             &spec.host,
             Some(status_u16),
             latency_ms,
             format!("Unexpected redirect HTTP {status_u16}"),
-        );
+        )
+        .with_required(spec.required)
+        .with_failure_kind(ProbeFailureKind::RedirectMismatch);
     }
 
     let status_ok =
         (spec.allow_2xx && status.is_success()) || spec.allowed_statuses.contains(&status_u16);
     if status_ok {
-        EndpointProbeDetail::ok(&spec.host, status_u16, latency_ms)
+        EndpointProbeDetail::ok(&spec.host, status_u16, latency_ms).with_required(spec.required)
     } else {
         EndpointProbeDetail::failed(
             &spec.host,
@@ -767,32 +1039,66 @@ async fn probe_single_endpoint(
             latency_ms,
             format!("Unexpected HTTP status {status_u16}"),
         )
+        .with_required(spec.required)
     }
+}
+
+fn contains_marker<'a>(body: &str, markers: &'a [&'a str]) -> Option<&'a str> {
+    let lower = body.to_ascii_lowercase();
+    markers.iter().copied().find(|m| lower.contains(m))
+}
+
+fn is_api_only_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "api.openai.com"
+            | "api.anthropic.com"
+            | "api2.cursor.sh"
+            | "cloudcode-pa.googleapis.com"
+            | "daily-cloudcode-pa.googleapis.com"
+            | "oauth2.googleapis.com"
+            | "www.googleapis.com"
+            | "geminiweb-pa.clients6.google.com"
+    )
+}
+
+fn looks_like_html(body: &str) -> bool {
+    let trimmed = body.trim_start().to_ascii_lowercase();
+    trimmed.starts_with("<!doctype html") || trimmed.starts_with("<html")
 }
 
 fn is_redirect_status(status: StatusCode) -> bool {
     matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
 }
 
-fn redirect_matches_host(location: &str, request_url: &str, expected_host: &str) -> bool {
+fn redirect_matches_allowed(location: &str, request_url: &str, expected_host: &str) -> bool {
+    let extra_hosts: &[&str] = match expected_host.to_ascii_lowercase().as_str() {
+        "accounts.google.com" => &["consent.google.com", "gemini.google.com"],
+        "chatgpt.com" => &["auth.openai.com", "auth0.openai.com"],
+        _ => &[],
+    };
+    let matches_any = |host: &str| {
+        host.eq_ignore_ascii_case(expected_host)
+            || extra_hosts.iter().any(|eh| host.eq_ignore_ascii_case(eh))
+    };
+
     if let Ok(parsed) = reqwest::Url::parse(location) {
-        return parsed
-            .host_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case(expected_host));
+        return parsed.host_str().is_some_and(matches_any);
     }
     if location.starts_with('/')
         && let Ok(base) = reqwest::Url::parse(request_url)
     {
-        return base
-            .host_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case(expected_host));
+        return base.host_str().is_some_and(matches_any);
     }
     false
 }
 
-async fn read_capped_body(mut resp: reqwest::Response, max_bytes: usize) -> String {
+async fn read_capped_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> std::result::Result<String, String> {
     let mut buf = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
         let remaining = max_bytes.saturating_sub(buf.len());
         if remaining == 0 {
             break;
@@ -803,5 +1109,5 @@ async fn read_capped_body(mut resp: reqwest::Response, max_bytes: usize) -> Stri
             break;
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }

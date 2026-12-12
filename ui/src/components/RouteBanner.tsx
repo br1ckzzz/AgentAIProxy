@@ -18,6 +18,7 @@ interface RouteBannerProps {
   togglingConnection?: boolean;
   onRunAutoRoute: () => void;
   onToggleConnection?: (connected: boolean) => void;
+  onTogglePin?: (pinned: boolean) => void;
   onTogglePublicPool: (enabled: boolean) => void;
   onOpenSettings: () => void;
 }
@@ -31,10 +32,12 @@ export function RouteBanner({
   togglingConnection = false,
   onRunAutoRoute,
   onToggleConnection,
+  onTogglePin,
   onTogglePublicPool,
   onOpenSettings,
 }: RouteBannerProps) {
   const paused = Boolean(route.bridge_paused);
+  const pinned = Boolean(route.route_pinned);
   const killSwitchEnabled = Boolean(route.kill_switch_enabled);
   const killSwitchTripped = Boolean(route.kill_switch_tripped);
   const isHealthy =
@@ -104,6 +107,7 @@ export function RouteBanner({
           {route.windows_proxy_env_enabled && <span className="pill pill-success">Proxy ENV</span>}
           {route.split_wintun_enabled && <span className="pill pill-success">Split-TUN</span>}
           {route.system_nrpt_enabled && <span className="pill pill-accent">NRPT DNS</span>}
+          {pinned && <span className="pill pill-accent">Закреплён</span>}
         </div>
 
         <div className="route-controls">
@@ -140,11 +144,33 @@ export function RouteBanner({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={autoRouting || togglingConnection}
+            disabled={autoRouting || togglingConnection || pinned}
+            title={
+              pinned
+                ? "Маршрут закреплён — снимите закрепление, чтобы разрешить автоподбор"
+                : undefined
+            }
             onClick={onRunAutoRoute}
           >
             {autoRouting ? "Подбор маршрута…" : "Автоподбор маршрута"}
           </button>
+
+          {onTogglePin && (
+            <button
+              type="button"
+              className={`btn ${pinned ? "btn-accent" : ""}`}
+              aria-pressed={pinned}
+              disabled={autoRouting || togglingConnection}
+              title={
+                pinned
+                  ? "Снять закрепление маршрута (разрешить автоподбор и автосброс DPI)"
+                  : "Закрепить текущий маршрут, чтобы автоподбор не переключал его"
+              }
+              onClick={() => onTogglePin(!pinned)}
+            >
+              {pinned ? "Открепить" : "Закрепить"}
+            </button>
+          )}
 
           <label className="checkbox-row" title="Использовать многоисточниковый пул публичных туннелей как резерв">
             <input

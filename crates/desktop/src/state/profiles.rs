@@ -580,6 +580,7 @@ impl AppCoordinator {
     }
 
     pub async fn delete_profile(&self, profile_id: &str) -> Result<bool> {
+        let _route_guard = self.route_op_lock.lock().await;
         let target = profile_id.trim();
         if matches!(target, "public-pool" | "smart-dns-only" | "direct") {
             return Err(DesktopError::InvalidInput(format!(
@@ -605,6 +606,7 @@ impl AppCoordinator {
             let was_config_active = cfg.active_profile_id.as_deref() == Some(target);
             if was_config_active {
                 cfg.active_profile_id = Some("direct".to_string());
+                cfg.route_pinned = false;
             }
             (
                 removed,
@@ -628,7 +630,9 @@ impl AppCoordinator {
                 flags.target_label = "direct".to_string();
                 flags.exit_ip = None;
                 flags.exit_country = None;
+                flags.last_latency_ms = None;
             }
+            self.sync_kill_switch_trip_from_state();
             self.emit_route_state();
         } else {
             self.emit_route_state();
@@ -762,6 +766,7 @@ impl AppCoordinator {
             }
         };
 
+        let _route_guard = self.route_op_lock.lock().await;
         let lines = parse_subscription_uris(&body);
         let mut new_profiles = Vec::new();
         let mut skipped_count = 0usize;
@@ -811,6 +816,7 @@ impl AppCoordinator {
             });
             if reset_active {
                 cfg.active_profile_id = Some("direct".to_string());
+                cfg.route_pinned = false;
             }
 
             let mut sub_out = None;
@@ -842,6 +848,7 @@ impl AppCoordinator {
                 flags.exit_country = None;
                 flags.last_latency_ms = None;
             }
+            self.sync_kill_switch_trip_from_state();
         }
         self.emit_route_state();
         self.logger.push(
@@ -865,6 +872,7 @@ impl AppCoordinator {
         subscription_id: &str,
         remove_profiles: bool,
     ) -> Result<bool> {
+        let _route_guard = self.route_op_lock.lock().await;
         let sub_id = subscription_id.trim();
         let mut removed_profiles = Vec::new();
         let (removed_sub, updated_cfg, reset_active_to_direct) = {
@@ -890,6 +898,7 @@ impl AppCoordinator {
                 cfg.profiles = kept;
                 if reset_active {
                     cfg.active_profile_id = Some("direct".to_string());
+                    cfg.route_pinned = false;
                 }
             } else {
                 for p in &mut cfg.profiles {
@@ -921,6 +930,7 @@ impl AppCoordinator {
                 flags.exit_country = None;
                 flags.last_latency_ms = None;
             }
+            self.sync_kill_switch_trip_from_state();
         }
         self.emit_route_state();
         Ok(true)
@@ -991,14 +1001,22 @@ impl AppCoordinator {
 
     pub async fn ping_all_profiles(&self) -> Result<Vec<ProfilePingResult>> {
         let cfg = self.snapshot_config();
-        let targets: Vec<(String, String, u16)> = cfg
-            .profiles
-            .iter()
-            .filter(|p| p.enabled)
-            .filter_map(|p| {
-                profile_remote_endpoint(&p.kind).map(|(host, port)| (p.id.clone(), host, port))
-            })
-            .collect();
+        let mut results = Vec::new();
+        let mut targets: Vec<(String, String, u16)> = Vec::new();
+        for p in cfg.profiles.iter().filter(|p| p.enabled) {
+            if matches!(p.kind, ProfileKind::AmneziaWg { .. }) {
+                results.push(ProfilePingResult {
+                    profile_id: p.id.clone(),
+                    ok: true,
+                    latency_ms: p.last_latency_ms,
+                    detail: "UDP (AmneziaWG — проверяется при подключении)".to_string(),
+                });
+                continue;
+            }
+            if let Some((host, port)) = profile_remote_endpoint(&p.kind) {
+                targets.push((p.id.clone(), host, port));
+            }
+        }
 
         let sem = Arc::new(Semaphore::new(12));
         let mut join_set = JoinSet::new();
@@ -1033,7 +1051,6 @@ impl AppCoordinator {
             });
         }
 
-        let mut results = Vec::new();
         while let Some(joined) = join_set.join_next().await {
             if let Ok(item) = joined {
                 results.push(item);

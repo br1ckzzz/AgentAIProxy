@@ -2,12 +2,12 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 use agent_ai_proxy_app_manager::diagnostics::{
-    ClientAuditItem, SystemConflictReport, run_client_audit, run_service_diagnostics,
-    run_system_conflict_scan,
+    ClientAuditItem, DiagnosticsReport, SystemConflictReport, run_client_audit,
+    run_full_diagnostics, run_service_diagnostics, run_system_conflict_scan,
 };
 use agent_ai_proxy_core::{AiService, DnsServerConfig, LogEntry, LogLevel, redact_secrets};
 use agent_ai_proxy_dns_engine::{DnsBenchRow, parse_mobileconfig, run_dns_benchmark, windows_dns};
-use agent_ai_proxy_elevated_helper::HelperRequest;
+use agent_ai_proxy_elevated_helper::{HelperRequest, HelperResponse};
 use agent_ai_proxy_net_engine::TrafficEvent;
 use agent_ai_proxy_net_engine::probe::ServiceProbeResult;
 use tauri::Emitter;
@@ -187,6 +187,7 @@ impl AppCoordinator {
     }
 
     pub async fn toggle_system_nrpt(&self, enabled: bool) -> Result<bool> {
+        let _route_guard = self.route_op_lock.lock().await;
         if self.is_test {
             self.flags
                 .write()
@@ -236,7 +237,8 @@ impl AppCoordinator {
         adapters: Vec<String>,
         ipv4: Vec<String>,
         ipv6: Vec<String>,
-    ) -> Result<String> {
+    ) -> Result<ManualDnsApplyResult> {
+        let _route_guard = self.route_op_lock.lock().await;
         let mut parsed_v4 = Vec::with_capacity(ipv4.len());
         for raw in &ipv4 {
             let trimmed = raw.trim();
@@ -261,37 +263,109 @@ impl AppCoordinator {
         }
         windows_dns::validate_manual_adapter_ips(&parsed_v4, &parsed_v6)?;
 
-        let target_adapters = if adapters.is_empty() {
+        let mut cleaned_adapters = Vec::new();
+        for raw in adapters {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            windows_dns::validate_adapter_name(trimmed)?;
+            if !cleaned_adapters
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+            {
+                cleaned_adapters.push(trimmed.to_string());
+            }
+        }
+
+        let target_adapters = if cleaned_adapters.is_empty() {
             windows_dns::list_network_adapters()
                 .await?
                 .into_iter()
-                .filter(|a| a.status.eq_ignore_ascii_case("Up"))
+                .filter(|a| {
+                    a.status.eq_ignore_ascii_case("Up") && !is_virtual_or_tunnel_adapter(&a.name)
+                })
                 .map(|a| a.name)
                 .collect()
         } else {
-            adapters
+            cleaned_adapters
         };
         if target_adapters.is_empty() {
             return Err(DesktopError::InvalidInput(
-                "no active network adapters specified or found".to_string(),
+                "не найдено подходящих активных физических сетевых адаптеров".to_string(),
             ));
         }
 
         if self.is_test {
-            return Ok("manual adapter DNS validated (test mode)".to_string());
+            return Ok(ManualDnsApplyResult {
+                applied: true,
+                applied_adapters: target_adapters,
+                rolled_back: false,
+                rollback_succeeded: None,
+                rollback_error: None,
+                message: "manual adapter DNS validated (test mode)".to_string(),
+            });
         }
 
         let resp = self
             .send_elevated(HelperRequest::ApplyManualAdapterDns {
-                adapters: target_adapters,
+                adapters: target_adapters.clone(),
                 v4: parsed_v4,
                 v6: parsed_v6,
             })
             .await?;
-        ensure_helper_ok(resp)
+
+        match resp {
+            HelperResponse::Ok { message, data } => {
+                let applied = data
+                    .get("applied")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let applied_adapters = data
+                    .get("applied_adapters")
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                    .unwrap_or_else(|| {
+                        if applied {
+                            target_adapters.clone()
+                        } else {
+                            Vec::new()
+                        }
+                    });
+                let rolled_back = data
+                    .get("rolled_back")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let rollback_succeeded = data.get("rollback_succeeded").and_then(|v| v.as_bool());
+                let rollback_error = data
+                    .get("rollback_error")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                self.logger.push(
+                    if applied {
+                        LogLevel::Info
+                    } else {
+                        LogLevel::Warn
+                    },
+                    "DNS",
+                    redact_secrets(&message),
+                );
+                Ok(ManualDnsApplyResult {
+                    applied,
+                    applied_adapters,
+                    rolled_back,
+                    rollback_succeeded,
+                    rollback_error,
+                    message,
+                })
+            }
+            HelperResponse::Err { message } => Err(DesktopError::InvalidInput(format!(
+                "elevated helper error: {message}"
+            ))),
+        }
     }
 
     pub async fn restore_system_dns(&self) -> Result<String> {
+        let _route_guard = self.route_op_lock.lock().await;
         if self.is_test {
             self.flags
                 .write()
@@ -330,6 +404,7 @@ impl AppCoordinator {
     }
 
     pub async fn full_reset_dns_nrpt(&self) -> Result<String> {
+        let _route_guard = self.route_op_lock.lock().await;
         if self.is_test {
             self.flags
                 .write()
@@ -402,6 +477,14 @@ impl AppCoordinator {
         &self,
         service: AiService,
     ) -> Result<ServiceProbeResult> {
+        let _route_guard = self.route_op_lock.lock().await;
+        self.run_service_diagnostics_unlocked(service).await
+    }
+
+    pub(super) async fn run_service_diagnostics_unlocked(
+        &self,
+        service: AiService,
+    ) -> Result<ServiceProbeResult> {
         let blocked = self.snapshot_config().blocked_countries;
         let port = self.bridge.bound_port();
         let probe = run_service_diagnostics(port, service, &blocked).await;
@@ -419,6 +502,17 @@ impl AppCoordinator {
         }
         self.emit_route_state();
         Ok(probe)
+    }
+
+    pub async fn run_full_diagnostics_cmd(&self, service: AiService) -> Result<DiagnosticsReport> {
+        let blocked = self.snapshot_config().blocked_countries;
+        let port = self.bridge.bound_port();
+        let apps = self.scan_apps().await?;
+        let shim_exe = self.resolve_shim_exe()?;
+        let backup_dir = self.paths.app_backups_dir();
+        let report =
+            run_full_diagnostics(port, service, &blocked, &apps, &shim_exe, &backup_dir).await;
+        Ok(report)
     }
 
     pub async fn run_client_audit_cmd(&self) -> Result<Vec<ClientAuditItem>> {
@@ -444,4 +538,28 @@ impl AppCoordinator {
     // -------------------------------------------------------------------------
     // Lifecycle & Shutdown
     // -------------------------------------------------------------------------
+}
+
+fn is_virtual_or_tunnel_adapter(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "agentaiproxy",
+        "wintun",
+        "wireguard",
+        "amnezia",
+        "vethernet",
+        "wsl",
+        "docker",
+        "vmware",
+        "virtualbox",
+        "bluetooth",
+        "loopback",
+        "tailscale",
+        "zerotier",
+        "cloudflare warp",
+        "outline",
+        "tun2socks",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }

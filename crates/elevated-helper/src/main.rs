@@ -439,22 +439,84 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
             }
             windows_dns::validate_manual_adapter_ips(&v4, &v6)?;
             state.ensure_dns_snapshot().await?;
-            for adapter in &adapters {
-                windows_dns::apply_manual_adapter_dns(adapter, &v4, &v6).await?;
+            let marker = state.paths.dns_backups_dir().join("manual-dns.active");
+
+            match windows_dns::apply_manual_adapter_dns_batch(&adapters, &v4, &v6).await {
+                Ok(()) => {
+                    state.manual_dns_active = true;
+                    let _ = std::fs::write(&marker, b"1");
+                    Ok(HelperResponse::ok_data(
+                        "manual adapter DNS applied and verified",
+                        serde_json::json!({
+                            "applied": true,
+                            "applied_adapters": adapters,
+                            "rolled_back": false,
+                        }),
+                    ))
+                }
+                Err(apply_err) => {
+                    let snap = state.dns_snapshot.clone();
+                    if let Some(snap) = snap {
+                        match windows_dns::restore_from_snapshot(&snap).await {
+                            Ok(()) => {
+                                state.manual_dns_active = false;
+                                let _ = std::fs::remove_file(&marker);
+                                Ok(HelperResponse::ok_data(
+                                    format!(
+                                        "DNS verification failed; rolled back cleanly: {apply_err}"
+                                    ),
+                                    serde_json::json!({
+                                        "applied": false,
+                                        "applied_adapters": [],
+                                        "failed_error": apply_err.to_string(),
+                                        "rolled_back": true,
+                                        "rollback_succeeded": true,
+                                    }),
+                                ))
+                            }
+                            Err(rb_err) => {
+                                state.manual_dns_active = true;
+                                let _ = std::fs::write(&marker, b"1");
+                                Ok(HelperResponse::ok_data(
+                                    format!(
+                                        "DNS apply failed ({apply_err}); rollback failed: {rb_err}"
+                                    ),
+                                    serde_json::json!({
+                                        "applied": false,
+                                        "applied_adapters": [],
+                                        "failed_error": apply_err.to_string(),
+                                        "rolled_back": true,
+                                        "rollback_succeeded": false,
+                                        "rollback_error": rb_err.to_string(),
+                                    }),
+                                ))
+                            }
+                        }
+                    } else {
+                        Err(apply_err.into())
+                    }
+                }
             }
-            state.manual_dns_active = true;
-            Ok(HelperResponse::ok("manual adapter DNS applied"))
         }
         HelperRequest::RestoreDns => {
             let wintun_stopped = state.stop_wintun_if_running().await?;
-            let snap = state.dns_snapshot.take();
-            if state.manual_dns_active
+            let marker = state.paths.dns_backups_dir().join("manual-dns.active");
+            let persisted_manual = marker.is_file();
+            let snap = state.dns_snapshot.take().or_else(|| {
+                if persisted_manual {
+                    windows_dns::load_latest_snapshot(&state.paths.dns_backups_dir())
+                } else {
+                    None
+                }
+            });
+            if (state.manual_dns_active || persisted_manual)
                 && let Some(snap) = snap
             {
                 windows_dns::restore_from_snapshot(&snap).await?;
             } else {
                 windows_dns::remove_owned_nrpt_and_flush().await?;
             }
+            let _ = std::fs::remove_file(&marker);
             state.nrpt_active = false;
             state.manual_dns_active = false;
             state.shutdown_dns_if_no_wintun();
@@ -466,6 +528,7 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
         HelperRequest::FullResetDns => {
             let wintun_stopped = state.stop_wintun_if_running().await?;
             windows_dns::full_reset_dns_and_nrpt().await?;
+            let _ = std::fs::remove_file(state.paths.dns_backups_dir().join("manual-dns.active"));
             state.dns_snapshot = None;
             state.nrpt_active = false;
             state.manual_dns_active = false;

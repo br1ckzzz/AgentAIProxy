@@ -481,7 +481,7 @@ pub fn verify_and_repair_app(
             let matches_shim = inspected.iter().any(|info| {
                 info.lnk_path == sc.lnk_path
                     && paths_equal_ignore_case(&info.target_path, shim_exe)
-                    && info.arguments.contains(&format!("--launch {app_id}"))
+                    && args_contain_launch_id(&info.arguments, &app_id)
             });
             if !matches_shim {
                 drifted.push(format!("shortcut drift at {}", sc.lnk_path.display()));
@@ -851,6 +851,29 @@ fn cli_shim_filename(app: &AppEntry) -> String {
         AppFamily::Claude => "claude.cmd".to_string(),
         AppFamily::Gemini => "gemini.cmd".to_string(),
         AppFamily::OpenCode => "opencode.cmd".to_string(),
+        AppFamily::Custom => {
+            let base = if !app.id.trim().is_empty() {
+                app.id.as_str()
+            } else {
+                app.exe_path
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("custom-cli")
+            };
+            let clean: String = base
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            format!("{clean}.cmd")
+        }
         _ => {
             let base = app
                 .exe_path
@@ -1146,10 +1169,10 @@ fn apply_shortcut_setup(
     let shortcuts_backup_dir = app_backup_dir.join("shortcuts");
     let mut updated_records = Vec::new();
 
-    for (idx, info) in inspected.into_iter().enumerate() {
+    for info in inspected {
         let points_to_target = paths_equal_ignore_case(&info.target_path, target_exe);
         let already_shimmed = paths_equal_ignore_case(&info.target_path, shim_exe)
-            && info.arguments.contains(&format!("--launch {app_id}"));
+            && args_contain_launch_id(&info.arguments, app_id);
         if !points_to_target && !already_shimmed {
             continue;
         }
@@ -1166,7 +1189,8 @@ fn apply_shortcut_setup(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("shortcut.lnk");
-            let bak_path = shortcuts_backup_dir.join(format!("{idx}-{stem}.bak"));
+            let path_hash = shortcut_path_hash8(&info.lnk_path);
+            let bak_path = shortcuts_backup_dir.join(format!("{path_hash}-{stem}.bak"));
             let bytes = std::fs::read(&info.lnk_path)?;
             write_atomic_bytes(&bak_path, &bytes)?;
             let sha = file_sha256_hex(&bak_path)?;
@@ -1484,10 +1508,58 @@ pub(crate) fn run_powershell_with_env(script: &str, envs: &[(&str, &str)]) -> Re
     Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
 }
 
+fn args_contain_launch_id(arguments: &str, app_id: &str) -> bool {
+    let bytes = arguments.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = arguments[start..].find("--launch") {
+        let idx = start + rel;
+        let before_ok = idx == 0 || bytes[idx - 1].is_ascii_whitespace();
+        let after_flag = idx + "--launch".len();
+        if before_ok {
+            let ws_count = bytes[after_flag..]
+                .iter()
+                .take_while(|b| b.is_ascii_whitespace())
+                .count();
+            if ws_count > 0 {
+                let rest = &arguments[after_flag + ws_count..];
+                if let Some(after_quote) = rest.strip_prefix('"') {
+                    if let Some(tail) = after_quote.strip_prefix(app_id)
+                        && let Some(after_close) = tail.strip_prefix('"')
+                        && after_close
+                            .as_bytes()
+                            .first()
+                            .is_none_or(|b| b.is_ascii_whitespace())
+                    {
+                        return true;
+                    }
+                } else if let Some(tail) = rest.strip_prefix(app_id)
+                    && tail
+                        .as_bytes()
+                        .first()
+                        .is_none_or(|b| b.is_ascii_whitespace())
+                {
+                    return true;
+                }
+            }
+        }
+        start = after_flag;
+    }
+    false
+}
+
+fn shortcut_path_hash8(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+
+    let normalized = path.to_string_lossy().to_lowercase();
+    let digest = Sha256::digest(normalized.as_bytes());
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
 fn normalize_path_segment(raw: &str) -> String {
-    raw.trim()
-        .trim_end_matches(['\\', '/'])
-        .to_ascii_lowercase()
+    raw.trim().trim_end_matches(['\\', '/']).to_lowercase()
 }
 
 /// Prepends `dir` cleanly to a Windows `PATH` list, deduplicating any existing case-insensitive occurrences.
@@ -1520,61 +1592,9 @@ pub fn remove_dir_from_path_value(current: &str, dir: &Path) -> String {
         .join(";")
 }
 
-fn update_user_path_via_powershell(shims_dir: &Path, mode: &str) -> Result<()> {
-    let dir_str = shims_dir.to_string_lossy();
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-$dir = $env:AGENT_AI_SHIMS_DIR
-$mode = $env:AGENT_AI_PATH_MODE
-$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
-if ($null -eq $key) {
-    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
-}
-try {
-    $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
-    try { $kind = $key.GetValueKind('Path') } catch {}
-    $raw = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-    $current = if ($null -eq $raw) { '' } else { [string]$raw }
-    $normTarget = $dir.Trim().TrimEnd('\', '/').ToLowerInvariant()
-    $entries = @()
-    foreach ($part in ($current -split ';')) {
-        $t = $part.Trim()
-        if ([string]::IsNullOrEmpty($t)) { continue }
-        if ($t.TrimEnd('\', '/').ToLowerInvariant() -eq $normTarget) { continue }
-        $entries += $t
-    }
-    if ($mode -eq 'prepend') {
-        $updatedList = @($dir.Trim().TrimEnd('\', '/')) + $entries
-    } else {
-        $updatedList = $entries
-    }
-    $updated = ($updatedList -join ';')
-    if ($updated -ceq $current) { exit 0 }
-    $key.SetValue('Path', $updated, $kind)
-} finally {
-    $key.Close()
-}
-try {
-    Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition '
-[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
-' -ErrorAction Stop
-    $res = [UIntPtr]::Zero
-    [void][Win32.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 0x0002, 150, [ref]$res)
-} catch {}
-"#;
-    run_powershell_with_env(
-        script,
-        &[
-            ("AGENT_AI_SHIMS_DIR", &dir_str),
-            ("AGENT_AI_PATH_MODE", mode),
-        ],
-    )?;
-    Ok(())
-}
-
 fn ensure_shims_dir_in_user_path(shims_dir: &Path) -> Result<()> {
-    update_user_path_via_powershell(shims_dir, "prepend")
+    crate::windows_pac::update_user_path(shims_dir, true)?;
+    Ok(())
 }
 
 fn remove_shims_dir_from_user_path_if_empty(shims_dir: &Path) -> Result<()> {
@@ -1592,5 +1612,63 @@ fn remove_shims_dir_from_user_path_if_empty(shims_dir: &Path) -> Result<()> {
     if has_remaining_shims {
         return Ok(());
     }
-    update_user_path_via_powershell(shims_dir, "remove")
+    crate::windows_pac::update_user_path(shims_dir, false)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::{AppEntry, AppFamily};
+
+    use super::{args_contain_launch_id, cli_shim_filename, normalize_path_segment};
+
+    #[test]
+    fn args_contain_launch_id_enforces_token_boundaries() {
+        assert!(args_contain_launch_id("--launch cursor", "cursor"));
+        assert!(args_contain_launch_id(
+            r#"--launch "cursor" --existing-arg"#,
+            "cursor"
+        ));
+        assert!(
+            !args_contain_launch_id("--launch cursor-nightly", "cursor"),
+            "prefix match must NOT match a different app id"
+        );
+        assert!(
+            !args_contain_launch_id(r#"--launch "cursor-nightly""#, "cursor"),
+            "quoted prefix match must NOT match a different app id"
+        );
+    }
+
+    #[test]
+    fn cli_shim_filename_avoids_custom_app_collisions() {
+        let a = AppEntry {
+            id: "custom-codex-a".to_string(),
+            display_name: "Tool".to_string(),
+            family: AppFamily::Custom,
+            exe_path: Some(PathBuf::from(r"C:\Tools\A\my-cli.exe")),
+            config_path: None,
+            is_cli: true,
+            is_msix: false,
+            installed: true,
+            configured: false,
+            custom: true,
+            chromium_flag_only: false,
+        };
+        let b = AppEntry {
+            id: "custom-codex-b".to_string(),
+            ..a.clone()
+        };
+        assert_ne!(cli_shim_filename(&a), cli_shim_filename(&b));
+        assert!(cli_shim_filename(&a).ends_with(".cmd"));
+    }
+
+    #[test]
+    fn normalize_path_segment_handles_unicode_case_and_trailing_slashes() {
+        assert_eq!(
+            normalize_path_segment(r"C:\Пользователи\User\Shims\"),
+            normalize_path_segment(r"c:\пользователи\user\shims")
+        );
+    }
 }

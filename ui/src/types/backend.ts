@@ -127,6 +127,16 @@ export interface RouteStateSnapshot {
   kill_switch_enabled?: boolean;
   kill_switch_tripped?: boolean;
   route_ready?: boolean;
+  route_pinned?: boolean;
+}
+
+export interface ManualDnsApplyResult {
+  applied: boolean;
+  applied_adapters: string[];
+  rolled_back: boolean;
+  rollback_succeeded: boolean | null;
+  rollback_error: string | null;
+  message: string;
 }
 
 export interface SidecarStatus {
@@ -350,12 +360,27 @@ export interface VerifiedTunnel {
   verified_at_unix: number;
 }
 
+export type ProbeFailureKind =
+  | "dns"
+  | "tls"
+  | "timeout"
+  | "proxy_tunnel"
+  | "geo_blocked"
+  | "bot_challenge"
+  | "policy_or_safety"
+  | "subscription_or_quota"
+  | "redirect_mismatch"
+  | "http_error"
+  | "unknown";
+
 export interface EndpointProbeDetail {
   host: string;
   status: number | null;
   ok: boolean;
   latency_ms: number;
   detail: string;
+  required?: boolean;
+  failure_kind?: ProbeFailureKind | null;
 }
 
 export interface ServiceProbeResult {
@@ -413,6 +438,9 @@ export interface SystemConflictReport {
   proxy_loop_detected: boolean;
   browser_doh_notes: string[];
   summary: string;
+  scan_warnings?: string[];
+  dead_loopback_proxies?: string[];
+  fake_ip_adapters?: string[];
 }
 
 export interface LaunchPrepSummary {

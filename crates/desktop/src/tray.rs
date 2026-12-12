@@ -60,8 +60,13 @@ pub fn format_tray_tooltip(route: &RouteStateSnapshot) -> String {
     } else {
         modes.join("+")
     };
+    let pinned_str = if route.route_pinned {
+        " · Закреплён"
+    } else {
+        ""
+    };
     let full = format!(
-        "AgentAIProxy {version} · {}{meta_str} · {mode_str}",
+        "AgentAIProxy {version} · {}{meta_str}{pinned_str} · {mode_str}",
         route.active_profile_name
     );
     full.chars().take(124).collect()
@@ -349,6 +354,7 @@ mod tests {
             kill_switch_enabled: false,
             kill_switch_tripped: false,
             route_ready: true,
+            route_pinned: false,
         };
         let tip = format_tray_tooltip(&snap);
         assert!(tip.contains(env!("CARGO_PKG_VERSION")));

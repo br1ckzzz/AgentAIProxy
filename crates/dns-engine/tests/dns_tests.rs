@@ -717,3 +717,42 @@ async fn router_clear_cache_evicts_cached_entries() {
     .await
     .expect("test timed out");
 }
+
+#[test]
+fn load_latest_snapshot_reads_newest_valid_snapshot_file() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(windows_dns::load_latest_snapshot(dir.path()).is_none());
+
+    let older = windows_dns::NrptSnapshot {
+        id: "snap-older".to_string(),
+        created_at_unix_ms: 100,
+        reg_backup_path: None,
+        adapters: vec![],
+    };
+    let newer = windows_dns::NrptSnapshot {
+        id: "snap-newer".to_string(),
+        created_at_unix_ms: 500,
+        reg_backup_path: None,
+        adapters: vec![windows_dns::AdapterDnsBackup {
+            interface_alias: "Ethernet".to_string(),
+            interface_index: 5,
+            ipv4_servers: vec!["1.1.1.1".to_string()],
+            ipv6_servers: vec![],
+        }],
+    };
+    std::fs::write(
+        dir.path().join("snapshot-100.json"),
+        serde_json::to_vec(&older).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("broken-999.json"), b"{not-json").unwrap();
+    std::fs::write(
+        dir.path().join("snapshot-500.json"),
+        serde_json::to_vec(&newer).unwrap(),
+    )
+    .unwrap();
+
+    let loaded = windows_dns::load_latest_snapshot(dir.path()).unwrap();
+    assert_eq!(loaded.id, "snap-newer");
+    assert_eq!(loaded.adapters.len(), 1);
+}

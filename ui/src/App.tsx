@@ -20,6 +20,7 @@ import {
   saveRoutingRules,
   scanApps,
   setBridgeConnected,
+  setRoutePinned,
   setTheme,
 } from "./api/tauri";
 import { Sidebar } from "./components/Sidebar";
@@ -430,6 +431,21 @@ export function App() {
     }
   };
 
+  const handleTogglePin = async (pinned: boolean) => {
+    try {
+      await setRoutePinned(pinned);
+      await refreshAll();
+      notify(
+        pinned ? "info" : "success",
+        pinned
+          ? "Текущий маршрут закреплён — автоподбор не переключит его."
+          : "Закрепление маршрута снято.",
+      );
+    } catch (err) {
+      notify("error", String(err));
+    }
+  };
+
   const handleStartDnsBenchmark = async (
     serverIds?: string[],
     verifyApi?: boolean,
@@ -530,6 +546,7 @@ export function App() {
             togglingConnection={togglingConnection}
             onRunAutoRoute={() => void handleRunAutoRoute()}
             onToggleConnection={(connected) => void handleToggleConnection(connected)}
+            onTogglePin={(pinned) => void handleTogglePin(pinned)}
             onTogglePublicPool={(enabled) => void handleTogglePublicPool(enabled)}
             onOpenSettings={() => setActiveTab("connection")}
             onScanApps={refreshApps}

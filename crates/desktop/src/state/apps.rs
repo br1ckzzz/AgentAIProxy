@@ -200,6 +200,22 @@ impl AppCoordinator {
             .map(slugify_identifier)
             .unwrap_or_else(|| format!("custom-{}", slugify_identifier(name)));
 
+        let list = self.list_custom_apps();
+        let existing_manifest = self
+            .paths
+            .app_backups_dir()
+            .join(&id)
+            .join("manifest.json")
+            .is_file();
+        let is_builtin_collision = scan_installed_apps(&[])
+            .into_iter()
+            .any(|a| a.id.eq_ignore_ascii_case(&id));
+        if is_builtin_collision {
+            return Err(DesktopError::InvalidInput(format!(
+                "идентификатор `{id}` занят встроенным приложением"
+            )));
+        }
+
         let entry = AppEntry {
             id: id.clone(),
             display_name: name.to_string(),
@@ -209,18 +225,22 @@ impl AppCoordinator {
             config_path,
             is_cli: input.is_cli,
             is_msix: false,
-            configured: self
-                .paths
-                .app_backups_dir()
-                .join(&id)
-                .join("manifest.json")
-                .is_file(),
+            configured: existing_manifest,
             custom: true,
             chromium_flag_only: false,
         };
 
-        let mut list = self.list_custom_apps();
-        if let Some(existing) = list.iter_mut().find(|a| a.id == entry.id) {
+        let mut list = list;
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|a| a.id.eq_ignore_ascii_case(&entry.id))
+        {
+            if existing_manifest {
+                return Err(DesktopError::InvalidInput(format!(
+                    "приложение `{}` уже настроено — сначала нажмите «Откатить», затем обновляйте запись",
+                    existing.display_name
+                )));
+            }
             *existing = entry.clone();
         } else {
             list.push(entry.clone());
@@ -239,21 +259,38 @@ impl AppCoordinator {
 
     pub fn remove_custom_app(&self, app_id: &str) -> Result<bool> {
         let target = app_id.trim();
-        if target.is_empty() {
+        let clean_id = validate_app_id(target).map_err(|err| {
+            DesktopError::InvalidInput(format!("некорректный id приложения `{target}`: {err}"))
+        })?;
+        let has_manifest = self
+            .paths
+            .app_backups_dir()
+            .join(clean_id)
+            .join("manifest.json")
+            .is_file();
+        if has_manifest {
             return Err(DesktopError::InvalidInput(
-                "app_id must not be empty".to_string(),
+                "Сначала откатите настройки (нажмите «Отменить настройку»), затем удаляйте приложение."
+                    .to_string(),
             ));
         }
+
         let mut list = self.list_custom_apps();
         let before = list.len();
-        list.retain(|a| a.id != target);
+        list.retain(|a| !a.id.eq_ignore_ascii_case(clean_id));
         let removed = list.len() != before;
         if removed {
             self.save_custom_apps(&list)?;
+            let mut overrides = self.list_app_overrides();
+            let ov_before = overrides.len();
+            overrides.retain(|o| !o.id.eq_ignore_ascii_case(clean_id));
+            if overrides.len() != ov_before {
+                let _ = self.save_app_overrides(&overrides);
+            }
             self.logger.push(
                 LogLevel::Info,
                 "Apps",
-                format!("Removed custom app `{target}`"),
+                format!("Removed custom app `{clean_id}`"),
             );
         }
         Ok(removed)

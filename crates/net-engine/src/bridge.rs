@@ -187,6 +187,22 @@ impl BridgeState {
         )
     }
 
+    fn upstream_kind_label(&self) -> &'static str {
+        match self.current_upstream() {
+            UpstreamTarget::Direct => "direct",
+            UpstreamTarget::SmartDnsDirect { .. } => "smart_dns",
+            UpstreamTarget::Xray { .. } => "xray",
+            _ => "proxy",
+        }
+    }
+
+    fn proxy_all_foreign_enabled(&self) -> bool {
+        self.routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .proxy_all_foreign
+    }
+
     fn trip_kill_switch_if_enabled(&self) {
         if self.kill_switch_enabled() && !self.kill_switch_tripped.swap(true, Ordering::AcqRel) {
             self.log(
@@ -214,7 +230,7 @@ impl BridgeState {
         if let Some(header_lines) = connect_headers
             && !self.is_paused()
             && !self.kill_switch_tripped()
-            && action == RouteAction::Direct
+            && matches!(action, RouteAction::Direct | RouteAction::SmartDns)
             && ((has_geo_probe_header(header_lines) && is_geo_probe_host(host))
                 || (has_sidecar_fetch_header(header_lines)
                     && is_pinned_sidecar_download_host(host)))
@@ -645,12 +661,19 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
 
     if target == "/extension-mode" || target.starts_with("/extension-mode?") {
         if method.eq_ignore_ascii_case("GET") {
+            let tripped = state.kill_switch_tripped();
+            let paused = state.is_paused();
+            let upstream_kind = state.upstream_kind_label();
+            let upstream_ok = !tripped && !paused && !state.is_direct_upstream();
             let body = format!(
-                "{{\"full_proxy\":{},\"kill_switch\":{},\"paused\":{},\"tripped\":{}}}",
+                "{{\"bridge_id\":\"agentaiproxy\",\"full_proxy\":{},\"proxy_all_foreign\":{},\"kill_switch\":{},\"paused\":{},\"tripped\":{},\"upstream_kind\":\"{}\",\"upstream_ok\":{}}}",
                 state.full_proxy_mode(),
+                state.proxy_all_foreign_enabled(),
                 state.kill_switch_enabled(),
-                state.is_paused(),
-                state.kill_switch_tripped()
+                paused,
+                tripped,
+                upstream_kind,
+                upstream_ok
             );
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",

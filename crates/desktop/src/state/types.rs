@@ -132,6 +132,19 @@ pub struct RouteStateSnapshot {
     pub kill_switch_tripped: bool,
     #[serde(default)]
     pub route_ready: bool,
+    #[serde(default)]
+    pub route_pinned: bool,
+}
+
+/// Structured result of manual Windows adapter DNS application (with rollback details on error).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualDnsApplyResult {
+    pub applied: bool,
+    pub applied_adapters: Vec<String>,
+    pub rolled_back: bool,
+    pub rollback_succeeded: Option<bool>,
+    pub rollback_error: Option<String>,
+    pub message: String,
 }
 
 /// Verification and presence status for a pinned sidecar binary (`xray.exe`, `wintun.dll`).

@@ -8,19 +8,23 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_ai_proxy_core::{
-    AiService, DpiStrategy, ProfileKind, ProxyProfile, RoutingConfig, SecretStore, SocksVersion,
-    XrayProtocol, XraySummary,
+    AiService, AmneziaWgSummary, DpiStrategy, ProfileKind, ProxyProfile, RoutingConfig,
+    SecretStore, SocksVersion, XrayProtocol, XraySummary,
 };
 use agent_ai_proxy_net_engine::Result as NetResult;
-use agent_ai_proxy_net_engine::autoroute::{AutoRouteRequest, AutoRouter, ProbePhase, RouteTier};
+use agent_ai_proxy_net_engine::autoroute::{
+    AutoRouteRequest, AutoRouter, ProbePhase, RouteTier, clear_all_node_cooldowns,
+    is_node_in_cooldown, record_node_cooldown,
+};
 use agent_ai_proxy_net_engine::bridge::{AsyncDomainLookup, LocalProxyBridge};
 use agent_ai_proxy_net_engine::finder::{
     TunnelCache, TunnelFinder, VerifiedTunnel, default_public_proxy_sources, parse_proxy_feed,
 };
 use agent_ai_proxy_net_engine::probe::{
-    EndpointProbeDetail, ServiceEndpointSpec, ServiceProbeResult, contains_geo_block_marker,
-    endpoint_specs_for_service, evaluate_probe_verdict, parse_cloudflare_trace, parse_ipinfo_json,
-    probe_tcp_endpoint, verify_service_endpoints_via_proxy,
+    EndpointProbeDetail, ProbeFailureKind, ServiceEndpointSpec, ServiceProbeResult,
+    classify_probe_failure, contains_geo_block_marker, endpoint_specs_for_service,
+    evaluate_probe_verdict, parse_cloudflare_trace, parse_ipinfo_json, probe_tcp_endpoint,
+    verify_service_endpoints_via_proxy,
 };
 use agent_ai_proxy_net_engine::upstream::UpstreamTarget;
 use agent_ai_proxy_net_engine::xray_supervisor::XraySupervisor;
@@ -599,6 +603,7 @@ async fn verify_service_endpoints_handles_redirects_geoblock_bodies_and_ipinfo_f
         allow_2xx: false,
         allowed_statuses: vec![400],
         allowed_redirect_host: Some("accounts.google.com"),
+        required: true,
     }];
     let res_ok = verify_service_endpoints_via_proxy(
         bridge.bound_port(),
@@ -624,6 +629,7 @@ async fn verify_service_endpoints_handles_redirects_geoblock_bodies_and_ipinfo_f
         allow_2xx: false,
         allowed_statuses: vec![400],
         allowed_redirect_host: Some("accounts.google.com"),
+        required: true,
     }];
     let res_bad_redir = verify_service_endpoints_via_proxy(
         bridge.bound_port(),
@@ -647,6 +653,7 @@ async fn verify_service_endpoints_handles_redirects_geoblock_bodies_and_ipinfo_f
         allow_2xx: false,
         allowed_statuses: vec![400],
         allowed_redirect_host: None,
+        required: true,
     }];
     let res_geo = verify_service_endpoints_via_proxy(
         bridge.bound_port(),
@@ -1249,6 +1256,7 @@ async fn verify_service_endpoints_races_cloudflare_and_ipinfo_concurrently() {
         allow_2xx: false,
         allowed_statuses: vec![400],
         allowed_redirect_host: Some("accounts.google.com"),
+        required: true,
     }];
     let res = tokio::time::timeout(
         Duration::from_secs(2),
@@ -1472,6 +1480,7 @@ async fn verify_service_endpoints_races_reverse_ipinfo_hang_and_cf_ok() {
         allow_2xx: true,
         allowed_statuses: Vec::new(),
         allowed_redirect_host: None,
+        required: true,
     }];
     let started = std::time::Instant::now();
     let res = tokio::time::timeout(
@@ -1693,5 +1702,284 @@ async fn autoroute_prefer_dpi_first_falls_back_through_smart_dns_and_outcome_rol
         *strict_tiers.lock().unwrap(),
         vec![RouteTier::PrivateProfile]
     );
+    bridge.shutdown();
+}
+
+#[test]
+fn probe_failure_classification_and_required_vs_advisory_verdict() {
+    let codex_specs = endpoint_specs_for_service(AiService::Codex);
+    assert!(
+        codex_specs
+            .iter()
+            .any(|s| s.host == "api.openai.com" && s.required),
+        "api.openai.com must be required for Codex"
+    );
+    assert!(
+        codex_specs
+            .iter()
+            .any(|s| s.host == "chatgpt.com" && !s.required),
+        "chatgpt.com must be advisory (required=false) for Codex"
+    );
+
+    let claude_specs = endpoint_specs_for_service(AiService::Claude);
+    assert!(
+        claude_specs
+            .iter()
+            .any(|s| s.host == "api.anthropic.com" && s.required)
+    );
+    assert!(
+        claude_specs
+            .iter()
+            .any(|s| s.host == "claude.ai" && !s.required)
+    );
+
+    assert_eq!(
+        classify_probe_failure("HTTP 403 (cf-mitigated challenge)"),
+        ProbeFailureKind::BotChallenge
+    );
+    assert_eq!(
+        classify_probe_failure("HTTP 403 prohibited_content"),
+        ProbeFailureKind::PolicyOrSafety
+    );
+    assert_eq!(
+        classify_probe_failure("HTTP 429 insufficient_quota"),
+        ProbeFailureKind::SubscriptionOrQuota
+    );
+    assert_eq!(
+        classify_probe_failure("HTTP 403 geo-blocked: region is not supported"),
+        ProbeFailureKind::GeoBlocked
+    );
+
+    // Advisory host failing with Cloudflare bot challenge must NOT fail overall Codex verdict
+    let advisory_details = vec![
+        EndpointProbeDetail::ok("api.openai.com", 401, 45).with_required(true),
+        EndpointProbeDetail::failed("chatgpt.com", Some(403), 60, "cf-mitigated")
+            .with_required(false)
+            .with_failure_kind(ProbeFailureKind::BotChallenge),
+    ];
+    let ok_verdict = evaluate_probe_verdict(&advisory_details, Some("NL"), &["RU".to_string()]);
+    assert!(
+        ok_verdict.ok,
+        "advisory failure must not fail required verdict: {:?}",
+        ok_verdict.failure
+    );
+    assert_eq!(ok_verdict.classify_failure(), None);
+
+    // Required endpoint failing must fail even when advisory passes
+    let req_fail_details = vec![
+        EndpointProbeDetail::failed("api.openai.com", None, 120, "operation timed out")
+            .with_required(true),
+        EndpointProbeDetail::ok("chatgpt.com", 200, 30).with_required(false),
+    ];
+    let fail_verdict = evaluate_probe_verdict(&req_fail_details, Some("NL"), &[]);
+    assert!(!fail_verdict.ok);
+    assert_eq!(
+        fail_verdict.classify_failure(),
+        Some(ProbeFailureKind::Timeout)
+    );
+}
+
+#[tokio::test]
+async fn autoroute_skips_tcp_precheck_for_amneziawg_and_node_cooldown_and_poststart_kill_switch_recover()
+ {
+    clear_all_node_cooldowns();
+    let cooldown_key = "test-node-cooldown-key";
+    assert!(!is_node_in_cooldown(cooldown_key));
+    record_node_cooldown(cooldown_key);
+    assert!(is_node_in_cooldown(cooldown_key));
+    clear_all_node_cooldowns();
+
+    // Closed local port for TCP vs UDP pre-check behavior comparison
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+
+    let routing = Arc::new(RwLock::new(RoutingConfig::default()));
+    let bridge = Arc::new(
+        LocalProxyBridge::start(
+            0,
+            None,
+            UpstreamTarget::Direct,
+            routing.clone(),
+            DpiStrategy::Off,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+
+    let socks_profile = ProxyProfile {
+        id: "dead-socks".to_string(),
+        name: "Dead SOCKS".to_string(),
+        kind: ProfileKind::Socks {
+            version: SocksVersion::V5,
+            host: "127.0.0.1".to_string(),
+            port: dead_port,
+            secret_ref: None,
+        },
+        enabled: true,
+        last_latency_ms: None,
+        last_country: None,
+        subscription_id: None,
+    };
+    let awg_profile = ProxyProfile {
+        id: "udp-awg".to_string(),
+        name: "UDP AWG".to_string(),
+        kind: ProfileKind::AmneziaWg {
+            raw_config_secret_ref: "missing-secret".to_string(),
+            summary: AmneziaWgSummary {
+                host: "127.0.0.1".to_string(),
+                port: dead_port,
+                address: None,
+                obfuscated: true,
+                remark: None,
+            },
+        },
+        enabled: true,
+        last_latency_ms: None,
+        last_country: None,
+        subscription_id: None,
+    };
+
+    let req = AutoRouteRequest {
+        service: AiService::Codex,
+        current_profile_id: None,
+        profiles: vec![socks_profile, awg_profile],
+        dpi_strategy: DpiStrategy::Off,
+        blocked_countries: Vec::new(),
+        public_pool_enabled: false,
+        public_sources: Vec::new(),
+        cache_path: None,
+        cache_max_age_secs: 60,
+        probe_timeout: Duration::from_secs(1),
+        xray_bin: None,
+        wireproxy_bin: None,
+        allow_unpinned_xray: true,
+        secrets: None,
+        strict_proxy_only: true,
+        prefer_dpi_first: false,
+        bridge: Some(bridge.clone()),
+        routing: routing.clone(),
+        dns_lookup: None,
+        xray_slot: None,
+    };
+
+    let outcome = AutoRouter::select_and_verify_outcome(req, |_| {})
+        .await
+        .unwrap();
+    assert!(!outcome.probe.ok);
+    let socks_attempt = outcome
+        .attempts
+        .iter()
+        .find(|a| a.candidate_label == "Dead SOCKS")
+        .expect("Dead SOCKS attempt recorded");
+    assert!(
+        socks_attempt.detail.contains("недоступен"),
+        "expected TCP pre-check failure for SOCKS, got: {}",
+        socks_attempt.detail
+    );
+    let awg_attempt = outcome
+        .attempts
+        .iter()
+        .find(|a| a.candidate_label == "UDP AWG")
+        .expect("UDP AWG attempt recorded");
+    assert!(
+        !awg_attempt.detail.contains("недоступен"),
+        "UDP AmneziaWG must skip TCP pre-check and fail at wireproxy/secret stage instead, got: {}",
+        awg_attempt.detail
+    );
+
+    // Pre-tripped kill switch must not deadlock PostStart when testing a proxy candidate
+    bridge.set_kill_switch(true);
+    bridge.set_kill_switch_tripped(true);
+    assert!(bridge.kill_switch_tripped());
+
+    // Live HTTP CONNECT echo proxy so bridge's PostStart probe goes through non-Direct upstream
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_port = upstream_listener.local_addr().unwrap().port();
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_port = srv_listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = srv_listener.accept().await {
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = upstream_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf).await;
+                let _ = c
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+
+    let live_proxy = ProxyProfile {
+        id: "live-http".to_string(),
+        name: "Live HTTP".to_string(),
+        kind: ProfileKind::Http {
+            host: "127.0.0.1".to_string(),
+            port: up_port,
+            tls: false,
+            secret_ref: None,
+        },
+        enabled: true,
+        last_latency_ms: None,
+        last_country: None,
+        subscription_id: None,
+    };
+
+    let ks_req = AutoRouteRequest {
+        service: AiService::Codex,
+        current_profile_id: None,
+        profiles: vec![live_proxy],
+        dpi_strategy: DpiStrategy::Off,
+        blocked_countries: Vec::new(),
+        public_pool_enabled: false,
+        public_sources: Vec::new(),
+        cache_path: None,
+        cache_max_age_secs: 60,
+        probe_timeout: Duration::from_secs(1),
+        xray_bin: None,
+        wireproxy_bin: None,
+        allow_unpinned_xray: true,
+        secrets: None,
+        strict_proxy_only: true,
+        prefer_dpi_first: false,
+        bridge: Some(bridge.clone()),
+        routing,
+        dns_lookup: None,
+        xray_slot: None,
+    };
+    let ks_res = AutoRouter::select_and_verify_with_probe_outcome(
+        ks_req,
+        |_| {},
+        move |_phase, _tier, _label, _target, _dpi| async move {
+            ServiceProbeResult {
+                ok: srv_port > 0,
+                latency_ms: 12,
+                exit_ip: Some("203.0.113.10".to_string()),
+                exit_country: Some("NL".to_string()),
+                details: vec![EndpointProbeDetail::ok("api.openai.com", 200, 12)],
+                failure: None,
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(ks_res.probe.ok);
+    assert!(
+        !bridge.kill_switch_tripped(),
+        "successful PostStart on tunnel candidate must clear kill_switch_tripped"
+    );
+
     bridge.shutdown();
 }

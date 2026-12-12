@@ -10,6 +10,7 @@ import type {
   DpiStrategy,
   LogEntry,
   LogLevel,
+  ProbeFailureKind,
   RouteTier,
 } from "../types/backend";
 
@@ -692,6 +693,24 @@ export function parseDomainRulesText(text: string): DomainRule[] {
     }
   }
   return out;
+}
+
+export function formatProbeFailureKind(kind?: ProbeFailureKind | null): string | null {
+  if (!kind) return null;
+  const map: Record<ProbeFailureKind, string> = {
+    dns: "DNS",
+    tls: "TLS",
+    timeout: "Таймаут",
+    proxy_tunnel: "Прокси-туннель",
+    geo_blocked: "Гео-блок",
+    bot_challenge: "Антибот (Cloudflare)",
+    policy_or_safety: "Политика / фильтр",
+    subscription_or_quota: "Подписка / квота",
+    redirect_mismatch: "Редирект",
+    http_error: "HTTP / портал",
+    unknown: "Неизвестно",
+  };
+  return map[kind] ?? null;
 }
 
 export function redactPreviewText(text: string): string {

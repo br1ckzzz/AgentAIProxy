@@ -244,6 +244,8 @@ pub struct AppConfig {
     pub wintun_allowed_exes: Option<Vec<String>>,
     #[serde(default)]
     pub kill_switch_enabled: bool,
+    #[serde(default)]
+    pub route_pinned: bool,
     pub theme: ThemeMode,
     pub check_prereleases: bool,
     pub github_pat_secret_ref: Option<String>,
@@ -270,6 +272,7 @@ impl Default for AppConfig {
             wintun_enabled: false,
             wintun_allowed_exes: None,
             kill_switch_enabled: false,
+            route_pinned: false,
             theme: ThemeMode::System,
             check_prereleases: false,
             github_pat_secret_ref: None,
@@ -278,6 +281,28 @@ impl Default for AppConfig {
             subscriptions: Vec::new(),
             antigravity_accounts: Vec::new(),
             active_antigravity_account_id: None,
+        }
+    }
+}
+
+impl AppConfig {
+    /// Reconciles cross-field invariants after loading persisted JSON.
+    pub fn sanitize(&mut self) {
+        if self.route_pinned {
+            let valid_pin =
+                self.active_profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty() && *id != "public-pool")
+                    .is_some_and(|id| {
+                        id == "direct"
+                            || self.profiles.iter().any(|p| {
+                                p.id == id && p.enabled && p.kind != ProfileKind::PublicPool
+                            })
+                    });
+            if !valid_pin {
+                self.route_pinned = false;
+            }
         }
     }
 }
@@ -322,6 +347,7 @@ impl ConfigStore {
         match serde_json::from_str::<AppConfig>(&raw) {
             Ok(mut cfg) if cfg.version == CONFIG_VERSION => {
                 ensure_google_flow_domains(&mut cfg.routing);
+                cfg.sanitize();
                 Ok(cfg)
             }
             Ok(cfg) => {

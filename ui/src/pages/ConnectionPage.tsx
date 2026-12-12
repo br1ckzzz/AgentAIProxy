@@ -20,6 +20,7 @@ import {
   setBridgeConnected,
   setKillSwitch,
   setProxyAllForeign,
+  setRoutePinned,
   toggleSplitWintun,
   toggleWindowsPac,
   toggleWindowsProxyEnv,
@@ -51,6 +52,7 @@ import {
   formatCountryBadge,
   formatDomainRulesText,
   formatLatency,
+  formatProbeFailureKind,
   formatRouteTier,
   hasVlessConnectionParamsChanged,
   parseDomainRulesText,
@@ -798,6 +800,21 @@ export function ConnectionPage({
               ))}
             </ul>
           )}
+          {lastActionResult.probe.details.length > 0 && (
+            <ul style={{ margin: "6px 0 0 18px", padding: 0, fontSize: 12 }}>
+              {lastActionResult.probe.details.map((d) => {
+                const kindLabel = formatProbeFailureKind(d.failure_kind);
+                return (
+                  <li key={d.host} className="mono">
+                    {d.ok ? "✓" : "✕"} {d.host}
+                    {d.required === false ? " (опц.)" : ""}: {d.detail}
+                    {!d.ok && kindLabel ? ` [${kindLabel}]` : ""} (
+                    {formatLatency(d.latency_ms)})
+                  </li>
+                );
+              })}
+            </ul>
+          )}
         </div>
       )}
 
@@ -1132,6 +1149,41 @@ export function ConnectionPage({
               закрываются. Нажмите «Подключить» или «Автоподбор маршрута» для возобновления.
             </div>
           )}
+
+          <div className="switch-card">
+            <div className="switch-card-info">
+              <span className="switch-card-title">Закрепить текущий маршрут (Pin Route)</span>
+              <span className="switch-card-desc">
+                Блокирует автоподбор маршрута, автоподбор DPI и автоматический сброс на резервный
+                маршрут, пока закрепление не снято или выбранный профиль не удалён.
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={Boolean(state.route.route_pinned)}
+              aria-label="Закрепить текущий маршрут"
+              className={`toggle${state.route.route_pinned ? " on" : ""}`}
+              disabled={isBusy}
+              onClick={async () => {
+                setBusyKey("route_pinned");
+                try {
+                  const next = await setRoutePinned(!state.route.route_pinned);
+                  await onRefreshAll();
+                  onNotify(
+                    next.route_pinned ? "info" : "success",
+                    next.route_pinned
+                      ? "Текущий маршрут закреплён."
+                      : "Закрепление маршрута снято.",
+                  );
+                } catch (err) {
+                  onNotify("error", String(err));
+                } finally {
+                  setBusyKey(null);
+                }
+              }}
+            />
+          </div>
 
           <div className="switch-card">
             <div className="switch-card-info">

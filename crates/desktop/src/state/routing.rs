@@ -206,6 +206,11 @@ impl AppCoordinator {
 
         let updated_cfg = {
             let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
+            if profile.id == "public-pool"
+                || (c.route_pinned && c.active_profile_id.as_deref() != Some(profile.id.as_str()))
+            {
+                c.route_pinned = false;
+            }
             c.active_profile_id = Some(profile.id.clone());
             c.clone()
         };
@@ -232,12 +237,57 @@ impl AppCoordinator {
         Ok((snap, old_xray))
     }
 
+    pub async fn set_route_pinned(&self, pinned: bool) -> Result<RouteStateSnapshot> {
+        let _route_guard = self.route_op_lock.lock().await;
+        let (prev_pinned, updated_cfg) = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            if pinned {
+                let active_id = cfg
+                    .active_profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("");
+                if active_id.is_empty() || active_id == "public-pool" {
+                    return Err(DesktopError::InvalidInput(
+                        "Закрепить можно только конкретный выбранный профиль или Direct/SmartDNS (не публичный пул).".to_string(),
+                    ));
+                }
+            }
+            let prev = cfg.route_pinned;
+            cfg.route_pinned = pinned;
+            (prev, cfg.clone())
+        };
+        if let Err(err) = self.persist_config(&updated_cfg) {
+            self.config
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .route_pinned = prev_pinned;
+            return Err(err);
+        }
+        self.logger.push(
+            LogLevel::Info,
+            "Routing",
+            if pinned {
+                "Route pinned: auto-route failover disabled until unpinned"
+            } else {
+                "Route unpinned: auto-route switching re-enabled"
+            },
+        );
+        self.emit_route_state();
+        Ok(self.route_state_snapshot())
+    }
+
     pub async fn run_auto_route(
         &self,
         service: AiService,
         public_pool_enabled: Option<bool>,
     ) -> Result<AutoRouteResult> {
         let _route_guard = self.route_op_lock.lock().await;
+        if self.snapshot_config().route_pinned {
+            return Err(DesktopError::InvalidInput(
+                "Маршрут закреплён. Снимите закрепление, чтобы выполнить автоподбор другого маршрута.".to_string(),
+            ));
+        }
         self.run_auto_route_locked(service, public_pool_enabled, false, true)
             .await
     }
@@ -249,6 +299,11 @@ impl AppCoordinator {
         auto_apply_launch: bool,
     ) -> Result<ActionRouteResult> {
         let _route_guard = self.route_op_lock.lock().await;
+        if self.snapshot_config().route_pinned {
+            return Err(DesktopError::InvalidInput(
+                "Маршрут закреплён. Снимите закрепление, чтобы выполнить автоподбор другого маршрута.".to_string(),
+            ));
+        }
         if !self.is_test {
             let _ = self.scan_external_vpn_proxies().await;
         }
@@ -289,8 +344,10 @@ impl AppCoordinator {
             .ok_or_else(|| DesktopError::NotFound(format!("profile `{profile_id}` not found")))?;
 
         let remote = profile_remote_endpoint(&profile.kind);
-        // Fast TCP pre-check BEFORE mutating active route/bridge or downloading/starting Xray.
-        if let Some((host, port)) = &remote {
+        let is_udp_tunnel = matches!(profile.kind, ProfileKind::AmneziaWg { .. });
+        // Fast TCP pre-check BEFORE mutating active route/bridge or downloading/starting Xray
+        // (skip for UDP WireGuard/AmneziaWG profiles).
+        if !is_udp_tunnel && let Some((host, port)) = &remote {
             let is_local = is_loopback_host(host);
             if !self.is_test || is_local {
                 let tcp_start = std::time::Instant::now();
@@ -341,7 +398,7 @@ impl AppCoordinator {
         let probe = if let Some((host, _)) = &remote {
             let is_local = is_loopback_host(host);
             if !self.is_test {
-                match self.run_service_diagnostics_cmd(service).await {
+                match self.run_service_diagnostics_unlocked(service).await {
                     Ok(p) => p,
                     Err(err) => ServiceProbeResult {
                         ok: false,
@@ -372,7 +429,7 @@ impl AppCoordinator {
                 }
             }
         } else if !self.is_test {
-            match self.run_service_diagnostics_cmd(service).await {
+            match self.run_service_diagnostics_unlocked(service).await {
                 Ok(p) => p,
                 Err(err) => ServiceProbeResult {
                     ok: false,
@@ -635,21 +692,21 @@ impl AppCoordinator {
         let mut summary = LaunchPrepSummary::default();
 
         if self.is_test {
-            summary.pac_enabled = self.toggle_windows_pac(true).await.is_ok();
-            summary.proxy_env_enabled = self.toggle_windows_proxy_env(true).await.is_ok();
+            summary.pac_enabled = self.toggle_windows_pac_locked(true).await.is_ok();
+            summary.proxy_env_enabled = self.toggle_windows_proxy_env_locked(true).await.is_ok();
             summary.extension_synced = self.export_browser_extension_cmd(None).is_ok();
             let cfg = self.snapshot_config();
             if cfg.wintun_enabled {
                 if self.route_state_snapshot().split_wintun_enabled {
                     summary.wintun_enabled = true;
-                } else if let Ok(enabled) = self.toggle_split_wintun(true).await {
+                } else if let Ok(enabled) = self.toggle_split_wintun_locked(true).await {
                     summary.wintun_enabled = enabled;
                 }
             }
             return summary;
         }
 
-        match self.toggle_windows_pac(true).await {
+        match self.toggle_windows_pac_locked(true).await {
             Ok(enabled) => summary.pac_enabled = enabled,
             Err(err) => {
                 summary.pac_enabled = self.route_state_snapshot().windows_pac_enabled;
@@ -657,7 +714,7 @@ impl AppCoordinator {
             }
         }
 
-        match self.toggle_windows_proxy_env(true).await {
+        match self.toggle_windows_proxy_env_locked(true).await {
             Ok(enabled) => summary.proxy_env_enabled = enabled,
             Err(err) => {
                 summary.proxy_env_enabled = self.route_state_snapshot().windows_proxy_env_enabled;
@@ -686,7 +743,7 @@ impl AppCoordinator {
                 summary.wintun_enabled = true;
                 self.sync_elevated_runtime_if_active().await;
             } else {
-                match self.toggle_split_wintun(true).await {
+                match self.toggle_split_wintun_locked(true).await {
                     Ok(enabled) => summary.wintun_enabled = enabled,
                     Err(err) => {
                         let note = redact_secrets(&err.to_string());
@@ -826,13 +883,39 @@ impl AppCoordinator {
         // Use a dedicated temporary slot so `AutoRouter` never drops an old `XraySupervisor`
         // while holding `self.xray_slot` on a Tokio worker thread.
         let temp_xray_slot: Arc<Mutex<Option<XraySupervisor>>> = Arc::new(Mutex::new(None));
+        let (scoped_profiles, scoped_public_pool, scoped_prefer_dpi, scoped_strict_proxy) =
+            if cfg.route_pinned {
+                let pinned_id = cfg.active_profile_id.as_deref().unwrap_or("direct");
+                let only_pinned: Vec<_> = cfg
+                    .profiles
+                    .iter()
+                    .filter(|p| p.id == pinned_id)
+                    .cloned()
+                    .collect();
+                let pinned_is_direct_like = only_pinned.first().is_some_and(|p| {
+                    matches!(p.kind, ProfileKind::Direct | ProfileKind::SmartDnsOnly)
+                });
+                (
+                    only_pinned,
+                    false,
+                    false,
+                    cfg.kill_switch_enabled || !pinned_is_direct_like,
+                )
+            } else {
+                (
+                    cfg.profiles.clone(),
+                    cfg.public_pool_enabled,
+                    prefer_dpi_first,
+                    cfg.kill_switch_enabled,
+                )
+            };
         let req = AutoRouteRequest {
             service,
             current_profile_id: cfg.active_profile_id.clone(),
-            profiles: cfg.profiles.clone(),
+            profiles: scoped_profiles,
             dpi_strategy: cfg.dpi_strategy.clone(),
             blocked_countries: cfg.blocked_countries.clone(),
-            public_pool_enabled: cfg.public_pool_enabled,
+            public_pool_enabled: scoped_public_pool,
             public_sources: cfg.public_sources.clone(),
             cache_path: Some(self.paths.tunnel_cache_file()),
             cache_max_age_secs: 1800,
@@ -845,8 +928,8 @@ impl AppCoordinator {
             dns_lookup: Some(Arc::clone(&self.dns_lookup)),
             bridge: Some(Arc::clone(&self.bridge)),
             xray_slot: Some(Arc::clone(&temp_xray_slot)),
-            prefer_dpi_first,
-            strict_proxy_only: cfg.kill_switch_enabled,
+            prefer_dpi_first: scoped_prefer_dpi,
+            strict_proxy_only: scoped_strict_proxy,
         };
 
         let app_handle = self.current_app_handle();
@@ -855,10 +938,25 @@ impl AppCoordinator {
                 let _ = h.emit(EVENT_AUTOROUTE_PROGRESS, &progress);
             }
         };
-        let mut res = if fail_on_all_failed {
-            AutoRouter::select_and_verify(req, on_progress).await?
+        let outcome = if fail_on_all_failed {
+            AutoRouter::select_and_verify(req, on_progress).await
         } else {
-            AutoRouter::select_and_verify_outcome(req, on_progress).await?
+            AutoRouter::select_and_verify_outcome(req, on_progress).await
+        };
+        let mut res = match outcome {
+            Ok(r) => r,
+            Err(err) => {
+                let stale_xray = temp_xray_slot
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take();
+                if let Some(mut sup) = stale_xray {
+                    let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
+                }
+                self.sync_kill_switch_trip_from_state();
+                self.emit_route_state();
+                return Err(err.into());
+            }
         };
 
         if res.probe.ok {
@@ -1058,6 +1156,11 @@ impl AppCoordinator {
     }
 
     pub async fn toggle_windows_pac(&self, enabled: bool) -> Result<bool> {
+        let _route_guard = self.route_op_lock.lock().await;
+        self.toggle_windows_pac_locked(enabled).await
+    }
+
+    pub(super) async fn toggle_windows_pac_locked(&self, enabled: bool) -> Result<bool> {
         if enabled {
             self.clear_pause_state();
         }
@@ -1090,6 +1193,11 @@ impl AppCoordinator {
     }
 
     pub async fn toggle_windows_proxy_env(&self, enabled: bool) -> Result<bool> {
+        let _route_guard = self.route_op_lock.lock().await;
+        self.toggle_windows_proxy_env_locked(enabled).await
+    }
+
+    pub(super) async fn toggle_windows_proxy_env_locked(&self, enabled: bool) -> Result<bool> {
         if enabled {
             self.clear_pause_state();
         }
@@ -1122,6 +1230,11 @@ impl AppCoordinator {
     }
 
     pub async fn toggle_split_wintun(&self, enabled: bool) -> Result<bool> {
+        let _route_guard = self.route_op_lock.lock().await;
+        self.toggle_split_wintun_locked(enabled).await
+    }
+
+    pub(super) async fn toggle_split_wintun_locked(&self, enabled: bool) -> Result<bool> {
         if enabled {
             self.clear_pause_state();
         }
@@ -1239,6 +1352,7 @@ impl AppCoordinator {
         wintun_allowed_exes: Option<Vec<String>>,
         public_pool_enabled: Option<bool>,
     ) -> Result<RoutingConfig> {
+        let _route_guard = self.route_op_lock.lock().await;
         let updated = {
             let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
             cfg.routing = routing.clone();
@@ -1275,6 +1389,7 @@ impl AppCoordinator {
     }
 
     pub async fn set_proxy_all_foreign(&self, enabled: bool) -> Result<RouteStateSnapshot> {
+        let _route_guard = self.route_op_lock.lock().await;
         if enabled {
             self.clear_pause_state();
         }
@@ -1294,10 +1409,10 @@ impl AppCoordinator {
         if !self.is_test {
             let pac_active = self.route_state_snapshot().windows_pac_enabled;
             if enabled || pac_active {
-                let _ = self.toggle_windows_pac(true).await;
+                let _ = self.toggle_windows_pac_locked(true).await;
             }
         } else if enabled {
-            let _ = self.toggle_windows_pac(true).await;
+            let _ = self.toggle_windows_pac_locked(true).await;
         }
 
         self.sync_elevated_runtime_if_active().await;
@@ -1364,8 +1479,8 @@ impl AppCoordinator {
                 return Ok(self.route_state_snapshot());
             }
 
-            let _ = self.toggle_windows_pac(false).await;
-            let _ = self.toggle_windows_proxy_env(false).await;
+            let _ = self.toggle_windows_pac_locked(false).await;
+            let _ = self.toggle_windows_proxy_env_locked(false).await;
 
             if !self.is_test {
                 let (was_winws, was_tun, was_nrpt) = {
@@ -1436,7 +1551,7 @@ impl AppCoordinator {
         Ok(self.route_state_snapshot())
     }
 
-    fn sync_kill_switch_trip_from_state(&self) {
+    pub(super) fn sync_kill_switch_trip_from_state(&self) {
         if !self.bridge.kill_switch_enabled() {
             self.bridge.set_kill_switch_tripped(false);
             return;
@@ -1456,6 +1571,7 @@ impl AppCoordinator {
     /// Enables or disables strict fail-closed Kill Switch protection without killing any app
     /// processes: AI/foreign traffic is blocked (`503`) whenever bypass connectivity is absent.
     pub async fn set_kill_switch(&self, enabled: bool) -> Result<RouteStateSnapshot> {
+        let _route_guard = self.route_op_lock.lock().await;
         let updated = {
             let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
             cfg.kill_switch_enabled = enabled;
@@ -1467,7 +1583,7 @@ impl AppCoordinator {
 
         let _ = self.export_browser_extension_cmd(None);
         if !self.is_test && self.route_state_snapshot().windows_pac_enabled {
-            let _ = self.toggle_windows_pac(true).await;
+            let _ = self.toggle_windows_pac_locked(true).await;
         }
         self.logger.push(
             LogLevel::Info,

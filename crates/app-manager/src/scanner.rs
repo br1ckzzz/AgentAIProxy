@@ -162,10 +162,10 @@ pub fn scan_installed_apps_in(
     for custom in custom_apps {
         let mut item = custom.clone();
         item.custom = true;
-        if let Some(exe) = &item.exe_path {
-            item.installed = exe.is_file();
-        }
-        item.configured = is_configured_in_backups(roots, &item.id);
+        item.installed = item.exe_path.as_ref().is_some_and(|p| p.is_file());
+        item.configured = crate::validate_app_id(&item.id)
+            .ok()
+            .is_some_and(|clean| is_configured_in_backups(roots, clean));
         push_unique(&mut entries, &mut seen_ids, item);
     }
 
@@ -173,16 +173,19 @@ pub fn scan_installed_apps_in(
 }
 
 fn push_unique(entries: &mut Vec<AppEntry>, seen: &mut HashSet<String>, entry: AppEntry) {
-    if seen.insert(entry.id.clone()) {
+    if seen.insert(entry.id.to_ascii_lowercase()) {
         entries.push(entry);
     }
 }
 
 fn is_configured_in_backups(roots: &ScanRoots, app_id: &str) -> bool {
+    let Ok(clean) = crate::validate_app_id(app_id) else {
+        return false;
+    };
     roots
         .backup_dir
         .as_ref()
-        .is_some_and(|dir| dir.join(app_id).join("manifest.json").is_file())
+        .is_some_and(|dir| dir.join(clean).join("manifest.json").is_file())
 }
 
 fn pick_preferred_config(candidates: Vec<PathBuf>) -> Option<PathBuf> {
@@ -476,26 +479,39 @@ fn scan_vscodium(roots: &ScanRoots) -> AppEntry {
 fn scan_codex_desktop(roots: &ScanRoots, query_msix: bool) -> AppEntry {
     let mut exe_path: Option<PathBuf> = None;
     let mut installed = false;
+    let mut is_msix = false;
 
-    if query_msix && let Some(pkg_root) = query_msix_package_path(CODEX_MSIX_PACKAGE_FAMILY) {
-        installed = true;
-        let manifest_path = pkg_root.join("AppxManifest.xml");
-        if let Ok(xml) = std::fs::read_to_string(&manifest_path) {
-            let meta = parse_appx_manifest_metadata(&xml);
-            if let Some(alias) = meta.execution_alias
-                && let Some(local) = &roots.local_appdata
-            {
-                let alias_path = local.join("Microsoft").join("WindowsApps").join(&alias);
-                if alias_path.is_file() {
-                    exe_path = Some(alias_path);
+    if query_msix {
+        for family in [
+            CODEX_MSIX_PACKAGE_FAMILY,
+            "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0",
+        ] {
+            if let Some(pkg_root) = query_msix_package_path(family) {
+                installed = true;
+                is_msix = true;
+                let manifest_path = pkg_root.join("AppxManifest.xml");
+                if let Ok(xml) = std::fs::read_to_string(&manifest_path) {
+                    let meta = parse_appx_manifest_metadata(&xml);
+                    if let Some(alias) = meta.execution_alias
+                        && let Some(local) = &roots.local_appdata
+                    {
+                        let alias_path = local.join("Microsoft").join("WindowsApps").join(&alias);
+                        if alias_path.is_file() {
+                            exe_path = Some(alias_path);
+                        }
+                    }
+                    if exe_path.is_none()
+                        && let Some(rel_exe) = meta.executable
+                    {
+                        let normalized_rel = rel_exe.trim_start_matches(['/', '\\']);
+                        let candidate = pkg_root.join(normalized_rel);
+                        if candidate.is_file() {
+                            exe_path = Some(candidate);
+                        }
+                    }
                 }
-            }
-            if exe_path.is_none()
-                && let Some(rel_exe) = meta.executable
-            {
-                let candidate = pkg_root.join(rel_exe);
-                if candidate.is_file() {
-                    exe_path = Some(candidate);
+                if exe_path.is_some() {
+                    break;
                 }
             }
         }
@@ -514,10 +530,39 @@ fn scan_codex_desktop(roots: &ScanRoots, query_msix: bool) -> AppEntry {
                 .join("Microsoft")
                 .join("WindowsApps")
                 .join("Codex.exe"),
+            local
+                .join("Microsoft")
+                .join("WindowsApps")
+                .join("ChatGPT.exe"),
         ];
         if let Some(found) = first_existing_file(&alias_candidates) {
             exe_path = Some(found);
             installed = true;
+            is_msix = true;
+        }
+    }
+
+    if exe_path.is_none() {
+        let win32_found = first_existing_file(&candidate_paths(
+            roots,
+            &[
+                (RootKind::LocalAppData, r"Programs\ChatGPT\ChatGPT.exe"),
+                (
+                    RootKind::LocalAppData,
+                    r"Programs\ChatGPT Classic\ChatGPT Classic.exe",
+                ),
+                (RootKind::ProgramFiles, r"ChatGPT\ChatGPT.exe"),
+                (
+                    RootKind::ProgramFiles,
+                    r"ChatGPT Classic\ChatGPT Classic.exe",
+                ),
+                (RootKind::LocalAppData, r"Programs\Codex\Codex.exe"),
+            ],
+        ));
+        if let Some(found) = win32_found {
+            exe_path = Some(found);
+            installed = true;
+            is_msix = false;
         }
     }
 
@@ -531,7 +576,7 @@ fn scan_codex_desktop(roots: &ScanRoots, query_msix: bool) -> AppEntry {
         exe_path,
         config_path: None,
         is_cli: false,
-        is_msix: true,
+        is_msix,
         installed,
         configured,
         custom: false,
@@ -605,6 +650,38 @@ fn scan_gemini_desktop(roots: &ScanRoots) -> AppEntry {
 
 fn scan_codex_cli(roots: &ScanRoots) -> AppEntry {
     let mut candidates = find_in_path(roots, &["codex.exe", "codex.cmd", "codex.bat"]);
+    if let Some(profile) = &roots.user_profile {
+        candidates.push(profile.join(".codex").join("bin").join("codex.exe"));
+        candidates.push(profile.join(".codex").join("codex.exe"));
+        candidates.push(profile.join("scoop").join("shims").join("codex.exe"));
+        candidates.push(profile.join("scoop").join("shims").join("codex.cmd"));
+        candidates.push(profile.join(".bun").join("bin").join("codex.exe"));
+    }
+    if let Some(local) = &roots.local_appdata {
+        candidates.push(
+            local
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join("codex.exe"),
+        );
+        candidates.push(local.join("pnpm").join("codex.cmd"));
+        candidates.push(local.join("pnpm").join("codex.exe"));
+        let winget_pkgs = local.join("Microsoft").join("WinGet").join("Packages");
+        if let Ok(rd) = std::fs::read_dir(&winget_pkgs) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.contains("openai.codex") || name.starts_with("codex") {
+                    candidates.push(entry.path().join("codex.exe"));
+                    if let Ok(sub) = std::fs::read_dir(entry.path()) {
+                        for nested in sub.flatten() {
+                            candidates.push(nested.path().join("codex.exe"));
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Some(appdata) = &roots.appdata {
         candidates.push(appdata.join("npm").join("codex.cmd"));
         candidates.push(appdata.join("npm").join("codex.exe"));
@@ -634,10 +711,31 @@ fn scan_claude_code(roots: &ScanRoots) -> AppEntry {
     if let Some(profile) = &roots.user_profile {
         candidates.push(profile.join(".local").join("bin").join("claude.exe"));
         candidates.push(profile.join(".claude").join("local").join("claude.exe"));
+        candidates.push(profile.join("scoop").join("shims").join("claude.exe"));
+        candidates.push(profile.join("scoop").join("shims").join("claude.cmd"));
     }
     if let Some(appdata) = &roots.appdata {
+        // Embedded Claude Code binary managed by Claude Desktop
+        let cc_root = appdata.join("Claude").join("claude-code");
+        if let Ok(rd) = std::fs::read_dir(&cc_root) {
+            let mut versions: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            versions.sort();
+            versions.reverse();
+            for ver_dir in versions {
+                candidates.push(ver_dir.join("claude.exe"));
+            }
+        }
         candidates.push(appdata.join("npm").join("claude.cmd"));
         candidates.push(appdata.join("npm").join("claude.exe"));
+    }
+    if let Some(local) = &roots.local_appdata {
+        candidates.push(
+            local
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join("claude.exe"),
+        );
     }
     let exe_path = first_existing_file(&candidates);
     let installed = exe_path.is_some();

@@ -14,6 +14,7 @@ import type {
 import {
   formatCountryBadge,
   formatLatency,
+  formatProbeFailureKind,
   formatServiceLabel,
   redactPreviewText,
 } from "../utils/uiHelpers";
@@ -51,8 +52,11 @@ export function DiagnosticsPage({
         lines.push(`  Причина: ${serviceProbe.failure}`);
       }
       for (const d of serviceProbe.details) {
+        const optTag = d.required === false ? "[опц.] " : "";
+        const kindLabel = !d.ok ? formatProbeFailureKind(d.failure_kind) : null;
+        const kindTag = kindLabel ? `[${kindLabel}] ` : "";
         lines.push(
-          `  - ${d.ok ? "[OK]" : "[ERR]"} ${d.host} -> ${d.detail} (${formatLatency(d.latency_ms)})`,
+          `  - ${d.ok ? "[OK]" : "[ERR]"} ${optTag}${kindTag}${d.host} -> ${d.detail} (${formatLatency(d.latency_ms)})`,
         );
       }
       lines.push("");
@@ -79,6 +83,17 @@ export function DiagnosticsPage({
       );
       lines.push(`  Fake-IP DNS обнаружен: ${conflicts.has_fake_ip_dns ? "да" : "нет"}`);
       lines.push(`  Петля прокси: ${conflicts.proxy_loop_detected ? "ДА" : "нет"}`);
+      if (conflicts.fake_ip_adapters && conflicts.fake_ip_adapters.length > 0) {
+        lines.push(`  Fake-IP адаптеры: ${conflicts.fake_ip_adapters.join(", ")}`);
+      }
+      if (conflicts.dead_loopback_proxies && conflicts.dead_loopback_proxies.length > 0) {
+        lines.push(`  Мёртвые loopback-прокси: ${conflicts.dead_loopback_proxies.join(", ")}`);
+      }
+      if (conflicts.scan_warnings && conflicts.scan_warnings.length > 0) {
+        for (const warn of conflicts.scan_warnings) {
+          lines.push(`  - Предупреждение сканирования: ${warn}`);
+        }
+      }
       for (const note of conflicts.browser_doh_notes) {
         lines.push(`  - Браузер DoH: ${note}`);
       }
@@ -243,6 +258,20 @@ export function DiagnosticsPage({
                 {serviceProbe?.failure && (
                   <div className="inline-alert danger">{serviceProbe.failure}</div>
                 )}
+                {serviceProbe && serviceProbe.details.length > 0 && (
+                  <ul style={{ margin: "6px 0 0 18px", padding: 0, fontSize: 12 }}>
+                    {serviceProbe.details.map((d) => {
+                      const kindLabel = !d.ok ? formatProbeFailureKind(d.failure_kind) : null;
+                      return (
+                        <li key={d.host} className="mono">
+                          {d.ok ? "✓" : "✕"} {d.host}
+                          {d.required === false ? " (опц.)" : ""}: {d.detail}
+                          {kindLabel ? ` [${kindLabel}]` : ""} ({formatLatency(d.latency_ms)})
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
               </div>
 
               <div className="card">
@@ -251,7 +280,10 @@ export function DiagnosticsPage({
                   {conflicts ? (
                     <span
                       className={`pill ${
-                        conflicts.proxy_loop_detected || conflicts.port_53_in_use_by
+                        conflicts.proxy_loop_detected ||
+                        conflicts.port_53_in_use_by ||
+                        (conflicts.dead_loopback_proxies?.length ?? 0) > 0 ||
+                        (conflicts.scan_warnings?.length ?? 0) > 0
                           ? "pill-warn"
                           : "pill-success"
                       }`}
@@ -271,6 +303,20 @@ export function DiagnosticsPage({
                         ? conflicts.active_vpn_adapters.join(", ")
                         : "нет"}
                     </div>
+                    {conflicts.fake_ip_adapters && conflicts.fake_ip_adapters.length > 0 && (
+                      <div>Fake-IP адаптеры: {conflicts.fake_ip_adapters.join(", ")}</div>
+                    )}
+                    {conflicts.dead_loopback_proxies &&
+                      conflicts.dead_loopback_proxies.length > 0 && (
+                        <div style={{ color: "var(--warn)" }}>
+                          Мёртвые loopback-прокси: {conflicts.dead_loopback_proxies.join(", ")}
+                        </div>
+                      )}
+                    {conflicts.scan_warnings && conflicts.scan_warnings.length > 0 && (
+                      <div style={{ color: "var(--warn)" }}>
+                        Предупреждения: {conflicts.scan_warnings.join("; ")}
+                      </div>
+                    )}
                     <div>Заметки DoH браузеров: {conflicts.browser_doh_notes.length}</div>
                   </div>
                 )}

@@ -43,7 +43,8 @@ const VPN_ADAPTER_KEYWORDS: &[&str] = &[
 ];
 
 /// Host-level network, adapter, DNS, proxy, and browser conflict diagnostics.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SystemConflictReport {
     pub port_53_in_use_by: Option<String>,
     pub active_vpn_adapters: Vec<String>,
@@ -51,6 +52,12 @@ pub struct SystemConflictReport {
     pub proxy_loop_detected: bool,
     pub browser_doh_notes: Vec<String>,
     pub summary: String,
+    #[serde(default)]
+    pub scan_warnings: Vec<String>,
+    #[serde(default)]
+    pub dead_loopback_proxies: Vec<String>,
+    #[serde(default)]
+    pub fake_ip_adapters: Vec<String>,
 }
 
 /// Verification result for a single discovered or configured client application.
@@ -116,6 +123,9 @@ pub async fn run_full_diagnostics(
         proxy_loop_detected: false,
         browser_doh_notes: Vec::new(),
         summary: "System conflict scan failed".to_string(),
+        scan_warnings: vec!["System conflict background task panicked".to_string()],
+        dead_loopback_proxies: Vec::new(),
+        fake_ip_adapters: Vec::new(),
     });
 
     let mut report = DiagnosticsReport {
@@ -183,7 +193,8 @@ pub fn find_running_desktop_apps(apps: &[AppEntry]) -> Vec<String> {
 /// loops, and Chromium browser DoH settings without modifying system or browser files.
 pub fn run_system_conflict_scan(bridge_port: u16) -> SystemConflictReport {
     let port_53_in_use_by = net_inspect::find_port_53_listener();
-    let (active_vpn_adapters, has_fake_ip_dns) = inspect_adapters_and_dns();
+    let (active_vpn_adapters, fake_ip_adapters, mut scan_warnings) = inspect_adapters_and_dns();
+    let has_fake_ip_dns = !fake_ip_adapters.is_empty();
 
     let proxy_enable = windows_pac::reg_read_dword(INTERNET_SETTINGS_SUBKEY, "ProxyEnable")
         .ok()
@@ -195,13 +206,27 @@ pub fn run_system_conflict_scan(bridge_port: u16) -> SystemConflictReport {
         .ok()
         .flatten();
 
-    let proxy_loop_detected = detect_wininet_proxy_loop(
+    let mut dead_loopback_proxies = Vec::new();
+    let proxy_loop_detected = detect_wininet_proxy_loop_detailed(
         proxy_enable,
         proxy_server.as_deref(),
         auto_config_url.as_deref(),
         bridge_port,
         is_loopback_port_alive,
+        &mut dead_loopback_proxies,
     );
+
+    if let Ok(Some(env_proxy)) = windows_pac::reg_read_sz("Environment", "HTTPS_PROXY") {
+        for port in extract_loopback_ports(&env_proxy) {
+            if port != bridge_port && !is_loopback_port_alive(port) {
+                let note =
+                    format!("HKCU\\Environment HTTPS_PROXY -> 127.0.0.1:{port} (unreachable)");
+                if !dead_loopback_proxies.contains(&note) {
+                    dead_loopback_proxies.push(note);
+                }
+            }
+        }
+    }
 
     let browser_doh_notes = scan_browser_doh_notes();
     let summary = build_conflict_summary(
@@ -210,7 +235,10 @@ pub fn run_system_conflict_scan(bridge_port: u16) -> SystemConflictReport {
         has_fake_ip_dns,
         proxy_loop_detected,
         &browser_doh_notes,
+        &scan_warnings,
     );
+    scan_warnings.sort();
+    scan_warnings.dedup();
 
     SystemConflictReport {
         port_53_in_use_by,
@@ -219,6 +247,9 @@ pub fn run_system_conflict_scan(bridge_port: u16) -> SystemConflictReport {
         proxy_loop_detected,
         browser_doh_notes,
         summary,
+        scan_warnings,
+        dead_loopback_proxies,
+        fake_ip_adapters,
     }
 }
 
@@ -336,12 +367,37 @@ pub fn detect_wininet_proxy_loop(
     bridge_port: u16,
     probe_port_alive: impl Fn(u16) -> bool,
 ) -> bool {
+    let mut dead = Vec::new();
+    detect_wininet_proxy_loop_detailed(
+        proxy_enable,
+        proxy_server,
+        auto_config_url,
+        bridge_port,
+        probe_port_alive,
+        &mut dead,
+    )
+}
+
+fn detect_wininet_proxy_loop_detailed(
+    proxy_enable: Option<u32>,
+    proxy_server: Option<&str>,
+    auto_config_url: Option<&str>,
+    bridge_port: u16,
+    probe_port_alive: impl Fn(u16) -> bool,
+    dead_out: &mut Vec<String>,
+) -> bool {
+    let mut hit = false;
     if proxy_enable == Some(1)
         && let Some(server) = proxy_server
     {
         for port in extract_loopback_ports(server) {
-            if port == bridge_port || !probe_port_alive(port) {
-                return true;
+            if port == bridge_port {
+                hit = true;
+            } else if !probe_port_alive(port) {
+                dead_out.push(format!(
+                    "WinINET ProxyServer 127.0.0.1:{port} (unreachable)"
+                ));
+                hit = true;
             }
         }
     }
@@ -349,12 +405,15 @@ pub fn detect_wininet_proxy_loop(
     if let Some(pac_url) = auto_config_url {
         for port in extract_loopback_ports(pac_url) {
             if !probe_port_alive(port) {
-                return true;
+                dead_out.push(format!(
+                    "WinINET AutoConfigURL 127.0.0.1:{port} (unreachable)"
+                ));
+                hit = true;
             }
         }
     }
 
-    false
+    hit
 }
 
 /// Parses a Chromium `Local State` JSON payload and returns a diagnostic note if DoH is enabled.
@@ -458,7 +517,7 @@ struct PsAdapterSnapshot {
     #[serde(default)]
     adapters: Vec<PsAdapterItem>,
     #[serde(default)]
-    dns_servers: Vec<String>,
+    dns_servers: Vec<PsAdapterDnsItem>,
 }
 
 #[derive(Deserialize)]
@@ -469,31 +528,55 @@ struct PsAdapterItem {
     description: String,
 }
 
-fn inspect_adapters_and_dns() -> (Vec<String>, bool) {
+#[derive(Deserialize)]
+struct PsAdapterDnsItem {
+    #[serde(default)]
+    adapter: String,
+    #[serde(default)]
+    servers: Vec<String>,
+}
+
+fn inspect_adapters_and_dns() -> (Vec<String>, Vec<String>, Vec<String>) {
     let script = r#"
-$ErrorActionPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
 $adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | ForEach-Object {
     [PSCustomObject]@{
         name = [string]$_.Name
         description = [string]$_.InterfaceDescription
     }
 })
-$dns = @(Get-DnsClientServerAddress -AddressFamily IPv4 | ForEach-Object { $_.ServerAddresses } | Where-Object { $_ })
+$dns = @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object {
+    [PSCustomObject]@{
+        adapter = [string]$_.InterfaceAlias
+        servers = @($_.ServerAddresses | Where-Object { $_ })
+    }
+})
 [PSCustomObject]@{
     adapters = $adapters
     dns_servers = $dns
 } | ConvertTo-Json -Depth 4 -Compress
 "#;
 
-    let Ok(stdout) = run_powershell_with_env(script, &[]) else {
-        return (Vec::new(), false);
+    let mut warnings = Vec::new();
+    let stdout = match run_powershell_with_env(script, &[]) {
+        Ok(s) => s,
+        Err(err) => {
+            warnings.push(format!("Adapter/DNS inspection unavailable: {err}"));
+            return (Vec::new(), Vec::new(), warnings);
+        }
     };
     let trimmed = stdout.trim();
     if trimmed.is_empty() || trimmed == "null" {
-        return (Vec::new(), false);
+        return (Vec::new(), Vec::new(), warnings);
     }
-    let Ok(snapshot) = serde_json::from_str::<PsAdapterSnapshot>(trimmed) else {
-        return (Vec::new(), false);
+    let snapshot = match serde_json::from_str::<PsAdapterSnapshot>(trimmed) {
+        Ok(s) => s,
+        Err(err) => {
+            warnings.push(format!(
+                "Failed to parse adapter/DNS inspection JSON: {err}"
+            ));
+            return (Vec::new(), Vec::new(), warnings);
+        }
     };
 
     let mut vpns = Vec::new();
@@ -508,8 +591,19 @@ $dns = @(Get-DnsClientServerAddress -AddressFamily IPv4 | ForEach-Object { $_.Se
         }
     }
 
-    let fake_ip = snapshot.dns_servers.iter().any(|ip| is_fake_ip_dns(ip));
-    (vpns, fake_ip)
+    let mut fake_ip_adapters = Vec::new();
+    for item in snapshot.dns_servers {
+        let lower = item.adapter.to_ascii_lowercase();
+        if lower.contains("agentaiproxy") {
+            continue;
+        }
+        if item.servers.iter().any(|ip| is_fake_ip_dns(ip)) {
+            fake_ip_adapters.push(item.adapter);
+        }
+    }
+    fake_ip_adapters.sort();
+    fake_ip_adapters.dedup();
+    (vpns, fake_ip_adapters, warnings)
 }
 
 fn build_conflict_summary(
@@ -518,6 +612,7 @@ fn build_conflict_summary(
     fake_ip: bool,
     proxy_loop: bool,
     doh_notes: &[String],
+    scan_warnings: &[String],
 ) -> String {
     let mut issues = Vec::new();
     if let Some(proc_name) = port_53 {
@@ -537,6 +632,9 @@ fn build_conflict_summary(
             "{} browser DoH configuration note(s)",
             doh_notes.len()
         ));
+    }
+    if !scan_warnings.is_empty() {
+        issues.push(format!("{} scan warning(s)", scan_warnings.len()));
     }
 
     if issues.is_empty() {

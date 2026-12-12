@@ -1281,3 +1281,84 @@ async fn launch_app_requires_ready_route() {
     .await
     .expect("test timed out");
 }
+
+#[tokio::test]
+async fn route_pinning_blocks_autoroute_until_unpinned_and_custom_app_requires_rollback_before_remove()
+ {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        let socks_id = coord
+            .import_uri("socks5://127.0.0.1:19988#PinnedProfile")
+            .await
+            .unwrap();
+        coord.activate_profile(&socks_id).await.unwrap();
+        let pinned = coord.set_route_pinned(true).await.unwrap();
+        assert!(pinned.route_pinned);
+
+        // AutoRoute must refuse to override a pinned route
+        let ar_err = coord
+            .run_auto_route(agent_ai_proxy_core::AiService::Codex, Some(true))
+            .await
+            .expect_err("pinned route must block auto_route");
+        assert!(ar_err.to_string().contains("закрепл"));
+
+        // Deleting the active pinned profile clears route_pinned automatically
+        coord.delete_profile(&socks_id).await.unwrap();
+        assert!(!coord.route_state_snapshot().route_pinned);
+
+        // Structured ManualDnsApplyResult in test mode
+        let dns_res = coord
+            .apply_manual_adapter_dns_cmd(
+                vec!["Ethernet".to_string()],
+                vec!["1.1.1.1".to_string()],
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert!(dns_res.applied);
+        assert_eq!(dns_res.applied_adapters, vec!["Ethernet".to_string()]);
+        assert!(!dns_res.rolled_back);
+
+        // Configured custom app cannot be removed until rolled back
+        let custom_exe = tmp.path().join("CustomPin").join("tool.exe");
+        let custom_cfg = tmp.path().join("CustomPin").join("settings.json");
+        std::fs::create_dir_all(custom_exe.parent().unwrap()).unwrap();
+        std::fs::write(&custom_exe, b"exe").unwrap();
+        std::fs::write(&custom_cfg, b"{}").unwrap();
+        let test_shim = tmp
+            .path()
+            .join("local")
+            .join("bin")
+            .join("agent-ai-shim.exe");
+        std::fs::create_dir_all(test_shim.parent().unwrap()).unwrap();
+        std::fs::write(&test_shim, b"MZ-test-shim").unwrap();
+
+        let app = coord
+            .add_custom_app(CustomAppInput {
+                id: Some("custom-pin-remove".to_string()),
+                display_name: "Custom Pin Remove".to_string(),
+                family: None,
+                exe_path: custom_exe.to_string_lossy().into_owned(),
+                config_path: Some(custom_cfg.to_string_lossy().into_owned()),
+                is_cli: false,
+            })
+            .unwrap();
+        coord.setup_app_cmd(&app.id).await.unwrap();
+
+        let rm_err = coord
+            .remove_custom_app(&app.id)
+            .expect_err("remove_custom_app must block deletion while configured");
+        assert!(rm_err.to_string().contains("Отменить настройку"));
+
+        coord.rollback_app_cmd(&app.id).await.unwrap();
+        assert!(coord.remove_custom_app(&app.id).unwrap());
+
+        coord.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}

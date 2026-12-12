@@ -285,6 +285,7 @@ impl AppCoordinator {
     }
 
     pub async fn recover_internet_cmd(&self, dry_run: bool) -> Result<RecoveryReport> {
+        let _route_guard = self.route_op_lock.lock().await;
         let backup_dir = self.paths.app_backups_dir();
         let custom_apps = self.list_custom_apps();
         let overrides = self.list_app_overrides();
@@ -326,6 +327,7 @@ impl AppCoordinator {
                 let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
                 cfg.wintun_enabled = false;
                 cfg.kill_switch_enabled = false;
+                cfg.route_pinned = false;
                 cfg.clone()
             };
             self.bridge.set_kill_switch(false);

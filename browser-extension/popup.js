@@ -107,7 +107,7 @@ function classifyTabHost(urlStr, state) {
     return { host, route: "direct" };
   }
   const blockedMode = state.status === "kill_switch_blocked";
-  if (state.fullProxyMode) {
+  if (state.fullProxyMode || state.proxyAllForeign) {
     return { host, route: blockedMode ? "blocked" : "bridge" };
   }
   const rules = state.activePacRules || {};
@@ -304,6 +304,12 @@ function buildRecheckFeedback(state) {
   const addr = `127.0.0.1:${state.bridgePort || 18080}`;
   if (state.status === "pac_active") {
     const latency = typeof state.latencyMs === "number" ? ` · ${state.latencyMs} мс` : "";
+    if (state.error) {
+      return {
+        message: `Мост отвечает (${addr}${latency}): ${state.error}`,
+        kind: "warn"
+      };
+    }
     return {
       message: `Мост отвечает (${addr}${latency})`,
       kind: "ok"
@@ -337,11 +343,7 @@ function buildRecheckFeedback(state) {
 document.getElementById("toggleBtn").addEventListener("click", async () => {
   setBusy("toggle", true);
   try {
-    const stored = await chrome.storage.local.get({ enabled: true });
-    const resp = await chrome.runtime.sendMessage({
-      type: "toggle",
-      enabled: !stored.enabled
-    });
+    const resp = await chrome.runtime.sendMessage({ type: "toggle" });
     if (!resp || !resp.ok || !resp.state) {
       setFeedback((resp && resp.error) || "Не удалось переключить режим", "err");
       await renderState();
@@ -366,12 +368,7 @@ document.getElementById("toggleBtn").addEventListener("click", async () => {
 document.getElementById("fullModeBtn").addEventListener("click", async () => {
   setBusy("full", true);
   try {
-    const stored = await chrome.storage.local.get({ fullProxyMode: false });
-    const nextFull = !stored.fullProxyMode;
-    const resp = await chrome.runtime.sendMessage({
-      type: "setFullProxyMode",
-      fullProxyMode: nextFull
-    });
+    const resp = await chrome.runtime.sendMessage({ type: "setFullProxyMode" });
     if (!resp || !resp.ok || !resp.state) {
       setFeedback((resp && resp.error) || "Не удалось переключить режим браузера", "err");
       await renderState();
@@ -432,10 +429,14 @@ async function initPopup() {
         if (resp && resp.ok && resp.state) {
           await renderState(resp.state);
         } else {
-          await renderState(cached);
+          await renderState(
+            cached,
+            (resp && resp.error) || undefined,
+            resp && resp.error ? "err" : "neutral"
+          );
         }
-      } catch (_err) {
-        await renderState(cached);
+      } catch (err) {
+        await renderState(cached, String(err), "err");
       } finally {
         setBusy("refresh", false);
       }

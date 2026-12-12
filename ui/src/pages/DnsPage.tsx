@@ -242,17 +242,36 @@ export function DnsPage({
     setBusyKey("manual_dns");
     try {
       const adapters = parseLinesOrCsv(manualAdaptersText);
-      const msg = await applyManualAdapterDns({
+      const res = await applyManualAdapterDns({
         adapters,
         ipv4: validated.value.ipv4,
         ipv6: validated.value.ipv6,
       });
-      setManualModalOpen(false);
-      await onRefreshState();
-      onNotify("success", msg || "Ручные DNS-адреса применены к адаптерам.");
+      if (res.applied) {
+        setManualModalOpen(false);
+        onNotify(
+          "success",
+          res.message ||
+            `Ручные DNS-адреса применены (${res.applied_adapters.join(", ") || "адаптеры"}).`,
+        );
+      } else {
+        const rollbackNote = res.rolled_back
+          ? res.rollback_succeeded
+            ? " · Выполнен авто-откат DNS."
+            : ` · Ошибка авто-отката: ${res.rollback_error ?? "неизвестно"}`
+          : "";
+        const fullMsg = `${res.message || "Не удалось применить DNS к адаптерам."}${rollbackNote}`;
+        setManualError(fullMsg);
+        onNotify("warn", fullMsg);
+      }
     } catch (err) {
       setManualError(String(err));
     } finally {
+      try {
+        await onRefreshState();
+      } catch {
+        // Ignore secondary refresh error
+      }
       setBusyKey(null);
     }
   };

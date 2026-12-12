@@ -135,6 +135,7 @@ fn main() -> ExitCode {
             commands::set_proxy_all_foreign,
             commands::set_bridge_connected,
             commands::set_kill_switch,
+            commands::set_route_pinned,
             commands::save_bridge_ports,
             commands::list_subscriptions,
             commands::add_subscription,
@@ -162,6 +163,7 @@ fn main() -> ExitCode {
             commands::run_service_diagnostics,
             commands::run_client_audit,
             commands::run_system_conflict_scan,
+            commands::run_full_diagnostics,
             commands::check_antigravity_preflight,
             commands::scan_external_vpn_proxies,
             // Antigravity Accounts & Quotas (Tab 6)

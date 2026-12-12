@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use agent_ai_proxy_core::{
     AiService, DpiStrategy, ProfileKind, ProxyProfile, RoutingConfig, SecretStore, SocksVersion,
@@ -25,6 +26,62 @@ use crate::xray_uri::parse_share_uri;
 use crate::{NetError, Result};
 
 const DEFAULT_CACHE_MAX_AGE_SECS: i64 = 1800;
+const NODE_COOLDOWN_SECS: u64 = 90;
+
+fn cooldown_map() -> &'static Mutex<HashMap<String, Instant>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Marks a profile or tunnel URI as recently failed so AutoRoute deprioritizes it for 90s.
+pub fn record_node_cooldown(key: &str) {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = cooldown_map().lock() {
+        guard.insert(
+            trimmed.to_string(),
+            Instant::now() + Duration::from_secs(NODE_COOLDOWN_SECS),
+        );
+    }
+}
+
+/// Clears any active cooldown for `key` (called when a profile/tunnel passes live verification).
+pub fn clear_node_cooldown(key: &str) {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = cooldown_map().lock() {
+        guard.remove(trimmed);
+    }
+}
+
+/// Returns `true` if `key` is currently within its 90-second post-failure cooldown window.
+pub fn is_node_in_cooldown(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let now = Instant::now();
+    if let Ok(mut guard) = cooldown_map().lock()
+        && let Some(&until) = guard.get(trimmed)
+    {
+        if now < until {
+            return true;
+        }
+        guard.remove(trimmed);
+    }
+    false
+}
+
+/// Clears all recorded node cooldowns (intended for tests).
+pub fn clear_all_node_cooldowns() {
+    if let Ok(mut guard) = cooldown_map().lock() {
+        guard.clear();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -127,6 +184,8 @@ struct PlannedCandidate {
     label: String,
     target_label: String,
     remote_endpoint: Option<(String, u16)>,
+    remote_is_udp: bool,
+    cooldown_key: Option<String>,
     upstream: CandidateUpstream,
     dpi: DpiStrategy,
     tunnel: Option<VerifiedTunnel>,
@@ -378,7 +437,7 @@ impl AutoRouter {
             });
 
             let scan_progress_cb = Arc::new(Mutex::new(on_progress));
-            let scanned = TunnelFinder::scan_fresh(
+            let scan_result = TunnelFinder::scan_fresh(
                 &sources,
                 req.service,
                 &mut cache,
@@ -397,10 +456,23 @@ impl AutoRouter {
                     }
                 },
             )
-            .await?;
+            .await;
 
-            if let Some(cache_path) = &req.cache_path {
-                let _ = cache.save_atomic(cache_path);
+            let scanned = match scan_result {
+                Ok(list) => list,
+                Err(err) => {
+                    if let (Some(bridge), Some((prev_up, prev_dpi))) = (&req.bridge, &prev_state) {
+                        bridge.swap_upstream(prev_up.clone());
+                        bridge.swap_dpi(prev_dpi.clone());
+                    }
+                    return Err(err);
+                }
+            };
+
+            if let Some(cache_path) = &req.cache_path
+                && let Err(e) = cache.save_atomic(cache_path)
+            {
+                tracing::warn!("Failed to persist scanned tunnel cache: {e}");
             }
 
             if scanned.is_empty() {
@@ -413,15 +485,22 @@ impl AutoRouter {
                 });
             }
 
+            let mut failed_scanned_uris = Vec::new();
             for tunnel in scanned {
+                if failed_cached_uris.iter().any(|u| u == &tunnel.uri) {
+                    continue;
+                }
                 if let Ok((upstream, host, port, _)) = parse_proxy_uri_to_upstream(&tunnel.uri) {
                     let safe_label = redact_secrets(&tunnel.uri);
+                    let tunnel_uri = tunnel.uri.clone();
                     let candidate = PlannedCandidate {
                         tier: RouteTier::PublicPool,
                         profile_id: Some("public-pool".to_string()),
                         label: safe_label.clone(),
                         target_label: safe_label,
                         remote_endpoint: Some((host, port)),
+                        remote_is_udp: false,
+                        cooldown_key: Some(tunnel_uri.clone()),
                         upstream: CandidateUpstream::Ready(upstream),
                         dpi: DpiStrategy::Off,
                         tunnel: Some(tunnel),
@@ -437,8 +516,21 @@ impl AutoRouter {
                     )
                     .await
                     {
+                        if !failed_scanned_uris.is_empty() {
+                            cache.remove_uris(&failed_scanned_uris);
+                            if let Some(cache_path) = &req.cache_path {
+                                let _ = cache.save_atomic(cache_path);
+                            }
+                        }
                         return Ok(res);
                     }
+                    failed_scanned_uris.push(tunnel_uri);
+                }
+            }
+            if !failed_scanned_uris.is_empty() {
+                cache.remove_uris(&failed_scanned_uris);
+                if let Some(cache_path) = &req.cache_path {
+                    let _ = cache.save_atomic(cache_path);
                 }
             }
         }
@@ -488,6 +580,7 @@ where
 {
     let tier = candidate.tier;
     let label = candidate.label;
+    let cooldown_key = candidate.cooldown_key;
 
     on_progress(AutoRouteProgress {
         stage: "probing".to_string(),
@@ -497,11 +590,15 @@ where
     });
 
     if allow_live_scan
+        && !candidate.remote_is_udp
         && let Some((host, port)) = &candidate.remote_endpoint
         && !host.is_empty()
         && *port > 0
         && let Err(tcp_err) = probe_tcp_endpoint(host, *port, Duration::from_millis(2500)).await
     {
+        if let Some(key) = &cooldown_key {
+            record_node_cooldown(key);
+        }
         attempts.push(AutoRouteAttempt {
             tier,
             candidate_label: label,
@@ -641,6 +738,9 @@ where
 
     if !candidate_probe.ok {
         stop_xray_blocking(xray_guard).await;
+        if let Some(key) = &cooldown_key {
+            record_node_cooldown(key);
+        }
         let reason = candidate_probe
             .failure
             .unwrap_or_else(|| "candidate probe failed".to_string());
@@ -654,6 +754,11 @@ where
         return None;
     }
 
+    let prev_tripped = req.bridge.as_ref().map(|b| b.kill_switch_tripped());
+    let candidate_is_tunnel = !matches!(
+        upstream,
+        UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. }
+    );
     if let Some(bridge) = &req.bridge {
         on_progress(AutoRouteProgress {
             stage: "activating".to_string(),
@@ -663,6 +768,11 @@ where
         });
         bridge.swap_upstream(upstream.clone());
         bridge.swap_dpi(candidate.dpi.clone());
+        // Clear tripped Kill Switch during PostStart verification of a proxy/tunnel candidate
+        // so live probes don't get immediately rejected with 503; restored below on rollback.
+        if candidate_is_tunnel {
+            bridge.set_kill_switch_tripped(false);
+        }
     }
 
     on_progress(AutoRouteProgress {
@@ -682,6 +792,9 @@ where
     .await;
 
     if post_probe.ok {
+        if let Some(key) = &cooldown_key {
+            clear_node_cooldown(key);
+        }
         // Always update `xray_slot`, moving any displaced supervisor out of the mutex before stopping it.
         let displaced = if let Some(slot) = &req.xray_slot
             && let Ok(mut guard) = slot.lock()
@@ -713,6 +826,12 @@ where
     if let (Some(bridge), Some((prev_up, prev_dpi))) = (&req.bridge, prev_state) {
         bridge.swap_upstream(prev_up.clone());
         bridge.swap_dpi(prev_dpi.clone());
+        if let Some(was_tripped) = prev_tripped {
+            bridge.set_kill_switch_tripped(was_tripped);
+        }
+    }
+    if let Some(key) = &cooldown_key {
+        record_node_cooldown(key);
     }
     stop_xray_blocking(xray_guard).await;
 
@@ -809,7 +928,12 @@ fn push_private_profiles(
                 )
         })
         .collect();
-    private_profiles.sort_by_key(|p| p.last_latency_ms.unwrap_or(u32::MAX));
+    private_profiles.sort_by_key(|p| {
+        (
+            is_node_in_cooldown(&p.id),
+            p.last_latency_ms.unwrap_or(u32::MAX),
+        )
+    });
 
     for profile in private_profiles {
         seen_profile_ids.insert(profile.id.clone());
@@ -851,6 +975,8 @@ fn push_dpi_tiers(
             label: "Direct + DPI Desync".to_string(),
             target_label: "direct".to_string(),
             remote_endpoint: None,
+            remote_is_udp: false,
+            cooldown_key: None,
             upstream: CandidateUpstream::Ready(UpstreamTarget::Direct),
             dpi: req.dpi_strategy.clone(),
             tunnel: None,
@@ -882,15 +1008,20 @@ fn push_cached_public_pool(
     } else {
         DEFAULT_CACHE_MAX_AGE_SECS
     };
-    for tunnel in cache.ranked_fresh(max_age) {
+    let mut cached_tunnels = cache.ranked_fresh(max_age);
+    cached_tunnels.sort_by_key(|t| is_node_in_cooldown(&t.uri));
+    for tunnel in cached_tunnels {
         if let Ok((upstream, host, port, _)) = parse_proxy_uri_to_upstream(&tunnel.uri) {
             let safe_label = redact_secrets(&tunnel.uri);
+            let tunnel_uri = tunnel.uri.clone();
             candidates.push(PlannedCandidate {
                 tier: RouteTier::PublicPool,
                 profile_id: Some("public-pool".to_string()),
                 label: safe_label.clone(),
                 target_label: safe_label,
                 remote_endpoint: Some((host, port)),
+                remote_is_udp: false,
+                cooldown_key: Some(tunnel_uri),
                 upstream: CandidateUpstream::Ready(upstream),
                 dpi: DpiStrategy::Off,
                 tunnel: Some(tunnel),
@@ -911,6 +1042,8 @@ fn resolve_profile_candidate(
             label: profile.name.clone(),
             target_label: "direct".to_string(),
             remote_endpoint: None,
+            remote_is_udp: false,
+            cooldown_key: None,
             upstream: CandidateUpstream::Ready(UpstreamTarget::Direct),
             dpi: req.dpi_strategy.clone(),
             tunnel: None,
@@ -921,6 +1054,8 @@ fn resolve_profile_candidate(
             label: profile.name.clone(),
             target_label: "smart-dns".to_string(),
             remote_endpoint: None,
+            remote_is_udp: false,
+            cooldown_key: None,
             upstream: CandidateUpstream::Ready(UpstreamTarget::SmartDnsDirect {
                 resolved_ips: Vec::new(),
             }),
@@ -956,6 +1091,8 @@ fn resolve_profile_candidate(
                 label: profile.name.clone(),
                 target_label: format!("{scheme}://{host}:{port}"),
                 remote_endpoint: Some((host.clone(), *port)),
+                remote_is_udp: false,
+                cooldown_key: Some(profile.id.clone()),
                 upstream: CandidateUpstream::Ready(upstream),
                 dpi: DpiStrategy::Off,
                 tunnel: None,
@@ -1018,6 +1155,8 @@ fn resolve_profile_candidate(
                 label: profile.name.clone(),
                 target_label: format!("{scheme}://{host}:{port}"),
                 remote_endpoint: Some((host.clone(), *port)),
+                remote_is_udp: false,
+                cooldown_key: Some(profile.id.clone()),
                 upstream: CandidateUpstream::Ready(upstream),
                 dpi: DpiStrategy::Off,
                 tunnel: None,
@@ -1039,6 +1178,8 @@ fn resolve_profile_candidate(
                 label: profile.name.clone(),
                 target_label: format!("xray://{}:{}", summary.host, summary.port),
                 remote_endpoint: endpoint,
+                remote_is_udp: false,
+                cooldown_key: Some(profile.id.clone()),
                 upstream: CandidateUpstream::LazyXray {
                     raw_uri_secret_ref: raw_uri_secret_ref.clone(),
                 },
@@ -1061,6 +1202,8 @@ fn resolve_profile_candidate(
                 label: profile.name.clone(),
                 target_label: format!("awg://{}:{}", summary.host, summary.port),
                 remote_endpoint: endpoint,
+                remote_is_udp: true,
+                cooldown_key: Some(profile.id.clone()),
                 upstream: CandidateUpstream::LazyAmneziaWg {
                     raw_config_secret_ref: raw_config_secret_ref.clone(),
                 },

@@ -48,6 +48,7 @@ fn sample_diag_with_secret_url() -> DiagnosticsReport {
             proxy_loop_detected: false,
             browser_doh_notes: vec!["Chrome: DoH mode is 'secure'".to_string()],
             summary: "password=supersecretpass detected".to_string(),
+            ..SystemConflictReport::default()
         },
         formatted_text: String::new(),
     }
@@ -922,4 +923,21 @@ async fn updater_ignores_non_zip_assets_and_prefers_windows_zip() {
     assert!(status.update_available);
     assert!(status.asset_url.is_none());
     assert!(status.asset_name.is_none());
+}
+
+#[test]
+fn system_conflict_report_deserializes_legacy_json_with_defaults() {
+    let legacy = r#"{
+        "port_53_in_use_by": "dnscrypt-proxy",
+        "active_vpn_adapters": ["WireGuard"],
+        "has_fake_ip_dns": false,
+        "proxy_loop_detected": false,
+        "browser_doh_notes": [],
+        "summary": "ok"
+    }"#;
+    let parsed: SystemConflictReport = serde_json::from_str(legacy).unwrap();
+    assert_eq!(parsed.port_53_in_use_by.as_deref(), Some("dnscrypt-proxy"));
+    assert!(parsed.scan_warnings.is_empty());
+    assert!(parsed.dead_loopback_proxies.is_empty());
+    assert!(parsed.fake_ip_adapters.is_empty());
 }

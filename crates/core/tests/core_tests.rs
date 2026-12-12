@@ -348,3 +348,36 @@ fn routing_proxy_all_foreign_proxies_non_ai_foreign_sites_and_keeps_ru_local_dir
         RouteAction::Direct
     );
 }
+
+#[test]
+fn config_legacy_json_without_route_pinned_loads_and_sanitize_clears_invalid_pin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let legacy_json = serde_json::json!({
+        "version": 1,
+        "active_profile_id": "direct"
+    });
+    std::fs::write(
+        tmp.path().join("config.v1.json"),
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+    let store = ConfigStore::new(tmp.path().to_path_buf());
+    let cfg = store.load_or_default().unwrap();
+    assert!(!cfg.route_pinned);
+
+    let mut invalid_pin = AppConfig {
+        active_profile_id: Some("public-pool".to_string()),
+        route_pinned: true,
+        ..AppConfig::default()
+    };
+    invalid_pin.sanitize();
+    assert!(!invalid_pin.route_pinned);
+
+    let mut missing_pin = AppConfig {
+        active_profile_id: Some("nonexistent-id".to_string()),
+        route_pinned: true,
+        ..AppConfig::default()
+    };
+    missing_pin.sanitize();
+    assert!(!missing_pin.route_pinned);
+}
