@@ -59,6 +59,8 @@ const mockApi = vi.hoisted(() => ({
   clearLogs: vi.fn(),
   clearTrafficEvents: vi.fn(),
   exportRedactedLogs: vi.fn(),
+  saveCustomDns: vi.fn(),
+  selectActiveDns: vi.fn(),
 }));
 
 vi.mock("../api/tauri", () => mockApi);
@@ -66,6 +68,7 @@ vi.mock("../api/tauri", () => mockApi);
 import { AccountsPage } from "../pages/AccountsPage";
 import { AppsPage } from "../pages/AppsPage";
 import { ConnectionPage } from "../pages/ConnectionPage";
+import { DnsPage } from "../pages/DnsPage";
 import { LogsPage } from "../pages/LogsPage";
 
 const BASE_STATE: AppStateSnapshot = {
@@ -722,5 +725,81 @@ describe("AccountsPage component", () => {
     await waitFor(() => {
       expect(mockApi.refreshAntigravityQuotas).toHaveBeenCalledWith("ag-user-401");
     });
+  });
+});
+
+describe("DnsPage component", () => {
+  it("adds a custom DNS server and re-renders with increased server list without hook mismatch", async () => {
+    const initialServers = [
+      {
+        id: "comss",
+        name: "Comss DNS",
+        protocol: "doh" as const,
+        endpoint: "https://dns.comss.one/dns-query",
+        bootstrap_ips: ["195.133.25.16"],
+        port: 443,
+        sni_override: null,
+        use_dpi_desync: false,
+        routing_scope: { scope: "global_ai_domains" as const },
+        built_in: true,
+      },
+    ];
+    const addedServer = {
+      id: "custom-dns",
+      name: "Custom DoH",
+      protocol: "doh" as const,
+      endpoint: "https://dns.example.com/dns-query",
+      bootstrap_ips: [],
+      port: null,
+      sni_override: null,
+      use_dpi_desync: true,
+      routing_scope: { scope: "global_ai_domains" as const },
+      built_in: false,
+    };
+    mockApi.saveCustomDns.mockResolvedValue(addedServer);
+    const onRefreshDns = vi.fn().mockResolvedValue(undefined);
+    const onNotify = vi.fn();
+
+    const { rerender } = render(
+      <DnsPage
+        servers={initialServers}
+        activeDnsId="comss"
+        systemNrptEnabled={false}
+        benchRows={{}}
+        benchmarking={false}
+        onStartBenchmark={vi.fn().mockResolvedValue([])}
+        onRefreshDns={onRefreshDns}
+        onRefreshState={vi.fn().mockResolvedValue(undefined)}
+        onNotify={onNotify}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Добавить свой DNS…" }));
+    fireEvent.change(screen.getByLabelText("Название"), { target: { value: "Custom DoH" } });
+    fireEvent.change(screen.getByLabelText(/Адрес \(URL или хост\/IP\)/i), {
+      target: { value: "https://dns.example.com/dns-query" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить DNS" }));
+
+    await waitFor(() => {
+      expect(mockApi.saveCustomDns).toHaveBeenCalledTimes(1);
+      expect(onRefreshDns).toHaveBeenCalledTimes(1);
+    });
+
+    rerender(
+      <DnsPage
+        servers={[...initialServers, addedServer]}
+        activeDnsId="comss"
+        systemNrptEnabled={false}
+        benchRows={{}}
+        benchmarking={false}
+        onStartBenchmark={vi.fn().mockResolvedValue([])}
+        onRefreshDns={onRefreshDns}
+        onRefreshState={vi.fn().mockResolvedValue(undefined)}
+        onNotify={onNotify}
+      />,
+    );
+
+    expect(screen.getByText("Custom DoH")).toBeTruthy();
   });
 });

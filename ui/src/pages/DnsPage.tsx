@@ -406,19 +406,7 @@ export function DnsPage({
               {orderedServers.map((srv) => {
                 const isActive = activeDnsId === srv.id;
                 const row = benchRows[srv.id];
-                useEffect(() => {
-    if (!dnsModalOpen && !manualModalOpen && !resetModalOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || busyKey !== null) return;
-      if (dnsModalOpen) setDnsModalOpen(false);
-      if (manualModalOpen) setManualModalOpen(false);
-      if (resetModalOpen) setResetModalOpen(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [dnsModalOpen, manualModalOpen, resetModalOpen, busyKey]);
-
-  return (
+                return (
                   <tr key={srv.id} className={isActive ? "active-row" : undefined}>
                     <td>
                       <input
