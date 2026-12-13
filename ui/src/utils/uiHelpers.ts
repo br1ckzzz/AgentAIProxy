@@ -527,9 +527,105 @@ const SUPPORTED_URI_PREFIXES = [
   "https://",
 ];
 
+const SHORTHAND_SCHEME_PREFIX_RE = /^(?:https?|socks4a?|socks5[hs]?):(?![/]{2})/i;
+
+function isValidShorthandHost(host: string): boolean {
+  const trimmed = host.trim();
+  if (!trimmed || /[\s/?#@]/.test(trimmed)) return false;
+  if (isValidIp(trimmed)) return true;
+  if (trimmed.toLowerCase() === "localhost") return true;
+  if (
+    !trimmed.includes(".") ||
+    trimmed.startsWith(".") ||
+    trimmed.endsWith(".") ||
+    trimmed.includes("..")
+  ) {
+    return false;
+  }
+  const labels = trimmed.split(".");
+  if (labels.some((lbl) => !lbl || lbl.startsWith("-") || lbl.endsWith("-") || !/^[a-zA-Z0-9-]+$/.test(lbl))) {
+    return false;
+  }
+  return /[a-zA-Z]/.test(labels[labels.length - 1] ?? "");
+}
+
+function isValidShorthandHostPort(input: string): boolean {
+  const trimmed = input.trim();
+  if (!trimmed) return false;
+  let host = "";
+  let portStr = "";
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx <= 1 || trimmed[closeIdx + 1] !== ":") return false;
+    host = trimmed.slice(1, closeIdx);
+    portStr = trimmed.slice(closeIdx + 2);
+    if (!isValidIpv6(host)) return false;
+  } else {
+    const colonIdx = trimmed.lastIndexOf(":");
+    if (colonIdx <= 0) return false;
+    host = trimmed.slice(0, colonIdx);
+    portStr = trimmed.slice(colonIdx + 1);
+    if (host.includes(":") || !isValidShorthandHost(host)) return false;
+  }
+  if (!/^\d{1,5}$/.test(portStr)) return false;
+  const port = Number(portStr);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+function isShorthandProxyLine(line: string): boolean {
+  // Strip optional trailing ` #remark` before checking structure.
+  const remarkIdx = line.indexOf(" #");
+  const candidate = (remarkIdx >= 0 ? line.slice(0, remarkIdx) : line).trim();
+  if (!candidate || /\s/.test(candidate) || candidate.includes("://")) return false;
+
+  const body = candidate.replace(SHORTHAND_SCHEME_PREFIX_RE, "").replace(/\/+$/, "");
+  if (!body.includes(":")) return false;
+
+  if (body.includes("@")) {
+    const lastAt = body.lastIndexOf("@");
+    if (lastAt > 0 && isValidShorthandHostPort(body.slice(lastAt + 1))) {
+      return true;
+    }
+    const firstAt = body.indexOf("@");
+    if (firstAt > 0 && firstAt < body.length - 1 && isValidShorthandHostPort(body.slice(0, firstAt))) {
+      return true;
+    }
+  }
+
+  if (isValidShorthandHostPort(body)) return true;
+
+  if (body.startsWith("[")) {
+    const closeIdx = body.indexOf("]");
+    if (closeIdx <= 1 || body[closeIdx + 1] !== ":") return false;
+    const host = body.slice(1, closeIdx);
+    if (!isValidIpv6(host)) return false;
+    const rest = body.slice(closeIdx + 2);
+    const firstColon = rest.indexOf(":");
+    if (firstColon <= 0) return false;
+    const portStr = rest.slice(0, firstColon);
+    const creds = rest.slice(firstColon + 1);
+    const credColon = creds.indexOf(":");
+    if (credColon <= 0 || !/^\d{1,5}$/.test(portStr)) return false;
+    const port = Number(portStr);
+    return Number.isInteger(port) && port >= 1 && port <= 65535;
+  }
+
+  const firstColon = body.indexOf(":");
+  const secondColon = firstColon >= 0 ? body.indexOf(":", firstColon + 1) : -1;
+  const thirdColon = secondColon >= 0 ? body.indexOf(":", secondColon + 1) : -1;
+  if (firstColon <= 0 || secondColon <= firstColon + 1 || thirdColon <= secondColon + 1) {
+    return false;
+  }
+  const host = body.slice(0, firstColon);
+  const portStr = body.slice(firstColon + 1, secondColon);
+  if (!isValidShorthandHost(host) || !/^\d{1,5}$/.test(portStr)) return false;
+  const port = Number(portStr);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 function isSupportedProxyUri(line: string): boolean {
   const lower = line.toLowerCase();
-  return SUPPORTED_URI_PREFIXES.some((prefix) => lower.startsWith(prefix));
+  return SUPPORTED_URI_PREFIXES.some((prefix) => lower.startsWith(prefix)) || isShorthandProxyLine(line);
 }
 
 /**

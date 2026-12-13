@@ -547,7 +547,15 @@ export function AppsPage({
               <>
                 <div className="card-header">
                   <div>
-                    <h2 className="card-title">{selectedApp.display_name}</h2>
+                    <h2 className="card-title field-label-inline">
+                      <span>{selectedApp.display_name}</span>
+                      {(selectedApp.family === "antigravity" || selectedApp.family === "gemini") && (
+                        <HelpTip
+                          label="Если Google пишет «страна не поддерживается»"
+                          text="Google проверяет не только IP маршрута, но и страну, привязанную к самому аккаунту (и возраст 18+). Проверить регион можно на policies.google.com/terms, а подать заявку на смену — на policies.google.com/country-association-form через браузер с активным маршрутом нужной страны."
+                        />
+                      )}
+                    </h2>
                     <p className="card-subtitle">
                       Семейство: {formatAppFamily(selectedApp.family)} · ID:{" "}
                       <span className="mono">{selectedApp.id}</span>

@@ -8,11 +8,24 @@ interface OnboardingModalProps {
   onOpenConnection: () => void;
 }
 
+const GOOGLE_REGION_LINKS = [
+  {
+    id: "terms",
+    label: "Проверить страну Google-аккаунта",
+    url: "https://policies.google.com/terms",
+  },
+  {
+    id: "form",
+    label: "Форма смены региона Google",
+    url: "https://policies.google.com/country-association-form",
+  },
+] as const;
+
 const STEPS = [
   {
     num: 1,
     title: "Откуда брать маршрут",
-    desc: "Во вкладке «Подключение» вставьте свой ключ или подписку (vless://, vpn://) либо оставьте встроенные «Публичные туннели».",
+    desc: "Во вкладке «Подключение» вставьте свой ключ, подписку (vless://, vpn://) или строку покупного прокси (ip:port:user:pass), либо оставьте встроенные «Публичные туннели».",
   },
   {
     num: 2,
@@ -37,6 +50,19 @@ export function OnboardingModal({
   onOpenConnection,
 }: OnboardingModalProps) {
   const [dontShowAgain, setDontShowAgain] = useState(true);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const handleCopyLink = async (id: string, url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedId(id);
+      window.setTimeout(() => {
+        setCopiedId((curr) => (curr === id ? null : curr));
+      }, 1800);
+    } catch {
+      // Ignore clipboard failures in restricted environments
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -95,6 +121,33 @@ export function OnboardingModal({
               </div>
             </div>
           ))}
+        </div>
+
+        <div className="onboarding-region-box">
+          <div className="onboarding-step-title">
+            Google / Antigravity пишет «страна не поддерживается»?
+          </div>
+          <div className="onboarding-step-desc">
+            Google проверяет не только IP, но и страну самого аккаунта (возраст 18+). Откройте
+            ссылки в браузере с включённым расширением AgentAIProxy и маршрутом нужной страны:
+          </div>
+          <div className="onboarding-links">
+            {GOOGLE_REGION_LINKS.map((item) => (
+              <div key={item.id} className="onboarding-link-row">
+                <div className="onboarding-link-meta">
+                  <span className="onboarding-link-label">{item.label}</span>
+                  <code className="mono onboarding-link-url">{item.url}</code>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void handleCopyLink(item.id, item.url)}
+                >
+                  {copiedId === item.id ? "Скопировано" : "Копировать"}
+                </button>
+              </div>
+            ))}
+          </div>
         </div>
 
         <div className="modal-footer" style={{ justifyContent: "space-between", alignItems: "center" }}>

@@ -9,6 +9,7 @@ import {
   scanAllAntigravityAccounts,
   switchAntigravityAccount,
 } from "../api/tauri";
+import { HelpTip } from "../components/HelpTip";
 import type { AntigravityAccount, AntigravityModelQuota, AppStateSnapshot } from "../types/backend";
 
 interface AccountsPageProps {
@@ -492,7 +493,13 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
       <section className="card" style={{ flexShrink: 0 }}>
         <div className="card-header" style={{ flexWrap: "wrap", gap: "10px" }}>
           <div style={{ minWidth: 0, flex: "1 1 240px" }}>
-            <h2 className="card-title">Аккаунты Antigravity</h2>
+            <h2 className="card-title field-label-inline">
+              <span>Аккаунты Antigravity</span>
+              <HelpTip
+                label="Если Google блокирует вход по региону"
+                text="Если при рабочем маршруте Google пишет «страна не поддерживается», проверьте привязанную страну аккаунта (policies.google.com/terms) и при необходимости подайте заявку на смену региона (policies.google.com/country-association-form) через браузер с активным маршрутом нужной страны (возраст в профиле 18+)."
+              />
+            </h2>
             <p className="card-subtitle">
               Смена Google-аккаунта на лету: в Antigravity Classic перезапускается только дочерний{" "}
               <code>language_server</code> (окно не закрывается), в Antigravity IDE база{" "}

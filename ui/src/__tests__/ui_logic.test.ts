@@ -538,4 +538,21 @@ describe("extractUrisFromPaste", () => {
     const extracted = extractUrisFromPaste(b64);
     expect(extracted).toEqual([rawUri]);
   });
+
+  it("extracts single and multi-line shorthand proxy strings (ip:port:user:pass, user:pass@ip:port, ip:port)", () => {
+    const pasted = [
+      "198.51.100.42:8000:alice:p@ss:w#rd",
+      "bob:pass@203.0.113.7:3128",
+      "socks5:198.51.100.55:1080:u1:p1",
+      "proxy.example.com:8080",
+      "not-a-proxy-comment",
+    ].join("\n");
+
+    expect(extractUrisFromPaste(pasted)).toEqual([
+      "198.51.100.42:8000:alice:p@ss:w#rd",
+      "bob:pass@203.0.113.7:3128",
+      "socks5:198.51.100.55:1080:u1:p1",
+      "proxy.example.com:8080",
+    ]);
+  });
 });

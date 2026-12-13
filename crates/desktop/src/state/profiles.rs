@@ -8,7 +8,7 @@ use agent_ai_proxy_core::{
 use agent_ai_proxy_net_engine::amnezia::{
     ImportedAmneziaPayload, ParsedAmneziaWg, parse_amnezia_or_wireguard,
 };
-use agent_ai_proxy_net_engine::finder::parse_proxy_uri_to_upstream;
+use agent_ai_proxy_net_engine::finder::parse_user_proxy_input;
 use agent_ai_proxy_net_engine::probe::probe_tcp_endpoint;
 use agent_ai_proxy_net_engine::upstream::UpstreamTarget;
 use agent_ai_proxy_net_engine::xray_uri::parse_share_uri;
@@ -90,20 +90,37 @@ impl AppCoordinator {
         {
             self.build_xray_profile_from_uri(trimmed, sub_id)?
         } else {
-            let (without_frag, remark) = match trimmed.split_once('#') {
-                Some((head, frag)) => {
-                    let dec = percent_decode_simple(frag);
-                    let r = if dec.trim().is_empty() {
-                        None
-                    } else {
-                        Some(dec)
-                    };
-                    (head.trim(), r)
+            let (without_frag, remark) = if trimmed.contains("://") {
+                match trimmed.split_once('#') {
+                    Some((head, frag)) => {
+                        let dec = percent_decode_simple(frag);
+                        let r = if dec.trim().is_empty() {
+                            None
+                        } else {
+                            Some(dec)
+                        };
+                        (head.trim(), r)
+                    }
+                    None => (trimmed, None),
                 }
-                None => (trimmed, None),
+            } else {
+                // In schemeless `ip:port:user:pass`, `#` can appear inside the password;
+                // only treat ` #label` (preceded by whitespace) as an optional remark.
+                match trimmed.split_once(" #") {
+                    Some((head, frag)) => {
+                        let dec = percent_decode_simple(frag);
+                        let r = if dec.trim().is_empty() {
+                            None
+                        } else {
+                            Some(dec)
+                        };
+                        (head.trim(), r)
+                    }
+                    None => (trimmed, None),
+                }
             };
 
-            let (upstream, host, port, proto) = parse_proxy_uri_to_upstream(without_frag)?;
+            let (upstream, host, port, proto) = parse_user_proxy_input(without_frag)?;
             let id = generate_profile_id(&proto, remark.as_deref().unwrap_or(&host));
             let name =
                 remark.unwrap_or_else(|| format!("{} {}:{}", proto.to_uppercase(), host, port));

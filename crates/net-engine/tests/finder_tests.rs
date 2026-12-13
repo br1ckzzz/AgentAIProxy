@@ -1983,3 +1983,162 @@ async fn autoroute_skips_tcp_precheck_for_amneziawg_and_node_cooldown_and_postst
 
     bridge.shutdown();
 }
+
+#[test]
+fn parse_user_proxy_input_supports_cabinet_shorthand_and_rejects_invalid() {
+    use agent_ai_proxy_net_engine::finder::parse_user_proxy_input;
+    use agent_ai_proxy_net_engine::upstream::ProxyCredentials;
+
+    // 1. ip:port:user:pass (including ':' and '#' inside password) -> HTTP default
+    let (target, host, port, proto) =
+        parse_user_proxy_input("198.51.100.42:8000:alice:p@ss:w#rd").unwrap();
+    assert_eq!(host, "198.51.100.42");
+    assert_eq!(port, 8000);
+    assert_eq!(proto, "http");
+    assert_eq!(
+        target,
+        UpstreamTarget::Http {
+            host: "198.51.100.42".to_string(),
+            port: 8000,
+            auth: Some(ProxyCredentials {
+                username: "alice".to_string(),
+                password: "p@ss:w#rd".to_string(),
+            }),
+        }
+    );
+
+    // 2. user:pass@ip:port (with '@' and ':' in password) -> HTTP default
+    let (target, host, port, proto) =
+        parse_user_proxy_input("bob:s@cret:123@203.0.113.7:3128").unwrap();
+    assert_eq!(host, "203.0.113.7");
+    assert_eq!(port, 3128);
+    assert_eq!(proto, "http");
+    assert_eq!(
+        target,
+        UpstreamTarget::Http {
+            host: "203.0.113.7".to_string(),
+            port: 3128,
+            auth: Some(ProxyCredentials {
+                username: "bob".to_string(),
+                password: "s@cret:123".to_string(),
+            }),
+        }
+    );
+
+    // 3. ip:port@user:pass -> HTTP default
+    let (target, host, port, proto) =
+        parse_user_proxy_input("203.0.113.8:8080@carol:pass42").unwrap();
+    assert_eq!(host, "203.0.113.8");
+    assert_eq!(port, 8080);
+    assert_eq!(proto, "http");
+    assert_eq!(
+        target,
+        UpstreamTarget::Http {
+            host: "203.0.113.8".to_string(),
+            port: 8080,
+            auth: Some(ProxyCredentials {
+                username: "carol".to_string(),
+                password: "pass42".to_string(),
+            }),
+        }
+    );
+
+    // 4. Bare host:port (IPv4 & domain)
+    let (target, host, port, proto) = parse_user_proxy_input("proxy.example.com:8080").unwrap();
+    assert_eq!(host, "proxy.example.com");
+    assert_eq!(port, 8080);
+    assert_eq!(proto, "http");
+    assert_eq!(
+        target,
+        UpstreamTarget::Http {
+            host: "proxy.example.com".to_string(),
+            port: 8080,
+            auth: None,
+        }
+    );
+
+    // 5. IPv6 shorthand with and without credentials
+    let (target, host, port, proto) =
+        parse_user_proxy_input("[2001:db8::1]:1080:ipv6user:ipv6pass").unwrap();
+    assert_eq!(host, "2001:db8::1");
+    assert_eq!(port, 1080);
+    assert_eq!(proto, "http");
+    assert_eq!(
+        target,
+        UpstreamTarget::Http {
+            host: "2001:db8::1".to_string(),
+            port: 1080,
+            auth: Some(ProxyCredentials {
+                username: "ipv6user".to_string(),
+                password: "ipv6pass".to_string(),
+            }),
+        }
+    );
+
+    // 6. Explicit scheme + ip:port:user:pass (both `://` and `:` forms)
+    let (target, host, port, proto) =
+        parse_user_proxy_input("socks5://198.51.100.55:1080:u1:p1").unwrap();
+    assert_eq!(host, "198.51.100.55");
+    assert_eq!(port, 1080);
+    assert_eq!(proto, "socks5");
+    assert_eq!(
+        target,
+        UpstreamTarget::Socks5 {
+            host: "198.51.100.55".to_string(),
+            port: 1080,
+            auth: Some(ProxyCredentials {
+                username: "u1".to_string(),
+                password: "p1".to_string(),
+            }),
+        }
+    );
+
+    let (target, _, _, proto) = parse_user_proxy_input("socks5:198.51.100.55:1080:u2:p2").unwrap();
+    assert_eq!(proto, "socks5");
+    assert_eq!(
+        target,
+        UpstreamTarget::Socks5 {
+            host: "198.51.100.55".to_string(),
+            port: 1080,
+            auth: Some(ProxyCredentials {
+                username: "u2".to_string(),
+                password: "p2".to_string(),
+            }),
+        }
+    );
+
+    // 7. Standard URI remains supported
+    let (target, host, port, proto) =
+        parse_user_proxy_input("socks5://user:pass@198.51.100.10:1080").unwrap();
+    assert_eq!(host, "198.51.100.10");
+    assert_eq!(port, 1080);
+    assert_eq!(proto, "socks5");
+    assert_eq!(
+        target,
+        UpstreamTarget::Socks5 {
+            host: "198.51.100.10".to_string(),
+            port: 1080,
+            auth: Some(ProxyCredentials {
+                username: "user".to_string(),
+                password: "pass".to_string(),
+            }),
+        }
+    );
+
+    // 8. Invalid inputs are rejected cleanly
+    for bad in [
+        "",
+        "not-a-proxy",
+        "word:8080:u:p",
+        "198.51.100.10:0",
+        "198.51.100.10:99999:u:p",
+        "1.2.3.999:8000:u:p",
+        "ftp://198.51.100.10:21",
+        "198.51.100.10:8000 :u:p",
+    ] {
+        assert!(
+            parse_user_proxy_input(bad).is_err(),
+            "expected `{bad}` to be rejected"
+        );
+    }
+}

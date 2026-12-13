@@ -289,6 +289,72 @@ pub fn parse_proxy_uri_to_upstream(uri: &str) -> Result<(UpstreamTarget, String,
         ))
     })?;
 
+    build_upstream_from_parts(scheme, host, port, auth)
+}
+
+/// Parses a user-supplied proxy string into `(UpstreamTarget, host, port, protocol)`.
+///
+/// Accepts standard proxy URIs (`http://user:pass@host:port`, `socks5://host:port`, etc.)
+/// as well as popular proxy-cabinet shorthand formats:
+/// - `ip:port:user:pass` / `host:port:user:pass` / `[ipv6]:port:user:pass` (defaults to HTTP)
+/// - `user:pass@host:port` / `host:port@user:pass` (defaults to HTTP)
+/// - `host:port` / `[ipv6]:port` (defaults to HTTP)
+/// - `scheme://host:port:user:pass` or `scheme:host:port:user:pass` (e.g. `socks5://1.2.3.4:1080:user:pass`)
+pub fn parse_user_proxy_input(input: &str) -> Result<(UpstreamTarget, String, u16, String)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(NetError::InvalidTarget(
+            "proxy input must not be empty".to_string(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(NetError::InvalidTarget(
+            "proxy URI contains whitespace or control characters".to_string(),
+        ));
+    }
+
+    if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
+        let scheme = normalize_supported_scheme(scheme_raw).ok_or_else(|| {
+            NetError::InvalidTarget(format!("unsupported proxy scheme `{scheme_raw}`"))
+        })?;
+        if let Ok(parsed) = parse_proxy_uri_to_upstream(trimmed) {
+            return Ok(parsed);
+        }
+        let authority_raw = rest.trim_end_matches('/');
+        if let Some((host, port, auth)) = parse_shorthand_host_port_creds(authority_raw) {
+            return build_upstream_from_parts(scheme, host, port, Some(auth));
+        }
+        return parse_proxy_uri_to_upstream(trimmed);
+    }
+
+    let (scheme, authority_raw) = match trimmed.split_once(':') {
+        Some((maybe_scheme, rest))
+            if !rest.starts_with("//") && normalize_supported_scheme(maybe_scheme).is_some() =>
+        {
+            (
+                normalize_supported_scheme(maybe_scheme).unwrap_or("http"),
+                rest.trim_end_matches('/'),
+            )
+        }
+        _ => ("http", trimmed.trim_end_matches('/')),
+    };
+
+    if let Some((host, port, auth)) = parse_shorthand_authority(authority_raw) {
+        return build_upstream_from_parts(scheme, host, port, auth);
+    }
+
+    Err(NetError::InvalidTarget(format!(
+        "unsupported or invalid proxy format `{}` (expected scheme://..., ip:port:user:pass, user:pass@ip:port, or ip:port)",
+        redact_secrets(trimmed)
+    )))
+}
+
+fn build_upstream_from_parts(
+    scheme: &str,
+    host: String,
+    port: u16,
+    auth: Option<ProxyCredentials>,
+) -> Result<(UpstreamTarget, String, u16, String)> {
     let target = match scheme {
         "http" => UpstreamTarget::Http {
             host: host.clone(),
@@ -337,6 +403,138 @@ pub fn parse_proxy_uri_to_upstream(uri: &str) -> Result<(UpstreamTarget, String,
     };
 
     Ok((target, host, port, scheme.to_string()))
+}
+
+fn parse_shorthand_authority(authority: &str) -> Option<(String, u16, Option<ProxyCredentials>)> {
+    if authority.is_empty() {
+        return None;
+    }
+
+    if authority.contains('@') {
+        if let Some((creds, hp)) = authority.rsplit_once('@')
+            && !creds.is_empty()
+            && let Some((host, port)) = split_valid_shorthand_host_port(hp)
+        {
+            let (u, p) = creds.split_once(':').unwrap_or((creds, ""));
+            return Some((
+                host,
+                port,
+                Some(ProxyCredentials {
+                    username: u.to_string(),
+                    password: p.to_string(),
+                }),
+            ));
+        }
+
+        if let Some((hp, creds)) = authority.split_once('@')
+            && !creds.is_empty()
+            && let Some((host, port)) = split_valid_shorthand_host_port(hp)
+        {
+            let (u, p) = creds.split_once(':').unwrap_or((creds, ""));
+            return Some((
+                host,
+                port,
+                Some(ProxyCredentials {
+                    username: u.to_string(),
+                    password: p.to_string(),
+                }),
+            ));
+        }
+    }
+
+    if let Some((host, port)) = split_valid_shorthand_host_port(authority) {
+        return Some((host, port, None));
+    }
+
+    let (host, port, auth) = parse_shorthand_host_port_creds(authority)?;
+    Some((host, port, Some(auth)))
+}
+
+fn parse_shorthand_host_port_creds(input: &str) -> Option<(String, u16, ProxyCredentials)> {
+    if let Some(rest) = input.strip_prefix('[') {
+        let (h, after) = rest.split_once(']')?;
+        h.parse::<Ipv6Addr>().ok()?;
+        let after_colon = after.strip_prefix(':')?;
+        let (port_str, creds) = after_colon.split_once(':')?;
+        let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+        let (u, p) = creds.split_once(':')?;
+        if u.is_empty() {
+            return None;
+        }
+        return Some((
+            h.to_ascii_lowercase(),
+            port,
+            ProxyCredentials {
+                username: u.to_string(),
+                password: p.to_string(),
+            },
+        ));
+    }
+
+    let mut parts = input.splitn(4, ':');
+    let host_raw = parts.next()?;
+    let port_str = parts.next()?;
+    let user = parts.next()?;
+    let pass = parts.next()?;
+
+    if !is_valid_shorthand_host(host_raw) || user.is_empty() {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+
+    Some((
+        host_raw.to_ascii_lowercase(),
+        port,
+        ProxyCredentials {
+            username: user.to_string(),
+            password: pass.to_string(),
+        },
+    ))
+}
+
+fn split_valid_shorthand_host_port(input: &str) -> Option<(String, u16)> {
+    let (host, port) = split_host_port_unchecked(input)?;
+    if !is_valid_shorthand_host(&host) {
+        return None;
+    }
+    Some((host, port))
+}
+
+fn is_valid_shorthand_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+    {
+        return false;
+    }
+    if trimmed.parse::<Ipv4Addr>().is_ok() || trimmed.parse::<Ipv6Addr>().is_ok() {
+        return true;
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if !trimmed.contains('.')
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+    {
+        return false;
+    }
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    if labels.iter().any(|lbl| {
+        lbl.is_empty()
+            || lbl.starts_with('-')
+            || lbl.ends_with('-')
+            || !lbl.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    }) {
+        return false;
+    }
+    // Reject all-numeric last label (catches malformed IPv4 like `1.2.3.999` or `1.2.3`).
+    labels
+        .last()
+        .is_some_and(|tld| tld.chars().any(|c| c.is_ascii_alphabetic()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

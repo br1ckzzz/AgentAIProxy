@@ -3,6 +3,12 @@
 Все заметные изменения проекта `AgentAIProxy` документируются в этом файле.
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версионирование следует [Semantic Versioning](https://semver.org/).
 
+## [0.5.12] - 2026-12-13
+
+### Добавлено
+- **Импорт покупных прокси без схемы (`parse_user_proxy_input`, `extractUrisFromPaste`):** добавлена поддержка популярных форматов из личных кабинетов (`ip:port:user:pass`, `user:pass@ip:port`, `ip:port@user:pass`, `ip:port`, `[ipv6]:port:user:pass`, а также `socks5://ip:port:user:pass` и `socks5:ip:port:user:pass`), включая пароли со спецсимволами `:`, `@`, `#` и многострочную вставку во вкладке «Подключение».
+- **Памятка по проверке и смене региона Google-аккаунта:** в Гид новичка (`OnboardingModal.tsx`) добавлен блок со ссылками `policies.google.com/terms` и `policies.google.com/country-association-form` и копированием в 1 клик, а также контекстные подсказки `?` во вкладках «Аккаунты Antigravity» и «Приложения» для Antigravity / Gemini.
+
 ## [0.5.11] - 2026-12-13
 
 ### Исправлено

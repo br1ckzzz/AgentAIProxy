@@ -1299,4 +1299,27 @@ describe("Minimalist UI redesign, HelpTip, OnboardingModal, quick modes & profil
       );
     });
   });
+
+  it("shows Google account region check & change URLs in OnboardingModal with copy action", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    render(
+      <OnboardingModal open={true} onClose={vi.fn()} onOpenConnection={vi.fn()} />,
+    );
+
+    expect(screen.getByText("https://policies.google.com/terms")).toBeTruthy();
+    expect(screen.getByText("https://policies.google.com/country-association-form")).toBeTruthy();
+
+    const copyButtons = screen.getAllByRole("button", { name: "Копировать" });
+    expect(copyButtons.length).toBe(2);
+    fireEvent.click(copyButtons[1]);
+
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("https://policies.google.com/country-association-form");
+    });
+  });
 });

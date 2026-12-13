@@ -464,7 +464,10 @@ export function ConnectionPage({
   const handleImportPaste = async () => {
     const uris = extractUrisFromPaste(pasteUri);
     if (uris.length === 0) {
-      onNotify("warn", "Вставьте ссылку профиля (vpn://, amneziawg://, vless://, vmess://, trojan://, ss://, socks5://, http://), WireGuard .conf или base64-подписку.");
+      onNotify(
+        "warn",
+        "Вставьте ссылку профиля (vpn://, amneziawg://, vless://, vmess://, trojan://, ss://, socks5://, http://), строку ip:port:user:pass, WireGuard .conf или base64-подписку.",
+      );
       return;
     }
     setBusyKey("import");
@@ -989,15 +992,21 @@ export function ConnectionPage({
         </div>
 
         <div className="field">
-          <label htmlFor="quick-uri-paste">
-            Быстрый импорт URI, .conf или base64-подписки (vpn://, amneziawg://, vless://, vmess://, trojan://, ss://, socks5://)
+          <label htmlFor="quick-uri-paste" className="field-label-inline">
+            <span>
+              Быстрый импорт URI, покупного прокси, .conf или base64 (vless://, vpn://, ip:port:user:pass)
+            </span>
+            <HelpTip
+              label="Поддерживаемые форматы импорта"
+              text="Поддерживаются ссылки vless://, vmess://, trojan://, ss://, vpn://, amneziawg://, http://, socks5://, конфиги WireGuard (.conf) и строки из кабинетов прокси вида ip:port:user:pass, user:pass@ip:port или ip:port (по умолчанию HTTP; для SOCKS5 добавьте префикс socks5://)."
+            />
           </label>
           <div className="input-with-btn">
             <input
               id="quick-uri-paste"
               type={showPasteSecret ? "text" : "password"}
               className="input mono"
-              placeholder="Вставьте vpn://..., vless://..., [Interface]... или base64-подписку"
+              placeholder="vless://..., vpn://..., ip:port:user:pass, [Interface]... или base64"
               value={pasteUri}
               onChange={(e) => setPasteUri(e.target.value)}
             />
