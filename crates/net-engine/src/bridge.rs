@@ -136,8 +136,8 @@ impl BridgeState {
             .classify(host)
     }
 
-    fn set_full_proxy_mode(&self, enabled: bool) {
-        self.full_proxy_mode.store(enabled, Ordering::Release);
+    fn set_full_proxy_mode(&self, enabled: bool) -> bool {
+        self.full_proxy_mode.swap(enabled, Ordering::AcqRel) != enabled
     }
 
     fn full_proxy_mode(&self) -> bool {
@@ -693,15 +693,17 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
                 send_http_error(&mut client, 400, "Bad Request").await;
                 return Ok(());
             };
-            state.set_full_proxy_mode(enabled);
-            state.log(
-                LogLevel::Info,
-                if enabled {
-                    "Browser extension enabled temporary full-browser proxy mode (login helper)"
-                } else {
-                    "Browser extension restored selective AI-domain routing mode"
-                },
-            );
+            let changed = state.set_full_proxy_mode(enabled);
+            if changed {
+                state.log(
+                    LogLevel::Info,
+                    if enabled {
+                        "Browser extension enabled temporary full-browser proxy mode (login helper)"
+                    } else {
+                        "Browser extension restored selective AI-domain routing mode"
+                    },
+                );
+            }
             let body = format!("{{\"ok\":true,\"full_proxy\":{enabled}}}");
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",

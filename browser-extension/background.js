@@ -270,45 +270,36 @@ function makeStrictPac(pacScript, port, wantFull) {
 let applyQueue = Promise.resolve();
 let stateVersion = 0;
 
-function enqueueProxyTask(mutator) {
+function enqueueProxyTask(mutator, syncFullMode = false) {
   const version = ++stateVersion;
   const run = applyQueue.then(async () => {
     if (typeof mutator === "function") {
       await mutator();
     }
-    return applyProxyStateInner(version);
+    return applyProxyStateInner(version, syncFullMode);
   });
   applyQueue = run.catch(() => {});
   return run;
 }
 
-function applyProxyState() {
-  return enqueueProxyTask(null);
+function applyProxyState(syncFullMode = false) {
+  return enqueueProxyTask(null, syncFullMode);
 }
 
-async function applyPausedState(cfg) {
-  await syncBridgeFullMode(cfg.bridgePort, false);
-  const stored = await chrome.storage.local.get({ killSwitchMode: false });
-  const killSwitchMode = Boolean(stored.killSwitchMode);
+async function applyPausedState(cfg, hadFullProxy) {
+  if (hadFullProxy) {
+    await syncBridgeFullMode(cfg.bridgePort, false);
+  }
   let status = "disabled";
   let error = null;
   let levelOfControl = null;
 
   try {
-    const proxyVal = killSwitchMode
-      ? {
-          mode: "pac_script",
-          pacScript: { data: toAsciiPacScript(makeStrictPac(cfg.pacScript, cfg.bridgePort, false)) }
-        }
-      : { mode: "direct" };
-    const res = await applyChromeProxySettings(proxyVal);
+    const res = await applyChromeProxySettings({ mode: "direct" });
     levelOfControl = res.levelOfControl;
     if (res.conflict) {
       status = "proxy_conflict";
       error = "Прокси перехвачен другим расширением или политикой";
-    } else if (killSwitchMode) {
-      status = "kill_switch_blocked";
-      error = "Kill Switch активен — ИИ-запросы блокируются без утечки IP";
     }
   } catch (err) {
     error = err && err.message ? err.message : String(err);
@@ -318,7 +309,7 @@ async function applyPausedState(cfg) {
     enabled: false,
     fullProxyMode: false,
     proxyAllForeign: false,
-    killSwitchMode,
+    killSwitchMode: false,
     status,
     bridgePort: cfg.bridgePort,
     bridgeReachable: null,
@@ -335,7 +326,7 @@ async function applyPausedState(cfg) {
   return nextState;
 }
 
-async function applyProxyStateInner(expectedVersion) {
+async function applyProxyStateInner(expectedVersion, syncFullMode = false) {
   const cfg = activeConfig();
   const stored = await chrome.storage.local.get({
     enabled: true,
@@ -345,7 +336,7 @@ async function applyProxyStateInner(expectedVersion) {
   });
 
   if (!stored.enabled) {
-    return applyPausedState(cfg);
+    return applyPausedState(cfg, Boolean(stored.fullProxyMode));
   }
 
   await updateBadge("checking", cfg.bridgePort, false);
@@ -362,15 +353,18 @@ async function applyProxyStateInner(expectedVersion) {
     let synced = true;
     let bridgeMode = null;
     if (probe.reachable) {
-      [synced, bridgeMode] = await Promise.all([
-        syncBridgeFullMode(resolvedPort, wantFull),
-        fetchBridgeMode(resolvedPort)
-      ]);
-      // Re-fetch live /proxy.pac AFTER syncing full mode so exiting full mode picks up
-      // selective AI rules immediately instead of applying stale all-browser PAC.
-      const refreshed = await probeSinglePort(resolvedPort);
-      if (refreshed.reachable && refreshed.pacText) {
-        probe = refreshed;
+      bridgeMode = await fetchBridgeMode(resolvedPort);
+      const shouldPushFull =
+        syncFullMode || (wantFull && (!bridgeMode || !bridgeMode.full_proxy));
+      if (shouldPushFull) {
+        synced = await syncBridgeFullMode(resolvedPort, wantFull);
+        bridgeMode = await fetchBridgeMode(resolvedPort);
+        // Re-fetch live /proxy.pac AFTER syncing full mode so entering/exiting full mode
+        // picks up the updated rules immediately.
+        const refreshed = await probeSinglePort(resolvedPort);
+        if (refreshed.reachable && refreshed.pacText) {
+          probe = refreshed;
+        }
       }
     }
 
@@ -520,7 +514,11 @@ async function applyProxyStateInner(expectedVersion) {
     };
   }
 
-  await updateBadge(nextState.status, nextState.bridgePort, nextState.fullProxyMode);
+  await updateBadge(
+    nextState.status,
+    nextState.bridgePort,
+    Boolean(nextState.fullProxyMode || nextState.proxyAllForeign)
+  );
   await chrome.storage.local.set(nextState);
   return nextState;
 }
@@ -559,13 +557,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (msg && msg.type === "toggle") {
+    let hadFullBeforePause = false;
     enqueueProxyTask(async () => {
-      const enabled = typeof msg.enabled === "boolean"
-        ? msg.enabled
-        : !(await chrome.storage.local.get({ enabled: true })).enabled;
+      const current = await chrome.storage.local.get({ enabled: true, fullProxyMode: false });
+      const enabled = typeof msg.enabled === "boolean" ? msg.enabled : !current.enabled;
+      hadFullBeforePause = !enabled && Boolean(current.fullProxyMode);
       const patch = enabled ? { enabled: true } : { enabled: false, fullProxyMode: false };
       await chrome.storage.local.set(patch);
-    })
+      if (hadFullBeforePause) {
+        await syncBridgeFullMode(activeConfig().bridgePort, false);
+      }
+    }, false)
       .then((state) => sendResponse({ ok: true, state }))
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;
@@ -576,7 +578,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         ? msg.fullProxyMode
         : !(await chrome.storage.local.get({ fullProxyMode: false })).fullProxyMode;
       await chrome.storage.local.set({ enabled: true, fullProxyMode });
-    })
+    }, true)
       .then((state) => sendResponse({ ok: true, state }))
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;

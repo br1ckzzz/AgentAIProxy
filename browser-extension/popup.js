@@ -107,14 +107,14 @@ function classifyTabHost(urlStr, state) {
     return { host, route: "direct" };
   }
   const blockedMode = state.status === "kill_switch_blocked";
-  if (state.fullProxyMode || state.proxyAllForeign) {
+  const rules = state.activePacRules || {};
+  if (state.fullProxyMode) {
     return { host, route: blockedMode ? "blocked" : "bridge" };
   }
-  const rules = state.activePacRules || {};
   if (matchesRules(host, rules.direct)) {
     return { host, route: "direct" };
   }
-  if (matchesRules(host, rules.updater) || matchesRules(host, rules.proxy)) {
+  if (state.proxyAllForeign || matchesRules(host, rules.updater) || matchesRules(host, rules.proxy)) {
     return { host, route: blockedMode ? "blocked" : "bridge" };
   }
   return { host, route: "direct" };
@@ -211,7 +211,9 @@ async function renderState(overrideState, feedbackMessage, feedbackKind) {
   const pillMap = {
     pac_active: state.fullProxyMode
       ? { cls: "full", text: "Весь браузер" }
-      : { cls: "ok", text: "Мост активен" },
+      : state.proxyAllForeign
+        ? { cls: "full", text: "Все зарубежные" }
+        : { cls: "ok", text: "Мост активен" },
     proxy_conflict: { cls: "warn", text: "Конфликт прокси" },
     kill_switch_blocked: { cls: "err", text: "Kill Switch" },
     direct_fallback: { cls: "err", text: "Мост офлайн" },
@@ -238,6 +240,9 @@ async function renderState(overrideState, feedbackMessage, feedbackKind) {
   if (state.status === "pac_active") {
     if (state.fullProxyMode) {
       modeVal.textContent = "Весь браузер (вход)";
+      modeVal.className = "val full";
+    } else if (state.proxyAllForeign) {
+      modeVal.textContent = "Все зарубежные (в приложении)";
       modeVal.className = "val full";
     } else {
       const count = Number(state.proxyRuleCount || 0);
