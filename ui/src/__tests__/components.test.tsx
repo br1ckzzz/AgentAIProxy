@@ -1209,4 +1209,94 @@ describe("Minimalist UI redesign, HelpTip, OnboardingModal, quick modes & profil
     expect(screen.getByText("FI Финляндия Reality")).toBeTruthy();
     expect(screen.queryByText("SE Швеция WG")).toBeNull();
   });
+
+  it("allows verifying a pinned unverified route from RouteBanner and ConnectionPage without unpinning", async () => {
+    const onVerifyPinnedRoute = vi.fn();
+    render(
+      <RouteBanner
+        route={{
+          ...BASE_STATE.route,
+          route_pinned: true,
+          route_ready: false,
+          exit_ip: null,
+          last_latency_ms: null,
+        }}
+        selectedService="antigravity"
+        onSelectService={vi.fn()}
+        autoRouting={false}
+        autoRouteProgress={null}
+        onRunAutoRoute={vi.fn()}
+        onVerifyPinnedRoute={onVerifyPinnedRoute}
+        onTogglePin={vi.fn()}
+        onToggleKillSwitch={vi.fn()}
+        onToggleProxyAllForeign={vi.fn()}
+        onToggleSplitWintun={vi.fn()}
+        onTogglePublicPool={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+
+    expect(
+      (screen.getByRole("button", { name: "Автоподбор маршрута" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    const verifyBtn = screen.getByRole("button", { name: "Проверить маршрут" }) as HTMLButtonElement;
+    expect(verifyBtn.disabled).toBe(false);
+    fireEvent.click(verifyBtn);
+    expect(onVerifyPinnedRoute).toHaveBeenCalledTimes(1);
+
+    cleanup();
+
+    mockApi.activateAndVerifyProfile.mockResolvedValue({
+      route: { ...BASE_STATE.route, route_pinned: true, route_ready: true, last_latency_ms: 85 },
+      probe: { ok: true, latency_ms: 85, exit_ip: "1.2.3.4", exit_country: "DE", details: [] },
+      attempts: [],
+      dpi_report: null,
+      launch_prep: null,
+      summary_message: "Маршрут проверен",
+    });
+
+    const activeProfile: ProxyProfileView = {
+      id: "de-pinned",
+      name: "DE Германия XHTTP",
+      kind_label: "vless",
+      enabled: true,
+      active: true,
+      host: "de.example.com",
+      port: 443,
+      has_secret: true,
+      transport: "xhttp",
+      security: "reality",
+      sni: "example.com",
+      last_latency_ms: null,
+      last_country: "DE",
+    };
+
+    render(
+      <ConnectionPage
+        state={{ ...BASE_STATE, route: { ...BASE_STATE.route, route_pinned: true, route_ready: false } }}
+        profiles={[activeProfile]}
+        selectedService="antigravity"
+        onSelectService={vi.fn()}
+        autoApplyLaunch={false}
+        onChangeAutoApplyLaunch={vi.fn()}
+        autoRouteProgress={null}
+        onClearAutoRouteProgress={vi.fn()}
+        tunnelScanProgress={null}
+        onRefreshApps={vi.fn().mockResolvedValue(undefined)}
+        onRefreshAll={vi.fn().mockResolvedValue(undefined)}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    const checkActiveBtn = screen.getByRole("button", { name: "Проверить" }) as HTMLButtonElement;
+    expect(checkActiveBtn.disabled).toBe(false);
+    fireEvent.click(checkActiveBtn);
+    await waitFor(() => {
+      expect(mockApi.activateAndVerifyProfile).toHaveBeenCalledWith(
+        "de-pinned",
+        "antigravity",
+        false,
+      );
+    });
+  });
 });

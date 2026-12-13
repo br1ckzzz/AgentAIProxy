@@ -19,6 +19,7 @@ interface RouteBannerProps {
   togglingConnection?: boolean;
   togglingMode?: string | null;
   onRunAutoRoute: () => void;
+  onVerifyPinnedRoute?: () => void;
   onToggleConnection?: (connected: boolean) => void;
   onTogglePin?: (pinned: boolean) => void;
   onToggleKillSwitch?: (enabled: boolean) => void;
@@ -37,6 +38,7 @@ export function RouteBanner({
   togglingConnection = false,
   togglingMode = null,
   onRunAutoRoute,
+  onVerifyPinnedRoute,
   onToggleConnection,
   onTogglePin,
   onToggleKillSwitch,
@@ -160,13 +162,24 @@ export function RouteBanner({
           )}
 
           <div className="toolbar-group" style={{ gap: 5 }}>
+            {pinned && onVerifyPinnedRoute && (
+              <button
+                type="button"
+                className={`btn ${isHealthy ? "" : "btn-primary"}`}
+                disabled={autoRouting || togglingConnection || togglingMode !== null}
+                title="Проверить и активировать закреплённый маршрут без смены профиля"
+                onClick={onVerifyPinnedRoute}
+              >
+                {autoRouting ? "Проверка…" : "Проверить маршрут"}
+              </button>
+            )}
             <button
               type="button"
-              className="btn btn-primary"
+              className={`btn ${pinned && onVerifyPinnedRoute && !isHealthy ? "" : "btn-primary"}`}
               disabled={autoRouting || togglingConnection || pinned}
               title={
                 pinned
-                  ? "Маршрут закреплён — снимите закрепление, чтобы разрешить автоподбор"
+                  ? "Маршрут закреплён — нажмите «Проверить маршрут» или снимите «Закрепить» для автоподбора"
                   : undefined
               }
               onClick={onRunAutoRoute}

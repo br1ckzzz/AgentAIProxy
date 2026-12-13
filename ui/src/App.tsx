@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  activateAndVerifyProfile,
   checkUpdates,
   downloadAndApplyUpdate,
   getAppState,
@@ -443,11 +444,58 @@ export function App() {
     }
   };
 
+  const handleVerifyPinnedRoute = async () => {
+    if (!state) return;
+    const profileId = state.route.active_profile_id;
+    if (!profileId) {
+      notify("error", "Не выбран профиль для проверки — выберите профиль во вкладке «Подключение».");
+      return;
+    }
+    setAutoRouting(true);
+    setAutoRouteProgress(null);
+    try {
+      const res = await activateAndVerifyProfile(profileId, selectedService, autoApplyLaunch);
+      await refreshAll();
+      if (res.launch_prep && res.launch_prep.configured_apps.length > 0) {
+        await refreshApps();
+      }
+      notify(res.probe.ok ? "success" : "warn", res.summary_message);
+    } catch (err) {
+      notify("error", `Не удалось проверить закреплённый маршрут: ${String(err)}`);
+    } finally {
+      setAutoRouting(false);
+      setAutoRouteProgress(null);
+    }
+  };
+
   const handleTogglePin = async (pinned: boolean) => {
     setTogglingMode("pin");
     try {
-      await setRoutePinned(pinned);
+      const next = await setRoutePinned(pinned);
       await refreshAll();
+      if (pinned && !next.route_ready && !next.bridge_paused && next.active_profile_id) {
+        setAutoRouting(true);
+        try {
+          const res = await activateAndVerifyProfile(
+            next.active_profile_id,
+            selectedService,
+            autoApplyLaunch,
+          );
+          await refreshAll();
+          if (res.launch_prep && res.launch_prep.configured_apps.length > 0) {
+            await refreshApps();
+          }
+          notify(
+            res.probe.ok ? "success" : "warn",
+            res.probe.ok
+              ? `Маршрут закреплён и проверен: ${res.summary_message}`
+              : `Маршрут закреплён, но проверка не прошла: ${res.summary_message}`,
+          );
+          return;
+        } finally {
+          setAutoRouting(false);
+        }
+      }
       notify(
         pinned ? "info" : "success",
         pinned
@@ -627,6 +675,7 @@ export function App() {
             togglingConnection={togglingConnection}
             togglingMode={togglingMode}
             onRunAutoRoute={() => void handleRunAutoRoute()}
+            onVerifyPinnedRoute={() => void handleVerifyPinnedRoute()}
             onToggleConnection={(connected) => void handleToggleConnection(connected)}
             onTogglePin={(pinned) => void handleTogglePin(pinned)}
             onToggleKillSwitch={(enabled) => void handleToggleKillSwitch(enabled)}

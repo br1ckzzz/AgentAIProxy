@@ -80,7 +80,12 @@ fn main() -> ExitCode {
             coord_for_setup.attach_app_handle(handle.clone());
             tray::setup_tray(&handle, Arc::clone(&coord_for_setup))?;
 
-            if !minimized && let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = app.get_webview_window("main") {
+                if let Ok(icon) =
+                    tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))
+                {
+                    let _ = window.set_icon(icon);
+                }
                 #[cfg(target_os = "windows")]
                 {
                     let _ = window.set_effects(
@@ -89,7 +94,9 @@ fn main() -> ExitCode {
                             .build(),
                     );
                 }
-                let _ = window.show();
+                if !minimized {
+                    let _ = window.show();
+                }
             }
             Ok(())
         })

@@ -47,6 +47,7 @@ interface AppsPageProps {
   togglingConnection?: boolean;
   togglingMode?: string | null;
   onRunAutoRoute: () => void;
+  onVerifyPinnedRoute?: () => void;
   onToggleConnection?: (connected: boolean) => void;
   onTogglePin?: (pinned: boolean) => void;
   onToggleKillSwitch?: (enabled: boolean) => void;
@@ -117,6 +118,7 @@ export function AppsPage({
   togglingConnection = false,
   togglingMode = null,
   onRunAutoRoute,
+  onVerifyPinnedRoute,
   onToggleConnection,
   onTogglePin,
   onToggleKillSwitch,
@@ -190,7 +192,9 @@ export function AppsPage({
     ? "Kill Switch заблокировал трафик — выберите рабочий маршрут или отключите Kill Switch."
     : route.bridge_paused
       ? "Мост отключён — подключите мост или запустите автоподбор перед запуском приложения."
-      : "Маршрут не выбран — выберите прокси/VPN-профиль или нажмите «Автоподбор маршрута» во вкладке «Подключение».";
+      : route.route_pinned
+        ? "Маршрут закреплён, но ещё не проверен — нажмите «Проверить маршрут» в верхней панели (или снимите «Закрепить» для автоподбора)."
+        : "Маршрут не выбран — выберите прокси/VPN-профиль или нажмите «Автоподбор маршрута» во вкладке «Подключение».";
 
   useEffect(() => {
     setLastReport(null);
@@ -406,6 +410,7 @@ export function AppsPage({
         togglingConnection={togglingConnection}
         togglingMode={togglingMode}
         onRunAutoRoute={onRunAutoRoute}
+        onVerifyPinnedRoute={onVerifyPinnedRoute}
         onToggleConnection={onToggleConnection}
         onTogglePin={onTogglePin}
         onToggleKillSwitch={onToggleKillSwitch}

@@ -797,7 +797,12 @@ export function ConnectionPage({
           <button
             type="button"
             className={`btn btn-sm ${p.active ? "btn-success" : "btn-primary"}`}
-            disabled={isBusy || p.active}
+            disabled={isBusy}
+            title={
+              p.active
+                ? "Проверить активный маршрут и обновить статус подключения"
+                : undefined
+            }
             onClick={async () => {
               setBusyKey(`act_${p.id}`);
               setLastActionResult(null);
@@ -816,14 +821,14 @@ export function ConnectionPage({
               }
             }}
           >
-            {p.active
-              ? "Выбран"
-              : busyKey === `act_${p.id}`
-                ? isXrayKind && !xrayReady
-                  ? "Загрузка Xray…"
-                  : isAwgKind && !wireproxyReady
-                    ? "Загрузка wireproxy…"
-                    : "Проверка…"
+            {busyKey === `act_${p.id}`
+              ? isXrayKind && !xrayReady
+                ? "Загрузка Xray…"
+                : isAwgKind && !wireproxyReady
+                  ? "Загрузка wireproxy…"
+                  : "Проверка…"
+              : p.active
+                ? "Проверить"
                 : "Активировать"}
           </button>
           {!isBuiltin && (

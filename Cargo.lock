@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agent-ai-proxy-app-manager"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "agent-ai-proxy-core",
  "agent-ai-proxy-dns-engine",
@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "agent-ai-proxy-core"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "base64 0.22.1",
  "regex",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "agent-ai-proxy-desktop"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "agent-ai-proxy-app-manager",
  "agent-ai-proxy-core",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "agent-ai-proxy-dns-engine"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "agent-ai-proxy-core",
  "bytes",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "agent-ai-proxy-elevated-helper"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "agent-ai-proxy-core",
  "agent-ai-proxy-dns-engine",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "agent-ai-proxy-net-engine"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "agent-ai-proxy-core",
  "base64 0.22.1",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "agent-ai-proxy-shim"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "agent-ai-proxy-app-manager",
  "agent-ai-proxy-core",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "agent-ai-proxy-wintun-engine"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "agent-ai-proxy-core",
  "agent-ai-proxy-dns-engine",
