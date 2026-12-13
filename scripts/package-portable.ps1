@@ -97,7 +97,11 @@ $RequiredExtensionFiles = @(
     "manifest.json",
     "background.js",
     "popup.html",
-    "popup.js"
+    "popup.js",
+    "icons\icon16.png",
+    "icons\icon32.png",
+    "icons\icon48.png",
+    "icons\icon128.png"
 )
 $PinnedSidecars = @(
     @{
@@ -244,7 +248,12 @@ try {
     }
 
     foreach ($extFile in $RequiredExtensionFiles) {
-        Copy-Item -LiteralPath (Join-Path $ExtSourceDir $extFile) -Destination (Join-Path $StagedExtDir $extFile) -Force
+        $dstExtPath = Join-Path $StagedExtDir $extFile
+        $dstExtParent = Split-Path -Parent $dstExtPath
+        if (-not (Test-Path -LiteralPath $dstExtParent -PathType Container)) {
+            New-Item -ItemType Directory -Path $dstExtParent -Force | Out-Null
+        }
+        Copy-Item -LiteralPath (Join-Path $ExtSourceDir $extFile) -Destination $dstExtPath -Force
     }
 
     foreach ($spec in $PinnedSidecars) {

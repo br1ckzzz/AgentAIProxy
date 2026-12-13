@@ -20,9 +20,13 @@ import {
   saveRoutingRules,
   scanApps,
   setBridgeConnected,
+  setKillSwitch,
+  setProxyAllForeign,
   setRoutePinned,
   setTheme,
+  toggleSplitWintun,
 } from "./api/tauri";
+import { ONBOARDING_STORAGE_KEY, OnboardingModal } from "./components/OnboardingModal";
 import { Sidebar } from "./components/Sidebar";
 import { AccountsPage } from "./pages/AccountsPage";
 import { AppsPage } from "./pages/AppsPage";
@@ -116,6 +120,14 @@ export function App() {
   const pendingTrafficRef = useRef<TrafficEvent[]>([]);
   const [autoRouting, setAutoRouting] = useState(false);
   const [togglingConnection, setTogglingConnection] = useState(false);
+  const [togglingMode, setTogglingMode] = useState<string | null>(null);
+  const [guideOpen, setGuideOpen] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(ONBOARDING_STORAGE_KEY) !== "1";
+    } catch {
+      return false;
+    }
+  });
   const [autoRouteProgress, setAutoRouteProgress] = useState<AutoRouteProgress | null>(null);
   const [tunnelScanProgress, setTunnelScanProgress] = useState<ScanProgress | null>(null);
   const [benchRows, setBenchRows] = useState<Record<string, DnsBenchRow>>({});
@@ -432,6 +444,7 @@ export function App() {
   };
 
   const handleTogglePin = async (pinned: boolean) => {
+    setTogglingMode("pin");
     try {
       await setRoutePinned(pinned);
       await refreshAll();
@@ -443,6 +456,73 @@ export function App() {
       );
     } catch (err) {
       notify("error", String(err));
+    } finally {
+      setTogglingMode(null);
+    }
+  };
+
+  const handleToggleKillSwitch = async (enabled: boolean) => {
+    setTogglingMode("kill_switch");
+    try {
+      await setKillSwitch(enabled);
+      await refreshAll();
+      notify(
+        enabled ? "info" : "success",
+        enabled
+          ? "Kill Switch включён — при обрыве туннеля ИИ-запросы будут заблокированы."
+          : "Kill Switch отключён.",
+      );
+    } catch (err) {
+      notify("error", String(err));
+    } finally {
+      setTogglingMode(null);
+    }
+  };
+
+  const handleToggleProxyAllForeign = async (enabled: boolean) => {
+    setTogglingMode("proxy_all_foreign");
+    try {
+      await setProxyAllForeign(enabled);
+      await refreshAll();
+      notify(
+        enabled ? "info" : "success",
+        enabled
+          ? "Включён обход для всех зарубежных сайтов (.ru и локальная сеть напрямую)."
+          : "Возвращён выборочный режим (только ИИ-домены).",
+      );
+    } catch (err) {
+      notify("error", String(err));
+    } finally {
+      setTogglingMode(null);
+    }
+  };
+
+  const handleToggleSplitWintun = async (enabled: boolean) => {
+    setTogglingMode("split_wintun");
+    try {
+      await toggleSplitWintun(enabled);
+      await refreshAll();
+      notify(
+        enabled ? "success" : "info",
+        enabled
+          ? "Split-Tunnel Wintun включён (только ИИ-домены через виртуальный адаптер)."
+          : "Split-Tunnel Wintun выключен.",
+      );
+    } catch (err) {
+      notify("error", String(err));
+    } finally {
+      setTogglingMode(null);
+    }
+  };
+
+  const handleCloseGuide = (dontShowAgain: boolean) => {
+    setGuideOpen(false);
+    try {
+      if (dontShowAgain) {
+        window.localStorage.setItem(ONBOARDING_STORAGE_KEY, "1");
+      }
+    } catch {
+      // Ignore storage failures in restricted contexts
     }
   };
 
@@ -530,6 +610,7 @@ export function App() {
         onCheckUpdates={(pre) => void handleCheckUpdates(pre)}
         onApplyUpdate={() => void handleApplyUpdate()}
         onSaveGithubPat={handleSaveGithubPat}
+        onOpenGuide={() => setGuideOpen(true)}
       />
 
       <main className="main-viewport">
@@ -544,9 +625,13 @@ export function App() {
             autoRouting={autoRouting}
             autoRouteProgress={autoRouteProgress}
             togglingConnection={togglingConnection}
+            togglingMode={togglingMode}
             onRunAutoRoute={() => void handleRunAutoRoute()}
             onToggleConnection={(connected) => void handleToggleConnection(connected)}
             onTogglePin={(pinned) => void handleTogglePin(pinned)}
+            onToggleKillSwitch={(enabled) => void handleToggleKillSwitch(enabled)}
+            onToggleProxyAllForeign={(enabled) => void handleToggleProxyAllForeign(enabled)}
+            onToggleSplitWintun={(enabled) => void handleToggleSplitWintun(enabled)}
             onTogglePublicPool={(enabled) => void handleTogglePublicPool(enabled)}
             onOpenSettings={() => setActiveTab("connection")}
             onScanApps={refreshApps}
@@ -610,6 +695,11 @@ export function App() {
           />
         )}
 
+        <OnboardingModal
+          open={guideOpen}
+          onClose={handleCloseGuide}
+          onOpenConnection={() => setActiveTab("connection")}
+        />
         {toastStack}
       </main>
     </div>

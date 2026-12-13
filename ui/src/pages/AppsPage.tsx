@@ -14,6 +14,7 @@ import {
   updateAppPaths,
   verifyRepairApp,
 } from "../api/tauri";
+import { HelpTip } from "../components/HelpTip";
 import { RouteBanner } from "../components/RouteBanner";
 import { SplitPane } from "../components/SplitPane";
 import type {
@@ -44,9 +45,13 @@ interface AppsPageProps {
   autoRouting: boolean;
   autoRouteProgress: AutoRouteProgress | null;
   togglingConnection?: boolean;
+  togglingMode?: string | null;
   onRunAutoRoute: () => void;
   onToggleConnection?: (connected: boolean) => void;
   onTogglePin?: (pinned: boolean) => void;
+  onToggleKillSwitch?: (enabled: boolean) => void;
+  onToggleProxyAllForeign?: (enabled: boolean) => void;
+  onToggleSplitWintun?: (enabled: boolean) => void;
   onTogglePublicPool: (enabled: boolean) => void;
   onOpenSettings: () => void;
   onScanApps: () => Promise<void>;
@@ -110,9 +115,13 @@ export function AppsPage({
   autoRouting,
   autoRouteProgress,
   togglingConnection = false,
+  togglingMode = null,
   onRunAutoRoute,
   onToggleConnection,
   onTogglePin,
+  onToggleKillSwitch,
+  onToggleProxyAllForeign,
+  onToggleSplitWintun,
   onTogglePublicPool,
   onOpenSettings,
   onScanApps,
@@ -395,23 +404,33 @@ export function AppsPage({
         autoRouting={autoRouting}
         autoRouteProgress={autoRouteProgress}
         togglingConnection={togglingConnection}
+        togglingMode={togglingMode}
         onRunAutoRoute={onRunAutoRoute}
         onToggleConnection={onToggleConnection}
         onTogglePin={onTogglePin}
+        onToggleKillSwitch={onToggleKillSwitch}
+        onToggleProxyAllForeign={onToggleProxyAllForeign}
+        onToggleSplitWintun={onToggleSplitWintun}
         onTogglePublicPool={onTogglePublicPool}
         onOpenSettings={onOpenSettings}
       />
 
       <div className="toolbar">
         <div className="toolbar-group">
-          <button
-            type="button"
-            className="btn btn-warn"
-            disabled={recoveryBusy}
-            onClick={handleOpenRecoveryPreview}
-          >
-            {recoveryBusy ? "Подготовка…" : "Восстановить интернет"}
-          </button>
+          <div className="toolbar-group" style={{ gap: 5 }}>
+            <button
+              type="button"
+              className="btn btn-warn"
+              disabled={recoveryBusy}
+              onClick={handleOpenRecoveryPreview}
+            >
+              {recoveryBusy ? "Подготовка…" : "Восстановить интернет"}
+            </button>
+            <HelpTip
+              label="Когда нажимать «Восстановить интернет»"
+              text="Аварийный сброс: вернёт обычные настройки прокси и DNS Windows, если что-то в сети перестало открываться."
+            />
+          </div>
           <button
             type="button"
             className="btn"
@@ -581,6 +600,10 @@ export function AppsPage({
                   >
                     {busyAction === "setup" ? "Настройка…" : "Настроить запуск"}
                   </button>
+                  <HelpTip
+                    label="Что делает «Настроить запуск»"
+                    text="Прописывает локальный мост в конфиг или ярлык программы с резервной копией, не изменяя её .exe-файл. Откат доступен одной кнопкой."
+                  />
 
                   <button
                     type="button"

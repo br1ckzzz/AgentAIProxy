@@ -6,6 +6,10 @@ const MANIFEST_JSON: &str = include_str!("../../../browser-extension/manifest.js
 const BACKGROUND_JS: &str = include_str!("../../../browser-extension/background.js");
 const POPUP_HTML: &str = include_str!("../../../browser-extension/popup.html");
 const POPUP_JS: &str = include_str!("../../../browser-extension/popup.js");
+const ICON_16_PNG: &[u8] = include_bytes!("../../../browser-extension/icons/icon16.png");
+const ICON_32_PNG: &[u8] = include_bytes!("../../../browser-extension/icons/icon32.png");
+const ICON_48_PNG: &[u8] = include_bytes!("../../../browser-extension/icons/icon48.png");
+const ICON_128_PNG: &[u8] = include_bytes!("../../../browser-extension/icons/icon128.png");
 
 /// Atomically exports the Manifest V3 browser extension bundle and `config.js`
 /// targeting `127.0.0.1:<bridge_port>` with `pac_script` into `dest_dir`.
@@ -21,7 +25,8 @@ pub fn export_browser_extension(dest_dir: &Path, bridge_port: u16, pac_script: &
         ));
     }
 
-    std::fs::create_dir_all(dest_dir)?;
+    let icons_dir = dest_dir.join("icons");
+    std::fs::create_dir_all(&icons_dir)?;
 
     let config_payload = serde_json::json!({
         "bridgePort": bridge_port,
@@ -38,6 +43,10 @@ pub fn export_browser_extension(dest_dir: &Path, bridge_port: u16, pac_script: &
     write_atomic_bytes(&dest_dir.join("popup.html"), POPUP_HTML.as_bytes())?;
     write_atomic_bytes(&dest_dir.join("popup.js"), POPUP_JS.as_bytes())?;
     write_atomic_bytes(&dest_dir.join("config.js"), config_js.as_bytes())?;
+    write_atomic_bytes(&icons_dir.join("icon16.png"), ICON_16_PNG)?;
+    write_atomic_bytes(&icons_dir.join("icon32.png"), ICON_32_PNG)?;
+    write_atomic_bytes(&icons_dir.join("icon48.png"), ICON_48_PNG)?;
+    write_atomic_bytes(&icons_dir.join("icon128.png"), ICON_128_PNG)?;
 
     Ok(())
 }

@@ -153,6 +153,15 @@ fn browser_extension_export_writes_manifest_and_config_js_atomically() {
             .unwrap()
             .contains("18080")
     );
+    for icon_name in ["icon16.png", "icon32.png", "icon48.png", "icon128.png"] {
+        let icon_path = tmp.path().join("icons").join(icon_name);
+        assert!(
+            icon_path.is_file(),
+            "missing exported icon {}",
+            icon_path.display()
+        );
+    }
+    assert!(manifest["icons"]["128"].is_string());
 }
 
 #[test]

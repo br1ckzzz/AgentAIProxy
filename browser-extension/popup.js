@@ -171,12 +171,12 @@ function setBusy(buttonKind, busy) {
 
   if (busy && buttonKind === "refresh") {
     refreshBtn.classList.add("is-loading");
-    refreshLabel.textContent = "Проверка моста...";
+    refreshLabel.textContent = "Проверка...";
     statusPill.className = "pill checking";
     statusText.textContent = "Проверка...";
   } else {
     refreshBtn.classList.remove("is-loading");
-    refreshLabel.textContent = "Перепроверить мост";
+    refreshLabel.textContent = "Проверить мост";
   }
 }
 
@@ -205,6 +205,8 @@ async function renderState(overrideState, feedbackMessage, feedbackKind) {
   const checkedVal = document.getElementById("checkedVal");
   const toggleBtn = document.getElementById("toggleBtn");
   const fullModeBtn = document.getElementById("fullModeBtn");
+  const fullModeBox = document.getElementById("fullModeBox");
+  const fullModeSub = document.getElementById("fullModeSub");
 
   const pillMap = {
     pac_active: state.fullProxyMode
@@ -278,13 +280,18 @@ async function renderState(overrideState, feedbackMessage, feedbackKind) {
   checkedVal.textContent = formatCheckTime(state.lastCheckedAt);
   checkedVal.className = state.lastCheckedAt ? "val" : "val muted";
 
-  toggleBtn.textContent = state.enabled ? "Поставить на паузу" : "Включить через мост";
+  toggleBtn.textContent = state.enabled ? "Пауза" : "Включить мост";
   if (fullModeBtn) {
     const fullActive = Boolean(state.enabled && state.fullProxyMode);
-    fullModeBtn.textContent = fullActive
-      ? "Вернуть: только ИИ-домены"
-      : "Весь браузер через мост (вход)";
-    fullModeBtn.className = fullActive ? "full-active" : "secondary";
+    fullModeBtn.setAttribute("aria-checked", fullActive ? "true" : "false");
+    if (fullModeBox) {
+      fullModeBox.classList.toggle("is-active", fullActive);
+    }
+    if (fullModeSub) {
+      fullModeSub.textContent = fullActive
+        ? "Включён · сайты .ru и localhost напрямую"
+        : "Для смены Google-аккаунта (.ru напрямую)";
+    }
   }
 
   if (feedbackMessage) {
@@ -330,12 +337,12 @@ function buildRecheckFeedback(state) {
   if (state.status === "direct_fallback") {
     const detail = state.error ? ` (${state.error})` : "";
     return {
-      message: `Мост недоступен на ${addr}${detail}`,
+      message: `Мост ${addr} недоступен${detail}. Откройте программу AgentAIProxy и нажмите «Автоподбор маршрута», затем проверьте снова.`,
       kind: "err"
     };
   }
   return {
-    message: "Маршрутизация на паузе — нажмите «Включить через мост»",
+    message: "Маршрутизация на паузе — нажмите «Включить мост»",
     kind: "neutral"
   };
 }
@@ -444,6 +451,22 @@ async function initPopup() {
   } finally {
     setBusy("toggle", false);
   }
+}
+
+const fullModeHelpBtn = document.getElementById("fullModeHelpBtn");
+const fullModeHint = document.getElementById("fullModeHint");
+if (fullModeHelpBtn && fullModeHint) {
+  fullModeHelpBtn.addEventListener("click", () => {
+    const nextOpen = !fullModeHint.classList.contains("visible");
+    fullModeHint.classList.toggle("visible", nextOpen);
+    fullModeHelpBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && fullModeHint.classList.contains("visible")) {
+      fullModeHint.classList.remove("visible");
+      fullModeHelpBtn.setAttribute("aria-expanded", "false");
+    }
+  });
 }
 
 void initPopup();

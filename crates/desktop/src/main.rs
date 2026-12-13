@@ -81,6 +81,14 @@ fn main() -> ExitCode {
             tray::setup_tray(&handle, Arc::clone(&coord_for_setup))?;
 
             if !minimized && let Some(window) = app.get_webview_window("main") {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = window.set_effects(
+                        tauri::window::EffectsBuilder::new()
+                            .effect(tauri::window::Effect::Mica)
+                            .build(),
+                    );
+                }
                 let _ = window.show();
             }
             Ok(())

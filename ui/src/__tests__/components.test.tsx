@@ -69,6 +69,8 @@ const mockApi = vi.hoisted(() => ({
 
 vi.mock("../api/tauri", () => mockApi);
 
+import { HelpTip } from "../components/HelpTip";
+import { OnboardingModal } from "../components/OnboardingModal";
 import { RouteBanner } from "../components/RouteBanner";
 import { AccountsPage } from "../pages/AccountsPage";
 import { AppsPage } from "../pages/AppsPage";
@@ -1035,5 +1037,176 @@ describe("Wave 1 UX guards (RouteBanner, ConnectionPage, AppsPage, DiagnosticsPa
       expect(screen.getByText(/Предупреждения: PowerShell adapter check failed/i)).toBeTruthy();
       expect(screen.getByText(/Предупреждение сканирования: PowerShell adapter check failed/i)).toBeTruthy();
     });
+  });
+});
+
+describe("Minimalist UI redesign, HelpTip, OnboardingModal, quick modes & profiles accordion", () => {
+  it("opens HelpTip on click, displays explanation text, and closes on Escape", () => {
+    render(<HelpTip label="Подсказка теста" text="Простое объяснение настройки" />);
+
+    const trigger = screen.getByRole("button", { name: "Подсказка теста" });
+    expect(screen.queryByRole("tooltip")).toBeNull();
+
+    fireEvent.click(trigger);
+    expect(screen.getByRole("tooltip").textContent).toBe("Простое объяснение настройки");
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+
+  it("renders 4 steps in OnboardingModal and invokes onClose(true) when confirmed", () => {
+    const onClose = vi.fn();
+    const onOpenConnection = vi.fn();
+
+    render(<OnboardingModal open={true} onClose={onClose} onOpenConnection={onOpenConnection} />);
+
+    expect(screen.getByText("Откуда брать маршрут")).toBeTruthy();
+    expect(screen.getByText("Включите маршрут")).toBeTruthy();
+    expect(screen.getByText("Запустите нужную программу")).toBeTruthy();
+    expect(screen.getByText("Аварийный сброс сети")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Понятно, начать" }));
+    expect(onClose).toHaveBeenCalledWith(true);
+  });
+
+  it("renders quick routing toggles and passive PAC status in RouteBanner", () => {
+    const onToggleKillSwitch = vi.fn();
+    const onToggleProxyAllForeign = vi.fn();
+    const onToggleSplitWintun = vi.fn();
+    const onTogglePin = vi.fn();
+
+    render(
+      <RouteBanner
+        route={{
+          ...BASE_STATE.route,
+          windows_pac_enabled: true,
+          kill_switch_enabled: false,
+          proxy_all_foreign: true,
+          split_wintun_enabled: false,
+          route_pinned: false,
+        }}
+        selectedService="antigravity"
+        onSelectService={vi.fn()}
+        autoRouting={false}
+        autoRouteProgress={null}
+        onRunAutoRoute={vi.fn()}
+        onTogglePin={onTogglePin}
+        onToggleKillSwitch={onToggleKillSwitch}
+        onToggleProxyAllForeign={onToggleProxyAllForeign}
+        onToggleSplitWintun={onToggleSplitWintun}
+        onTogglePublicPool={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("PAC активен")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Kill Switch" }));
+    expect(onToggleKillSwitch).toHaveBeenCalledWith(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Все зарубежные" }));
+    expect(onToggleProxyAllForeign).toHaveBeenCalledWith(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Split-Tunnel TUN" }));
+    expect(onToggleSplitWintun).toHaveBeenCalledWith(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Закрепить" }));
+    expect(onTogglePin).toHaveBeenCalledWith(true);
+  });
+
+  it("collapses > 3 profiles into a searchable accordion while keeping active profile visible", () => {
+    const sampleProfiles: ProxyProfileView[] = [
+      {
+        id: "de-main",
+        name: "DE Германия XHTTP",
+        kind_label: "vless",
+        enabled: true,
+        active: true,
+        host: "de.example.com",
+        port: 443,
+        has_secret: true,
+        transport: "xhttp",
+        security: "reality",
+        sni: "example.com",
+        last_latency_ms: 194,
+        last_country: "DE",
+      },
+      {
+        id: "fi-node",
+        name: "FI Финляндия Reality",
+        kind_label: "vless",
+        enabled: true,
+        active: false,
+        host: "fi.example.com",
+        port: 443,
+        has_secret: true,
+        transport: "tcp",
+        security: "reality",
+        sni: "example.com",
+        last_latency_ms: 120,
+        last_country: "FI",
+      },
+      {
+        id: "se-node",
+        name: "SE Швеция WG",
+        kind_label: "amneziawg",
+        enabled: true,
+        active: false,
+        host: "se.example.com",
+        port: 51820,
+        has_secret: true,
+        transport: "udp",
+        security: "awg",
+        sni: null,
+        last_latency_ms: 88,
+        last_country: "SE",
+      },
+      {
+        id: "direct",
+        name: "Direct + DPI Desync",
+        kind_label: "direct",
+        enabled: true,
+        active: false,
+        host: null,
+        port: null,
+        has_secret: false,
+        transport: null,
+        security: null,
+        sni: null,
+        last_latency_ms: null,
+        last_country: null,
+      },
+    ];
+
+    render(
+      <ConnectionPage
+        state={BASE_STATE}
+        profiles={sampleProfiles}
+        selectedService="antigravity"
+        onSelectService={vi.fn()}
+        autoApplyLaunch={false}
+        onChangeAutoApplyLaunch={vi.fn()}
+        autoRouteProgress={null}
+        onClearAutoRouteProgress={vi.fn()}
+        tunnelScanProgress={null}
+        onRefreshApps={vi.fn().mockResolvedValue(undefined)}
+        onRefreshAll={vi.fn().mockResolvedValue(undefined)}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("DE Германия XHTTP")).toBeTruthy();
+
+    const trigger = screen.getByRole("button", { name: /Все профили и подписки \(3\)/i });
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("FI Финляндия Reality")).toBeTruthy();
+    expect(screen.getByText("SE Швеция WG")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("Поиск профилей"), { target: { value: "Финляндия" } });
+    expect(screen.getByText("FI Финляндия Reality")).toBeTruthy();
+    expect(screen.queryByText("SE Швеция WG")).toBeNull();
   });
 });

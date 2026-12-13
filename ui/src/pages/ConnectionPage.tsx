@@ -25,6 +25,7 @@ import {
   toggleWindowsPac,
   toggleWindowsProxyEnv,
 } from "../api/tauri";
+import { HelpTip } from "../components/HelpTip";
 import { AdvancedRoutingCard } from "../components/connection/AdvancedRoutingCard";
 import { DpiBypassCard } from "../components/connection/DpiBypassCard";
 import {
@@ -162,11 +163,13 @@ export function ConnectionPage({
   const [tunnels, setTunnels] = useState<VerifiedTunnel[]>([]);
   const [tunnelSort, setTunnelSort] = useState<"latency" | "country" | "protocol">("latency");
 
-  // Subscriptions & bulk TCP ping
+  // Subscriptions, profiles accordion & bulk TCP ping
   const [subscriptions, setSubscriptions] = useState<SubscriptionView[]>([]);
   const [subName, setSubName] = useState("");
   const [subUrl, setSubUrl] = useState("");
   const [pingResults, setPingResults] = useState<Record<string, ProfilePingResult>>({});
+  const [profilesExpandedOverride, setProfilesExpandedOverride] = useState<boolean | null>(null);
+  const [profileSearch, setProfileSearch] = useState("");
 
   // Collapsible Advanced settings
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -729,6 +732,135 @@ export function ConnectionPage({
   const wireproxyReady = Boolean(wireproxySidecar?.installed && wireproxySidecar?.verified);
   const hasAwgProfile = profiles.some((p) => AWG_KIND_LABELS.has(p.kind_label.toLowerCase()));
 
+  const activeProfile = profiles.find((p) => p.active) ?? null;
+  const otherProfiles = activeProfile ? profiles.filter((p) => p.id !== activeProfile.id) : profiles;
+  const profilesExpanded = profilesExpandedOverride ?? profiles.length <= 3;
+  const normalizedProfileQuery = profileSearch.trim().toLowerCase();
+  const filteredOtherProfiles = normalizedProfileQuery
+    ? otherProfiles.filter((p) => {
+        const hay = [
+          p.name,
+          p.kind_label,
+          p.transport ?? "",
+          p.security ?? "",
+          p.last_country ?? "",
+          p.host ?? "",
+        ]
+          .join(" ")
+          .toLowerCase();
+        return hay.includes(normalizedProfileQuery);
+      })
+    : otherProfiles;
+
+  const renderProfileCard = (p: ProxyProfileView, featured = false) => {
+    const isBuiltin =
+      p.id === "public-pool" || p.id === "smart-dns-only" || p.id === "direct";
+    const kindLower = p.kind_label.toLowerCase();
+    const isXrayKind = XRAY_KIND_LABELS.has(kindLower);
+    const isAwgKind = AWG_KIND_LABELS.has(kindLower);
+    const metaParts = [
+      p.kind_label,
+      p.transport,
+      p.security,
+      p.last_country ? formatCountryBadge(p.last_country) : null,
+      p.last_latency_ms !== null ? formatLatency(p.last_latency_ms) : null,
+      p.has_secret ? "DPAPI" : null,
+    ].filter(Boolean);
+    const ping = pingResults[p.id];
+
+    return (
+      <div
+        key={p.id}
+        className={`profile-card${p.active ? " active" : ""}${featured ? " profile-active-banner" : ""}`}
+      >
+        <div className="toolbar">
+          <strong style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{p.name}</strong>
+          <div className="toolbar-group" style={{ gap: 6 }}>
+            {ping && (
+              <span className={`pill ${ping.ok ? "pill-success" : "pill-danger"}`}>
+                {ping.ok ? `TCP: ${ping.detail}` : "TCP: недоступен"}
+              </span>
+            )}
+            {p.active && <span className="pill pill-success">Активен</span>}
+          </div>
+        </div>
+        <div className="profile-meta-line" title={metaParts.join(" · ")}>
+          {metaParts.join(" · ")}
+        </div>
+        {p.host && (
+          <div className="mono" style={{ fontSize: 12, color: "var(--muted)" }}>
+            {p.host}:{p.port ?? ""}
+            {p.sni ? ` · SNI: ${p.sni}` : ""}
+          </div>
+        )}
+        <div className="toolbar-group" style={{ marginTop: "auto", paddingTop: 4 }}>
+          <button
+            type="button"
+            className={`btn btn-sm ${p.active ? "btn-success" : "btn-primary"}`}
+            disabled={isBusy || p.active}
+            onClick={async () => {
+              setBusyKey(`act_${p.id}`);
+              setLastActionResult(null);
+              setDpiProbeReport(null);
+              try {
+                const res = await activateAndVerifyProfile(
+                  p.id,
+                  selectedService,
+                  autoApplyLaunch,
+                );
+                await finishRouteAction(res);
+              } catch (err) {
+                onNotify("error", String(err));
+              } finally {
+                setBusyKey(null);
+              }
+            }}
+          >
+            {p.active
+              ? "Выбран"
+              : busyKey === `act_${p.id}`
+                ? isXrayKind && !xrayReady
+                  ? "Загрузка Xray…"
+                  : isAwgKind && !wireproxyReady
+                    ? "Загрузка wireproxy…"
+                    : "Проверка…"
+                : "Активировать"}
+          </button>
+          {!isBuiltin && (
+            <>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => openEditProfile(p)}
+              >
+                Изменить
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                disabled={busyKey !== null}
+                onClick={async () => {
+                  setBusyKey(`del_${p.id}`);
+                  try {
+                    await deleteProfile(p.id);
+                    await onRefreshAll();
+                    onNotify("info", `Профиль «${p.name}» удалён.`);
+                  } catch (err) {
+                    onNotify("error", String(err));
+                  } finally {
+                    setBusyKey(null);
+                  }
+                }}
+              >
+                Удалить
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   const prepSummaryParts: string[] = [];
   if (lastActionResult?.launch_prep) {
     if (lastActionResult.launch_prep.pac_enabled) {
@@ -984,112 +1116,52 @@ export function ConnectionPage({
           </div>
         )}
 
-        <div className="profile-grid">
-          {profiles.map((p) => {
-            const isBuiltin =
-              p.id === "public-pool" || p.id === "smart-dns-only" || p.id === "direct";
-            const kindLower = p.kind_label.toLowerCase();
-            const isXrayKind = XRAY_KIND_LABELS.has(kindLower);
-            const isAwgKind = AWG_KIND_LABELS.has(kindLower);
-            return (
-              <div key={p.id} className={`profile-card${p.active ? " active" : ""}`}>
-                <div className="toolbar">
-                  <strong style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{p.name}</strong>
-                  {p.active && <span className="pill pill-success">Активен</span>}
-                </div>
-                <div className="toolbar-group" style={{ gap: 6 }}>
-                  <span className="pill pill-accent">{p.kind_label}</span>
-                  {p.transport && <span className="pill">{p.transport}</span>}
-                  {p.security && <span className="pill">{p.security}</span>}
-                  {p.has_secret && <span className="pill">DPAPI</span>}
-                  {p.last_country && (
-                    <span className="pill">{formatCountryBadge(p.last_country)}</span>
-                  )}
-                  {p.last_latency_ms !== null && (
-                    <span className="pill">{formatLatency(p.last_latency_ms)}</span>
-                  )}
-                  {pingResults[p.id] && (
-                    <span
-                      className={`pill ${pingResults[p.id].ok ? "pill-success" : "pill-danger"}`}
-                    >
-                      {pingResults[p.id].ok ? `TCP: ${pingResults[p.id].detail}` : "TCP: недоступен"}
-                    </span>
-                  )}
-                </div>
-                {p.host && (
-                  <div className="mono" style={{ fontSize: 12, color: "var(--muted)" }}>
-                    {p.host}:{p.port ?? ""}
-                    {p.sni ? ` · SNI: ${p.sni}` : ""}
+        {activeProfile && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--muted)" }}>
+              Активный маршрут
+            </span>
+            {renderProfileCard(activeProfile, true)}
+          </div>
+        )}
+
+        {otherProfiles.length > 0 && (
+          <div className="profiles-accordion">
+            <button
+              type="button"
+              className="collapsible-trigger"
+              aria-expanded={profilesExpanded}
+              onClick={() => setProfilesExpandedOverride(!profilesExpanded)}
+            >
+              <span>Все профили и подписки ({otherProfiles.length})</span>
+              <span style={{ color: "var(--muted)", fontSize: 12 }}>
+                {profilesExpanded ? "▾ Свернуть" : "▸ Раскрыть"}
+              </span>
+            </button>
+
+            <div className={`profiles-accordion-body${profilesExpanded ? " open" : ""}`}>
+              <div className="profiles-accordion-inner" hidden={!profilesExpanded}>
+                <input
+                  type="search"
+                  className="input"
+                  aria-label="Поиск профилей"
+                  placeholder="Поиск по имени, стране или протоколу…"
+                  value={profileSearch}
+                  onChange={(e) => setProfileSearch(e.target.value)}
+                />
+                {filteredOtherProfiles.length === 0 ? (
+                  <div className="empty-state">
+                    По запросу «{profileSearch.trim()}» профили не найдены.
+                  </div>
+                ) : (
+                  <div className="profile-grid">
+                    {filteredOtherProfiles.map((p) => renderProfileCard(p, false))}
                   </div>
                 )}
-                <div className="toolbar-group" style={{ marginTop: "auto", paddingTop: 4 }}>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${p.active ? "btn-success" : "btn-primary"}`}
-                    disabled={isBusy || p.active}
-                    onClick={async () => {
-                      setBusyKey(`act_${p.id}`);
-                      setLastActionResult(null);
-                      setDpiProbeReport(null);
-                      try {
-                        const res = await activateAndVerifyProfile(
-                          p.id,
-                          selectedService,
-                          autoApplyLaunch,
-                        );
-                        await finishRouteAction(res);
-                      } catch (err) {
-                        onNotify("error", String(err));
-                      } finally {
-                        setBusyKey(null);
-                      }
-                    }}
-                  >
-                    {p.active
-                      ? "Выбран"
-                      : busyKey === `act_${p.id}`
-                        ? isXrayKind && !xrayReady
-                          ? "Загрузка Xray…"
-                          : isAwgKind && !wireproxyReady
-                            ? "Загрузка wireproxy…"
-                            : "Проверка…"
-                        : "Активировать"}
-                  </button>
-                  {!isBuiltin && (
-                    <>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => openEditProfile(p)}
-                      >
-                        Изменить
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-danger btn-sm"
-                        disabled={busyKey !== null}
-                        onClick={async () => {
-                          setBusyKey(`del_${p.id}`);
-                          try {
-                            await deleteProfile(p.id);
-                            await onRefreshAll();
-                            onNotify("info", `Профиль «${p.name}» удалён.`);
-                          } catch (err) {
-                            onNotify("error", String(err));
-                          } finally {
-                            setBusyKey(null);
-                          }
-                        }}
-                      >
-                        Удалить
-                      </button>
-                    </>
-                  )}
-                </div>
               </div>
-            );
-          })}
-        </div>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Section 2: Split-Tunnel Routing Modes & DPI Bypass */}
@@ -1268,7 +1340,13 @@ export function ConnectionPage({
 
           <div className="switch-card">
             <div className="switch-card-info">
-              <span className="switch-card-title">Селективный PAC Windows</span>
+              <span className="switch-card-title toolbar-group" style={{ gap: 6 }}>
+                <span>Селективный PAC Windows</span>
+                <HelpTip
+                  label="Когда нужно менять Селективный PAC"
+                  text="Включается автоматически при подключении и автоподборе маршрута. Вручную требуется только для редкой отладки системного прокси."
+                />
+              </span>
               <span className="switch-card-desc">
                 Записывает WinINET <span className="mono">AutoConfigURL</span> на локальный{" "}
                 <span className="mono">http://127.0.0.1:{state.route.bridge_port}/proxy.pac</span>.{" "}
@@ -1306,8 +1384,12 @@ export function ConnectionPage({
 
           <div className="switch-card">
             <div className="switch-card-info">
-              <span className="switch-card-title">
-                Split-Tunnel Wintun (Fake-IP 198.18.0.0/15 — остальной интернет напрямую)
+              <span className="switch-card-title toolbar-group" style={{ gap: 6 }}>
+                <span>Split-Tunnel Wintun (Fake-IP 198.18.0.0/15 — остальной интернет напрямую)</span>
+                <HelpTip
+                  label="Когда включать Split-Tunnel Wintun"
+                  text="Поднимает лёгкий виртуальный адаптер только для ИИ-доменов — помогает CLI-агентам и программам, которые игнорируют системный PAC."
+                />
               </span>
               <span className="switch-card-desc">
                 Перехватывает только ИИ-домены через виртуальный адаптер (подходит для CLI, Go/Rust

@@ -1,4 +1,5 @@
 import type { AiService, AutoRouteProgress, RouteStateSnapshot } from "../types/backend";
+import { HelpTip } from "./HelpTip";
 import {
   formatCountryBadge,
   formatDpiStrategy,
@@ -16,9 +17,13 @@ interface RouteBannerProps {
   autoRouting: boolean;
   autoRouteProgress: AutoRouteProgress | null;
   togglingConnection?: boolean;
+  togglingMode?: string | null;
   onRunAutoRoute: () => void;
   onToggleConnection?: (connected: boolean) => void;
   onTogglePin?: (pinned: boolean) => void;
+  onToggleKillSwitch?: (enabled: boolean) => void;
+  onToggleProxyAllForeign?: (enabled: boolean) => void;
+  onToggleSplitWintun?: (enabled: boolean) => void;
   onTogglePublicPool: (enabled: boolean) => void;
   onOpenSettings: () => void;
 }
@@ -30,9 +35,13 @@ export function RouteBanner({
   autoRouting,
   autoRouteProgress,
   togglingConnection = false,
+  togglingMode = null,
   onRunAutoRoute,
   onToggleConnection,
   onTogglePin,
+  onToggleKillSwitch,
+  onToggleProxyAllForeign,
+  onToggleSplitWintun,
   onTogglePublicPool,
   onOpenSettings,
 }: RouteBannerProps) {
@@ -40,6 +49,11 @@ export function RouteBanner({
   const pinned = Boolean(route.route_pinned);
   const killSwitchEnabled = Boolean(route.kill_switch_enabled);
   const killSwitchTripped = Boolean(route.kill_switch_tripped);
+  const proxyAllForeign = Boolean(route.proxy_all_foreign);
+  const splitWintun = Boolean(route.split_wintun_enabled);
+  const showQuickModes = Boolean(
+    onToggleKillSwitch || onToggleProxyAllForeign || onToggleSplitWintun,
+  );
   const isHealthy =
     !paused && !killSwitchTripped && Boolean(route.exit_ip || route.last_latency_ms !== null);
   const dotClass = autoRouting ? "warn" : paused || killSwitchTripped ? "danger" : isHealthy ? "ok" : "";
@@ -98,14 +112,18 @@ export function RouteBanner({
 
           {killSwitchTripped ? (
             <span className="pill pill-danger">Kill Switch: БЛОК</span>
-          ) : killSwitchEnabled ? (
+          ) : !showQuickModes && killSwitchEnabled ? (
             <span className="pill pill-success">Kill Switch</span>
           ) : null}
 
-          {route.windows_pac_enabled && <span className="pill pill-success">PAC</span>}
-          {route.proxy_all_foreign && <span className="pill pill-accent">Все зарубежные</span>}
+          {route.windows_pac_enabled && <span className="pill pill-success">PAC активен</span>}
+          {!showQuickModes && route.proxy_all_foreign && (
+            <span className="pill pill-accent">Все зарубежные</span>
+          )}
           {route.windows_proxy_env_enabled && <span className="pill pill-success">Proxy ENV</span>}
-          {route.split_wintun_enabled && <span className="pill pill-success">Split-TUN</span>}
+          {!showQuickModes && route.split_wintun_enabled && (
+            <span className="pill pill-success">Split-TUN</span>
+          )}
           {route.system_nrpt_enabled && <span className="pill pill-accent">NRPT DNS</span>}
           {pinned && <span className="pill pill-accent">Закреплён</span>}
         </div>
@@ -141,21 +159,27 @@ export function RouteBanner({
             </button>
           )}
 
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={autoRouting || togglingConnection || pinned}
-            title={
-              pinned
-                ? "Маршрут закреплён — снимите закрепление, чтобы разрешить автоподбор"
-                : undefined
-            }
-            onClick={onRunAutoRoute}
-          >
-            {autoRouting ? "Подбор маршрута…" : "Автоподбор маршрута"}
-          </button>
+          <div className="toolbar-group" style={{ gap: 5 }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={autoRouting || togglingConnection || pinned}
+              title={
+                pinned
+                  ? "Маршрут закреплён — снимите закрепление, чтобы разрешить автоподбор"
+                  : undefined
+              }
+              onClick={onRunAutoRoute}
+            >
+              {autoRouting ? "Подбор маршрута…" : "Автоподбор маршрута"}
+            </button>
+            <HelpTip
+              label="Подсказка по автоподбору маршрута"
+              text="Сам найдёт рабочий обход для выбранного ИИ-сервиса и автоматически включит локальный мост и системный PAC."
+            />
+          </div>
 
-          {onTogglePin && (
+          {onTogglePin && !showQuickModes && (
             <button
               type="button"
               className={`btn ${pinned ? "btn-accent" : ""}`}
@@ -186,6 +210,87 @@ export function RouteBanner({
           </button>
         </div>
       </div>
+
+      {showQuickModes && (
+        <div className="quick-modes-grid" role="group" aria-label="Быстрые режимы маршрутизации">
+          {onToggleKillSwitch && (
+            <div className={`quick-mode-item${killSwitchEnabled ? " on" : ""}`}>
+              <button
+                type="button"
+                className="quick-mode-btn"
+                aria-pressed={killSwitchEnabled}
+                disabled={autoRouting || togglingMode !== null}
+                onClick={() => onToggleKillSwitch(!killSwitchEnabled)}
+              >
+                <span className="quick-mode-label">Kill Switch</span>
+                <span className="quick-switch-mini" aria-hidden="true" />
+              </button>
+              <HelpTip
+                label="Что такое Kill Switch"
+                text="Если туннель оборвётся, заблокирует запросы к ИИ вместо выхода через реальный IP. Обычные сайты .ru не затрагиваются."
+              />
+            </div>
+          )}
+
+          {onToggleProxyAllForeign && (
+            <div className={`quick-mode-item${proxyAllForeign ? " on" : ""}`}>
+              <button
+                type="button"
+                className="quick-mode-btn"
+                aria-pressed={proxyAllForeign}
+                disabled={autoRouting || togglingMode !== null}
+                onClick={() => onToggleProxyAllForeign(!proxyAllForeign)}
+              >
+                <span className="quick-mode-label">Все зарубежные</span>
+                <span className="quick-switch-mini" aria-hidden="true" />
+              </button>
+              <HelpTip
+                label="Что такое «Все зарубежные»"
+                text="Пускает через обход все зарубежные сайты (полезно для входа в аккаунт во встроенном браузере IDE). Сайты .ru и локальная сеть остаются напрямую."
+              />
+            </div>
+          )}
+
+          {onToggleSplitWintun && (
+            <div className={`quick-mode-item${splitWintun ? " on" : ""}`}>
+              <button
+                type="button"
+                className="quick-mode-btn"
+                aria-pressed={splitWintun}
+                disabled={autoRouting || togglingMode !== null}
+                onClick={() => onToggleSplitWintun(!splitWintun)}
+              >
+                <span className="quick-mode-label">Split-Tunnel TUN</span>
+                <span className="quick-switch-mini" aria-hidden="true" />
+              </button>
+              <HelpTip
+                label="Что такое Split-Tunnel TUN"
+                text="Виртуальный адаптер только для ИИ-доменов: помогает CLI-инструментам (Codex, Claude CLI, Git), которые игнорируют системный PAC."
+              />
+            </div>
+          )}
+
+          {onTogglePin && (
+            <div className={`quick-mode-item${pinned ? " on" : ""}`}>
+              <button
+                type="button"
+                className="quick-mode-btn"
+                aria-pressed={pinned}
+                disabled={autoRouting || togglingConnection || togglingMode !== null}
+                onClick={() => onTogglePin(!pinned)}
+              >
+                <span className="quick-mode-label">Закрепить</span>
+                <span className="quick-switch-mini" aria-hidden="true" />
+              </button>
+              <HelpTip
+                label="Что делает «Закрепить»"
+                align="right"
+                text="Фиксирует выбранный рабочий маршрут: автоподбор и автосброс DPI не переключат его без вашего участия."
+              />
+            </div>
+          )}
+        </div>
+      )}
 
       {(autoRouting || autoRouteProgress) && (
         <div className="progress-strip" role="status" aria-live="polite">

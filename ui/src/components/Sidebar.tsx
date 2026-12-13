@@ -16,6 +16,7 @@ interface SidebarProps {
   onCheckUpdates: (includePrereleases: boolean) => void;
   onApplyUpdate: () => void;
   onSaveGithubPat: (pat: string | null) => Promise<void>;
+  onOpenGuide?: () => void;
 }
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
@@ -99,6 +100,7 @@ export function Sidebar({
   onCheckUpdates,
   onApplyUpdate,
   onSaveGithubPat,
+  onOpenGuide,
 }: SidebarProps) {
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [patInput, setPatInput] = useState("");
@@ -132,7 +134,11 @@ export function Sidebar({
     <aside className="sidebar" aria-label="Навигация">
       <div className="sidebar-brand">
         <div className="brand-mark" aria-hidden="true">
-          AI
+          <svg width="28" height="28" viewBox="0 0 32 32">
+            <rect x="0.75" y="0.75" width="30.5" height="30.5" rx="7" fill="#ffffff" stroke="#cbd5e1" strokeWidth="1.2" />
+            <path d="M7.5 20L11.6 9.2H20.4L24.5 20H20.1L18.2 14.2H13.8L11.9 20Z" fill="#2563eb" />
+            <rect x="6.8" y="21.6" width="18.4" height="3.2" rx="1.6" fill="#1e293b" />
+          </svg>
         </div>
         <div className="brand-text">
           <span className="brand-title">AgentAIProxy</span>
@@ -159,6 +165,20 @@ export function Sidebar({
       </nav>
 
       <div className="sidebar-footer">
+        {onOpenGuide && (
+          <button
+            type="button"
+            className="sidebar-guide-btn"
+            onClick={onOpenGuide}
+            title="Открыть пошаговый гид по запуску"
+          >
+            <span className="sidebar-guide-q" aria-hidden="true">
+              ?
+            </span>
+            <span className="guide-label">Как начать (Гид)</span>
+          </button>
+        )}
+
         <div className="theme-switcher" role="group" aria-label="Тема оформления">
           <button
             type="button"
