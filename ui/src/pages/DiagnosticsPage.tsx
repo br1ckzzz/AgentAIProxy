@@ -5,6 +5,7 @@ import {
   runSystemConflictScan,
 } from "../api/tauri";
 import { SplitPane } from "../components/SplitPane";
+import { HelpTip } from "../components/HelpTip";
 import type {
   AiService,
   ClientAuditItem,
@@ -167,7 +168,13 @@ export function DiagnosticsPage({
     <div className="page-fixed">
       <div className="card-header">
         <div>
-          <h2 className="card-title">Диагностика маршрута и системы</h2>
+          <h2 className="card-title field-label-inline">
+            <span>Диагностика маршрута и системы</span>
+            <HelpTip
+              label="Как пользоваться проверками диагностики"
+              text="«Проверить маршрут» тестирует доступность ИИ-сервиса и реальную страну выхода. «Проверить клиенты» ищет сбитые после обновлений настройки программ. «Браузеры, порт 53 и VPN» выявляет конфликты со сторонними VPN, Fake-IP и встроенным DoH."
+            />
+          </h2>
           <p className="card-subtitle">
             Проверка конечных точек ИИ-сервисов, страны выхода, целостности ярлыков/конфигов и
             сетевых конфликтов (порт 53, DoH в браузерах, VPN).

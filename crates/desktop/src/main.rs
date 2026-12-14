@@ -37,7 +37,13 @@ fn main() -> ExitCode {
         };
     }
 
-    let minimized = matches!(command, CliCommand::RunGui { minimized: true });
+    let (minimized, autostart) = match command {
+        CliCommand::RunGui {
+            minimized,
+            autostart,
+        } => (minimized, autostart),
+        CliCommand::Recover { .. } => (false, false),
+    };
 
     let _single_instance = match SingleInstanceGuard::acquire() {
         Ok(Some(guard)) => guard,
@@ -79,6 +85,9 @@ fn main() -> ExitCode {
             let handle = app.handle().clone();
             coord_for_setup.attach_app_handle(handle.clone());
             tray::setup_tray(&handle, Arc::clone(&coord_for_setup))?;
+            if autostart {
+                coord_for_setup.spawn_autostart_sequence();
+            }
 
             if let Some(window) = app.get_webview_window("main") {
                 if let Ok(icon) =
@@ -111,6 +120,7 @@ fn main() -> ExitCode {
             // General & Updates
             commands::get_app_state,
             commands::set_theme,
+            commands::set_autostart_settings,
             commands::check_updates,
             commands::download_and_apply_update,
             commands::save_github_pat,

@@ -9,6 +9,7 @@ import {
   selectActiveDns,
   toggleSystemNrpt,
 } from "../api/tauri";
+import { HelpTip } from "../components/HelpTip";
 import type {
   DnsBenchRow,
   DnsProtocol,
@@ -309,7 +310,13 @@ export function DnsPage({
       <section className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">DNS-серверы и встроенный замер скорости</h2>
+            <h2 className="card-title field-label-inline">
+              <span>DNS-серверы и встроенный замер скорости</span>
+              <HelpTip
+                label="Как используются DNS-серверы из списка"
+                text="Зашифрованные DNS (DoH / DoT / DoQ, включая Lunemi и Comss) используются для режима «Smart DNS + DPI», замера скорости и NRPT. При работе через VLESS, AmneziaWG или HTTP/SOCKS5h домены резолвятся на удалённом сервере и не нагружают этот список."
+              />
+            </h2>
             <p className="card-subtitle">
               Встроенные Smart DNS и пользовательские серверы (DoH / DoT / DoQ / UDP / TCP) с
               явными Bootstrap IPv4/IPv6 и проверкой на подмену ответов.
@@ -572,7 +579,13 @@ export function DnsPage({
 
         <div className="switch-card">
           <div className="switch-card-info">
-            <span className="switch-card-title">Включить DNS для ИИ (NRPT)</span>
+            <span className="switch-card-title field-label-inline">
+              <span>Включить DNS для ИИ (NRPT)</span>
+              <HelpTip
+                label="Что делает системный DNS для ИИ (NRPT)"
+                text="Настраивает правила Windows NRPT только для ИИ-доменов — обычный интернет и DNS вашего Wi-Fi/Ethernet не меняются, а при выходе правила удаляются автоматически."
+              />
+            </span>
             <span className="switch-card-desc">
               Создаёт правила NRPT только для ИИ-доменов (обычный интернет и DNS Wi-Fi/Ethernet не
               затрагиваются). При закрытии приложения правила удаляются автоматически.

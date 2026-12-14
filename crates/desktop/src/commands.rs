@@ -8,8 +8,8 @@ use agent_ai_proxy_app_manager::recovery::RecoveryReport;
 use agent_ai_proxy_app_manager::updater::UpdateStatus;
 use agent_ai_proxy_app_manager::{AppEntry, RollbackReport, SetupReport, VerifyReport};
 use agent_ai_proxy_core::{
-    AiService, AntigravityAccount, DnsServerConfig, DpiStrategy, LogEntry, RoutingConfig,
-    SidecarKind, ThemeMode, redact_secrets,
+    AiService, AntigravityAccount, AutostartBypassMode, DnsServerConfig, DpiStrategy, LogEntry,
+    RoutingConfig, SidecarKind, ThemeMode, redact_secrets,
 };
 use agent_ai_proxy_dns_engine::DnsBenchRow;
 use agent_ai_proxy_net_engine::TrafficEvent;
@@ -19,10 +19,10 @@ use agent_ai_proxy_net_engine::probe::{EndpointProbeDetail, ServiceProbeResult};
 use tauri::State;
 
 use crate::state::{
-    ActionRouteResult, AntigravitySwitchResult, AppCoordinator, AppStateSnapshot, CustomAppInput,
-    DpiProbeReportView, ExternalProxyScanResult, ManualDnsApplyResult, ProfilePingResult,
-    ProxyProfileView, RouteStateSnapshot, SaveProfileInput, SidecarStatus,
-    SubscriptionRefreshResult, SubscriptionView,
+    ActionRouteResult, AntigravitySwitchResult, AppCoordinator, AppStateSnapshot,
+    AutostartSettingsView, CustomAppInput, DpiProbeReportView, ExternalProxyScanResult,
+    ManualDnsApplyResult, ProfilePingResult, ProxyProfileView, RouteStateSnapshot,
+    SaveProfileInput, SidecarStatus, SubscriptionRefreshResult, SubscriptionView,
 };
 
 type CmdResult<T> = std::result::Result<T, String>;
@@ -46,6 +46,18 @@ pub async fn set_theme(
     theme: ThemeMode,
 ) -> CmdResult<ThemeMode> {
     state.set_theme(theme).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn set_autostart_settings(
+    state: State<'_, Arc<AppCoordinator>>,
+    enabled: bool,
+    bypass_mode: AutostartBypassMode,
+    minimized: bool,
+) -> CmdResult<AutostartSettingsView> {
+    state
+        .set_autostart_settings(enabled, bypass_mode, minimized)
+        .map_err(map_err)
 }
 
 #[tauri::command]

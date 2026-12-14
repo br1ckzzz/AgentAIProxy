@@ -50,9 +50,10 @@ pub type Result<T> = std::result::Result<T, CoreError>;
 
 pub use config::{
     AmneziaWgSummary, AntigravityAccount, AntigravityModelQuota, AntigravityQuotaGroup,
-    AntigravityQuotaSnapshot, AppConfig, CONFIG_FILE_NAME, CONFIG_VERSION, ConfigStore,
-    DnsProtocol, DnsRoutingScope, DnsServerConfig, DpiStrategy, ProfileKind, ProfileSubscription,
-    ProxyProfile, SocksVersion, ThemeMode, XrayProtocol, XraySummary, default_public_proxy_sources,
+    AntigravityQuotaSnapshot, AppConfig, AutostartBypassMode, CONFIG_FILE_NAME, CONFIG_VERSION,
+    ConfigStore, DnsProtocol, DnsRoutingScope, DnsServerConfig, DpiStrategy, ProfileKind,
+    ProfileSubscription, ProxyProfile, SocksVersion, ThemeMode, XrayProtocol, XraySummary,
+    default_public_proxy_sources,
 };
 pub use dpapi::SecretStore;
 pub use job_object::KillOnDropJob;

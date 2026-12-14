@@ -9,7 +9,8 @@ use agent_ai_proxy_app_manager::{
     scan_installed_apps,
 };
 use agent_ai_proxy_core::{
-    AntigravityAccount, AppPaths, DpiStrategy, RoutingConfig, SidecarKind, ThemeMode,
+    AntigravityAccount, AppPaths, AutostartBypassMode, DpiStrategy, RoutingConfig, SidecarKind,
+    ThemeMode,
 };
 use agent_ai_proxy_net_engine::autoroute::AutoRouteAttempt;
 use agent_ai_proxy_net_engine::dpi_probe::{DpiProbeReport, DpiStrategyProbeResult};
@@ -30,24 +31,26 @@ pub const EVENT_TRAFFIC_EVENT: &str = "traffic-event";
 /// Parsed startup CLI mode handled before constructing the Tauri GUI window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
-    RunGui { minimized: bool },
+    RunGui { minimized: bool, autostart: bool },
     Recover { dry_run: bool },
 }
 
-/// Parses `AgentAIProxy.exe` CLI flags (`--minimized`, `--recover [--dry-run]`).
+/// Parses `AgentAIProxy.exe` CLI flags (`--minimized`, `--autostart`, `--recover [--dry-run]`).
 pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
     let mut minimized = false;
+    let mut autostart = false;
     let mut recover = false;
     let mut dry_run = false;
 
     for raw in args {
         match raw.as_str() {
             "--minimized" => minimized = true,
+            "--autostart" => autostart = true,
             "--recover" => recover = true,
             "--dry-run" => dry_run = true,
             other => {
                 return Err(DesktopError::InvalidInput(format!(
-                    "unknown CLI flag `{other}` (supported: --minimized, --recover [--dry-run])"
+                    "unknown CLI flag `{other}` (supported: --minimized, --autostart, --recover [--dry-run])"
                 )));
             }
         }
@@ -59,10 +62,19 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
         ));
     }
 
+    if autostart && recover {
+        return Err(DesktopError::InvalidInput(
+            "`--autostart` may not be combined with `--recover`".to_string(),
+        ));
+    }
+
     if recover {
         Ok(CliCommand::Recover { dry_run })
     } else {
-        Ok(CliCommand::RunGui { minimized })
+        Ok(CliCommand::RunGui {
+            minimized,
+            autostart,
+        })
     }
 }
 
@@ -159,6 +171,14 @@ pub struct SidecarStatus {
     pub path: PathBuf,
 }
 
+/// Windows autostart configuration returned to and updated by the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutostartSettingsView {
+    pub enabled: bool,
+    pub bypass_mode: AutostartBypassMode,
+    pub minimized: bool,
+}
+
 /// Aggregate application state returned by `get_app_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppStateSnapshot {
@@ -181,6 +201,12 @@ pub struct AppStateSnapshot {
     pub antigravity_classic_running: bool,
     pub antigravity_ide_running: bool,
     pub antigravity_oauth_configured: bool,
+    #[serde(default)]
+    pub autostart_enabled: bool,
+    #[serde(default)]
+    pub autostart_bypass_mode: AutostartBypassMode,
+    #[serde(default)]
+    pub autostart_minimized: bool,
 }
 
 /// Result of switching the active Antigravity account in Classic and/or IDE.

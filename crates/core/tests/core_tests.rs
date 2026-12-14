@@ -1,7 +1,7 @@
 use agent_ai_proxy_core::{
-    AppConfig, AppPaths, ConfigStore, DomainRule, KillOnDropJob, LogLevel, LogRingBuffer,
-    RedactingLogLayer, RouteAction, RoutingConfig, SecretStore, pinned_artifacts, redact_secrets,
-    verify_file_sha256,
+    AppConfig, AppPaths, ConfigStore, DnsProtocol, DnsRoutingScope, DnsServerConfig, DomainRule,
+    KillOnDropJob, LogLevel, LogRingBuffer, RedactingLogLayer, RouteAction, RoutingConfig,
+    SecretStore, pinned_artifacts, redact_secrets, verify_file_sha256,
 };
 use std::path::PathBuf;
 use tracing_subscriber::layer::SubscriberExt;
@@ -380,4 +380,132 @@ fn config_legacy_json_without_route_pinned_loads_and_sanitize_clears_invalid_pin
     };
     missing_pin.sanitize();
     assert!(!missing_pin.route_pinned);
+}
+
+#[test]
+fn lunemi_dns_defaults_and_legacy_config_migration_deduplicate_canonical_endpoints() {
+    let default_cfg = AppConfig::default();
+    let doh = default_cfg
+        .dns_servers
+        .iter()
+        .find(|s| s.id == "lunemi-doh")
+        .expect("lunemi-doh in defaults");
+    assert_eq!(doh.protocol, DnsProtocol::Doh);
+    assert_eq!(doh.endpoint, "https://lunemi.ru/dns-query");
+    assert_eq!(doh.port, Some(443));
+
+    let dot = default_cfg
+        .dns_servers
+        .iter()
+        .find(|s| s.id == "lunemi-dot")
+        .expect("lunemi-dot in defaults");
+    assert_eq!(dot.protocol, DnsProtocol::Dot);
+    assert_eq!(dot.endpoint, "tls://lunemi.ru:853");
+    assert_eq!(dot.port, Some(853));
+    assert_eq!(dot.sni_override.as_deref(), Some("lunemi.ru"));
+
+    let doq = default_cfg
+        .dns_servers
+        .iter()
+        .find(|s| s.id == "lunemi-doq")
+        .expect("lunemi-doq in defaults");
+    assert_eq!(doq.protocol, DnsProtocol::Doq);
+    assert_eq!(doq.endpoint, "quic://lunemi.ru:853");
+    assert_eq!(doq.port, Some(853));
+    assert_eq!(doq.sni_override.as_deref(), Some("lunemi.ru"));
+    assert!(!doq.use_dpi_desync);
+
+    // 1. Legacy config without any Lunemi entries receives all 3 on load
+    let tmp_empty = tempfile::tempdir().unwrap();
+    let legacy_json = serde_json::json!({
+        "version": 1,
+        "active_profile_id": "direct",
+        "dns_servers": [
+            {
+                "id": "comss",
+                "name": "Comss.one DNS",
+                "protocol": "doh",
+                "endpoint": "https://dns.comss.one/dns-query",
+                "bootstrap_ips": [],
+                "port": 443,
+                "sni_override": null,
+                "use_dpi_desync": true,
+                "routing_scope": { "scope": "global_ai_domains" },
+                "built_in": true
+            }
+        ]
+    });
+    std::fs::write(
+        tmp_empty.path().join("config.v1.json"),
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+    let loaded_empty = ConfigStore::new(tmp_empty.path().to_path_buf())
+        .load_or_default()
+        .unwrap();
+    assert!(
+        loaded_empty
+            .dns_servers
+            .iter()
+            .any(|s| s.id == "lunemi-doh")
+    );
+    assert!(
+        loaded_empty
+            .dns_servers
+            .iter()
+            .any(|s| s.id == "lunemi-dot")
+    );
+    assert!(
+        loaded_empty
+            .dns_servers
+            .iter()
+            .any(|s| s.id == "lunemi-doq")
+    );
+
+    // 2. Existing config where user already added manual DoH `https://lunemi.ru/dns-query`
+    //    must NOT duplicate DoH, while still adding DoT and DoQ.
+    let tmp_custom = tempfile::tempdir().unwrap();
+    let custom_cfg = AppConfig {
+        dns_servers: vec![DnsServerConfig {
+            id: "custom-lunemi".to_string(),
+            name: "My Lunemi DoH".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://lunemi.ru/dns-query".to_string(),
+            bootstrap_ips: Vec::new(),
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: true,
+            routing_scope: DnsRoutingScope::GlobalAiDomains,
+            built_in: false,
+        }],
+        ..AppConfig::default()
+    };
+    let custom_store = ConfigStore::new(tmp_custom.path().to_path_buf());
+    custom_store.save_atomic(&custom_cfg).unwrap();
+    let loaded_custom = custom_store.load_or_default().unwrap();
+
+    let lunemi_doh_matches: Vec<_> = loaded_custom
+        .dns_servers
+        .iter()
+        .filter(|s| {
+            s.protocol == DnsProtocol::Doh
+                && s.endpoint
+                    .to_ascii_lowercase()
+                    .contains("lunemi.ru/dns-query")
+        })
+        .collect();
+    assert_eq!(lunemi_doh_matches.len(), 1);
+    assert_eq!(lunemi_doh_matches[0].id, "custom-lunemi");
+    assert!(
+        loaded_custom
+            .dns_servers
+            .iter()
+            .any(|s| s.id == "lunemi-dot")
+    );
+    assert!(
+        loaded_custom
+            .dns_servers
+            .iter()
+            .any(|s| s.id == "lunemi-doq")
+    );
 }

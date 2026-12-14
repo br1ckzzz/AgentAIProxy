@@ -181,6 +181,21 @@ pub enum ThemeMode {
     Light,
 }
 
+/// Behavior when AgentAIProxy launches automatically at Windows login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AutostartBypassMode {
+    /// Start in standby with bridge paused until user activates routing.
+    #[default]
+    WithoutBypass,
+    /// Automatically start/verify route (pinned or auto-route) and enable selective PAC.
+    WithBypass,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Quota entry for a single Antigravity model bucket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -246,6 +261,12 @@ pub struct AppConfig {
     pub kill_switch_enabled: bool,
     #[serde(default)]
     pub route_pinned: bool,
+    #[serde(default)]
+    pub autostart_enabled: bool,
+    #[serde(default)]
+    pub autostart_bypass_mode: AutostartBypassMode,
+    #[serde(default = "default_true")]
+    pub autostart_minimized: bool,
     pub theme: ThemeMode,
     pub check_prereleases: bool,
     pub github_pat_secret_ref: Option<String>,
@@ -273,6 +294,9 @@ impl Default for AppConfig {
             wintun_allowed_exes: None,
             kill_switch_enabled: false,
             route_pinned: false,
+            autostart_enabled: false,
+            autostart_bypass_mode: AutostartBypassMode::WithoutBypass,
+            autostart_minimized: true,
             theme: ThemeMode::System,
             check_prereleases: false,
             github_pat_secret_ref: None,
@@ -347,6 +371,7 @@ impl ConfigStore {
         match serde_json::from_str::<AppConfig>(&raw) {
             Ok(mut cfg) if cfg.version == CONFIG_VERSION => {
                 ensure_google_flow_domains(&mut cfg.routing);
+                ensure_builtin_dns_servers(&mut cfg.dns_servers);
                 cfg.sanitize();
                 Ok(cfg)
             }
@@ -485,6 +510,42 @@ fn default_dns_servers() -> Vec<DnsServerConfig> {
             port: Some(443),
             sni_override: None,
             use_dpi_desync: true,
+            routing_scope: DnsRoutingScope::GlobalAiDomains,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "lunemi-doh".to_string(),
+            name: "Lunemi DNS (DoH)".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://lunemi.ru/dns-query".to_string(),
+            bootstrap_ips: Vec::new(),
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: true,
+            routing_scope: DnsRoutingScope::GlobalAiDomains,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "lunemi-dot".to_string(),
+            name: "Lunemi DNS (DoT)".to_string(),
+            protocol: DnsProtocol::Dot,
+            endpoint: "tls://lunemi.ru:853".to_string(),
+            bootstrap_ips: Vec::new(),
+            port: Some(853),
+            sni_override: Some("lunemi.ru".to_string()),
+            use_dpi_desync: true,
+            routing_scope: DnsRoutingScope::GlobalAiDomains,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "lunemi-doq".to_string(),
+            name: "Lunemi DNS (DoQ)".to_string(),
+            protocol: DnsProtocol::Doq,
+            endpoint: "quic://lunemi.ru:853".to_string(),
+            bootstrap_ips: Vec::new(),
+            port: Some(853),
+            sni_override: Some("lunemi.ru".to_string()),
+            use_dpi_desync: false,
             routing_scope: DnsRoutingScope::GlobalAiDomains,
             built_in: true,
         },
@@ -655,6 +716,64 @@ fn ensure_google_flow_domains(routing: &mut RoutingConfig) {
             .any(|r| r.matches(domain));
         if !already_proxied && !bypassed {
             routing.ai_domains.push(DomainRule::suffix(domain));
+        }
+    }
+}
+
+fn canonical_dns_endpoint(raw: &str, protocol: DnsProtocol) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    while s.ends_with('/') {
+        s.pop();
+    }
+    match protocol {
+        DnsProtocol::Doh => {
+            if let Some(rest) = s.strip_prefix("https://") {
+                s = rest.to_string();
+            }
+            if let Some((host, path)) = s.split_once('/') {
+                if let Some(clean_host) = host.strip_suffix(":443") {
+                    return format!("{clean_host}/{path}");
+                }
+            } else if let Some(clean_host) = s.strip_suffix(":443") {
+                return clean_host.to_string();
+            }
+            s
+        }
+        DnsProtocol::Dot => {
+            if let Some(rest) = s.strip_prefix("tls://") {
+                s = rest.to_string();
+            }
+            s.strip_suffix(":853").unwrap_or(&s).to_string()
+        }
+        DnsProtocol::Doq => {
+            if let Some(rest) = s.strip_prefix("quic://") {
+                s = rest.to_string();
+            }
+            s.strip_suffix(":853").unwrap_or(&s).to_string()
+        }
+        DnsProtocol::Udp | DnsProtocol::Tcp => {
+            if let Some(rest) = s
+                .strip_prefix("udp://")
+                .or_else(|| s.strip_prefix("tcp://"))
+            {
+                s = rest.to_string();
+            }
+            s.strip_suffix(":53").unwrap_or(&s).to_string()
+        }
+    }
+}
+
+fn ensure_builtin_dns_servers(servers: &mut Vec<DnsServerConfig>) {
+    for builtin in default_dns_servers() {
+        let builtin_canon = canonical_dns_endpoint(&builtin.endpoint, builtin.protocol);
+        let exists = servers.iter().any(|existing| {
+            existing.id == builtin.id
+                || (existing.protocol == builtin.protocol
+                    && canonical_dns_endpoint(&existing.endpoint, existing.protocol)
+                        == builtin_canon)
+        });
+        if !exists {
+            servers.push(builtin);
         }
     }
 }

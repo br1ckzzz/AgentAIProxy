@@ -552,28 +552,35 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
             </button>
           </div>
 
-          <div className="segmented" role="group" aria-label="Целевой клиент переключения">
-            <button
-              type="button"
-              className={`segmented-btn${switchTarget === "classic" ? " active" : ""}`}
-              onClick={() => setSwitchTarget("classic")}
-            >
-              Classic (на лету)
-            </button>
-            <button
-              type="button"
-              className={`segmented-btn${switchTarget === "ide" ? " active" : ""}`}
-              onClick={() => setSwitchTarget("ide")}
-            >
-              IDE (с перезапуском)
-            </button>
-            <button
-              type="button"
-              className={`segmented-btn${switchTarget === "both" ? " active" : ""}`}
-              onClick={() => setSwitchTarget("both")}
-            >
-              Оба клиента
-            </button>
+          <div className="field-label-inline">
+            <div className="segmented" role="group" aria-label="Целевой клиент переключения">
+              <button
+                type="button"
+                className={`segmented-btn${switchTarget === "classic" ? " active" : ""}`}
+                onClick={() => setSwitchTarget("classic")}
+              >
+                Classic (на лету)
+              </button>
+              <button
+                type="button"
+                className={`segmented-btn${switchTarget === "ide" ? " active" : ""}`}
+                onClick={() => setSwitchTarget("ide")}
+              >
+                IDE (с перезапуском)
+              </button>
+              <button
+                type="button"
+                className={`segmented-btn${switchTarget === "both" ? " active" : ""}`}
+                onClick={() => setSwitchTarget("both")}
+              >
+                Оба клиента
+              </button>
+            </div>
+            <HelpTip
+              align="right"
+              label="Как работает переключение аккаунтов"
+              text="Classic переключает аккаунт на лету (перезапускается только фоновый language_server, окно остаётся открытым). IDE обновляет state.vscdb с безопасным перезапуском. «Сканировать ПК» ищет сохранённые аккаунты, «Захватить текущий» сохраняет активную сессию."
+            />
           </div>
         </div>
 

@@ -740,56 +740,68 @@ export function AppsPage({
                   </div>
                 )}
 
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={blockUpdaters}
-                    onChange={async (e) => {
-                      const next = e.target.checked;
-                      try {
-                        await setBlockUpdaters(next);
-                        await onRefreshState();
-                        onNotify(
-                          "info",
-                          next
-                            ? "Блокировка автообновлений клиентов через локальный мост включена."
-                            : "Блокировка автообновлений клиентов выключена.",
-                        );
-                      } catch (err) {
-                        onNotify("error", String(err));
-                      }
-                    }}
-                  />
-                  <span>Блокировать обновления приложений через локальный мост</span>
-                </label>
-
-                {isChromiumDesktopApp(selectedApp) && (
+                <div className="field-label-inline">
                   <label className="checkbox-row">
                     <input
                       type="checkbox"
-                      checked={selectedApp.chromium_flag_only}
-                      disabled={busyAction !== null}
+                      checked={blockUpdaters}
                       onChange={async (e) => {
                         const next = e.target.checked;
                         try {
-                          await setAppLaunchOptions(selectedApp.id, next);
-                          await onScanApps();
+                          await setBlockUpdaters(next);
+                          await onRefreshState();
                           onNotify(
                             "info",
                             next
-                              ? `Для «${selectedApp.display_name}» включён запуск только с --proxy-server (без HTTP_PROXY в терминале/песочнице).`
-                              : `Для «${selectedApp.display_name}» восстановлена передача как --proxy-server, так и HTTP_PROXY.`,
+                              ? "Блокировка автообновлений клиентов через локальный мост включена."
+                              : "Блокировка автообновлений клиентов выключена.",
                           );
                         } catch (err) {
                           onNotify("error", String(err));
                         }
                       }}
                     />
-                    <span>
-                      Передавать прокси только Chromium-флагом <span className="mono">--proxy-server</span>{" "}
-                      (без <span className="mono">HTTP_PROXY</span> для дочернего git / песочницы)
-                    </span>
+                    <span>Блокировать обновления приложений через локальный мост</span>
                   </label>
+                  <HelpTip
+                    label="Зачем блокировать автообновления через мост"
+                    text="Блокирует домены автообновления IDE/клиентов через локальный мост, чтобы внезапное обновление не сбросило настроенные ярлыки или флаги прокси."
+                  />
+                </div>
+
+                {isChromiumDesktopApp(selectedApp) && (
+                  <div className="field-label-inline">
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={selectedApp.chromium_flag_only}
+                        disabled={busyAction !== null}
+                        onChange={async (e) => {
+                          const next = e.target.checked;
+                          try {
+                            await setAppLaunchOptions(selectedApp.id, next);
+                            await onScanApps();
+                            onNotify(
+                              "info",
+                              next
+                                ? `Для «${selectedApp.display_name}» включён запуск только с --proxy-server (без HTTP_PROXY в терминале/песочнице).`
+                                : `Для «${selectedApp.display_name}» восстановлена передача как --proxy-server, так и HTTP_PROXY.`,
+                            );
+                          } catch (err) {
+                            onNotify("error", String(err));
+                          }
+                        }}
+                      />
+                      <span>
+                        Передавать прокси только Chromium-флагом <span className="mono">--proxy-server</span>{" "}
+                        (без <span className="mono">HTTP_PROXY</span> для дочернего git / песочницы)
+                      </span>
+                    </label>
+                    <HelpTip
+                      label="Когда включать только --proxy-server"
+                      text="Передаёт прокси только в интерфейс программы и не задаёт HTTP_PROXY/HTTPS_PROXY для встроенного терминала — полезно, если команды в терминале должны ходить напрямую."
+                    />
+                  </div>
                 )}
 
                 {selectedApp.family === "codex" && (

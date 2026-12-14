@@ -57,7 +57,7 @@ pub enum DesktopError {
 pub type Result<T> = std::result::Result<T, DesktopError>;
 
 pub use state::{
-    AppCoordinator, AppStateSnapshot, CliCommand, CustomAppInput, DpiProbeReportView,
-    DpiStrategyProbeResultView, ProxyProfileView, RouteStateSnapshot, SaveProfileInput,
-    SidecarStatus, parse_cli_args, run_cli_recover,
+    AppCoordinator, AppStateSnapshot, AutostartSettingsView, CliCommand, CustomAppInput,
+    DpiProbeReportView, DpiStrategyProbeResultView, ProxyProfileView, RouteStateSnapshot,
+    SaveProfileInput, SidecarStatus, parse_cli_args, run_cli_recover,
 };

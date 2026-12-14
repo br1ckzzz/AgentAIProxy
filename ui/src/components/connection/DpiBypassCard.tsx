@@ -4,6 +4,7 @@ import type {
   DpiProbeReportView,
   DpiStrategy,
 } from "../../types/backend";
+import { HelpTip } from "../HelpTip";
 import {
   formatDpiStrategy,
   formatLatency,
@@ -56,7 +57,13 @@ export function DpiBypassCard({
     <section className="card">
       <div className="card-header">
         <div>
-          <h2 className="card-title">DPI-обход и проверка стратегий</h2>
+          <h2 className="card-title field-label-inline">
+            <span>DPI-обход и проверка стратегий</span>
+            <HelpTip
+              label="Когда нужен DPI-обход"
+              text="Разбивает TLS/TCP-рукопожатие на фрагменты, чтобы обходить фильтрацию провайдера при прямом подключении или Smart DNS. Для VLESS/AmneziaWG обычно не требуется."
+            />
+          </h2>
           <p className="card-subtitle">
             Активация стратегии автоматически проверяет способы подключения для{" "}
             <strong>{formatServiceLabel(selectedService)}</strong> и при успехе сразу применяет

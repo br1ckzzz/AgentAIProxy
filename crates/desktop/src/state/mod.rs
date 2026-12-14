@@ -10,11 +10,13 @@ use std::time::{Duration, SystemTime};
 use agent_ai_proxy_app_manager::antigravity::{
     AntigravityProcessStatus, list_antigravity_process_status,
 };
+use agent_ai_proxy_app_manager::autostart;
 use agent_ai_proxy_app_manager::updater::UpdateStatus;
 use agent_ai_proxy_app_manager::windows_pac;
 use agent_ai_proxy_core::{
-    AntigravityAccount, AppConfig, AppPaths, ConfigStore, DpiStrategy, LogLevel, LogRingBuffer,
-    ProfileKind, RoutingConfig, SecretStore, SidecarKind, ThemeMode, redact_secrets,
+    AiService, AntigravityAccount, AppConfig, AppPaths, AutostartBypassMode, ConfigStore,
+    DpiStrategy, LogLevel, LogRingBuffer, ProfileKind, RoutingConfig, SecretStore, SidecarKind,
+    ThemeMode, redact_secrets,
 };
 use agent_ai_proxy_dns_engine::DomainDnsRouter;
 use agent_ai_proxy_elevated_helper::{ElevatedClient, HelperError, HelperRequest, HelperResponse};
@@ -742,6 +744,12 @@ impl AppCoordinator {
             .flatten()
             .is_some_and(|v| !v.trim().is_empty());
 
+        let autostart_enabled = if self.is_test {
+            cfg.autostart_enabled
+        } else {
+            autostart::is_windows_autostart_enabled().unwrap_or(cfg.autostart_enabled)
+        };
+
         AppStateSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
             theme: cfg.theme,
@@ -762,6 +770,9 @@ impl AppCoordinator {
             antigravity_classic_running: !proc_status.classic_pids.is_empty(),
             antigravity_ide_running: !proc_status.ide_pids.is_empty(),
             antigravity_oauth_configured: oauth_configured,
+            autostart_enabled,
+            autostart_bypass_mode: cfg.autostart_bypass_mode,
+            autostart_minimized: cfg.autostart_minimized,
         }
     }
 
@@ -819,6 +830,122 @@ impl AppCoordinator {
         };
         self.persist_config(&updated)?;
         Ok(theme)
+    }
+
+    pub fn set_autostart_settings(
+        &self,
+        enabled: bool,
+        bypass_mode: AutostartBypassMode,
+        minimized: bool,
+    ) -> Result<AutostartSettingsView> {
+        if !self.is_test {
+            let exe = std::env::current_exe()?;
+            autostart::set_windows_autostart(enabled, &exe, minimized)?;
+        }
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.autostart_enabled = enabled;
+            cfg.autostart_bypass_mode = bypass_mode;
+            cfg.autostart_minimized = minimized;
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        self.logger.push(
+            LogLevel::Info,
+            "Autostart",
+            format!(
+                "Windows autostart {} (mode={:?}, minimized={minimized})",
+                if enabled { "enabled" } else { "disabled" },
+                bypass_mode
+            ),
+        );
+        self.emit_route_state();
+        Ok(AutostartSettingsView {
+            enabled,
+            bypass_mode,
+            minimized,
+        })
+    }
+
+    pub fn spawn_autostart_sequence(self: &Arc<Self>) {
+        let coord = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let cfg = coord.snapshot_config();
+            match cfg.autostart_bypass_mode {
+                AutostartBypassMode::WithoutBypass => {
+                    coord.logger.push(
+                        LogLevel::Info,
+                        "Autostart",
+                        "Автозапуск Windows: запуск без обхода — мост переведён в режим ожидания",
+                    );
+                    let _ = coord.set_bridge_connected(false).await;
+                }
+                AutostartBypassMode::WithBypass => {
+                    coord.logger.push(
+                        LogLevel::Info,
+                        "Autostart",
+                        "Автозапуск Windows: запуск с автоматическим включением обхода...",
+                    );
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    for attempt in 0..2u8 {
+                        let latest_cfg = coord.snapshot_config();
+                        let res = if latest_cfg.route_pinned
+                            && let Some(pinned_id) = latest_cfg.active_profile_id.clone()
+                        {
+                            coord
+                                .activate_and_verify_profile(
+                                    &pinned_id,
+                                    AiService::Antigravity,
+                                    false,
+                                )
+                                .await
+                        } else {
+                            coord
+                                .run_auto_route_and_prepare(AiService::Antigravity, None, false)
+                                .await
+                        };
+                        match res {
+                            Ok(action) if action.probe.ok => {
+                                coord.logger.push(
+                                    LogLevel::Info,
+                                    "Autostart",
+                                    format!(
+                                        "Автозапуск: обход активирован ({})",
+                                        action.summary_message
+                                    ),
+                                );
+                                break;
+                            }
+                            Ok(action) => {
+                                coord.logger.push(
+                                    LogLevel::Warn,
+                                    "Autostart",
+                                    format!(
+                                        "Автозапуск (попытка {}/2): обход не подтверждён ({})",
+                                        attempt + 1,
+                                        action.summary_message
+                                    ),
+                                );
+                            }
+                            Err(err) => {
+                                coord.logger.push(
+                                    LogLevel::Warn,
+                                    "Autostart",
+                                    format!(
+                                        "Автозапуск (попытка {}/2): ошибка включения обхода: {}",
+                                        attempt + 1,
+                                        redact_secrets(&err.to_string())
+                                    ),
+                                );
+                            }
+                        }
+                        if attempt == 0 {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     /// Cleanly terminates `XraySupervisor`, requests graceful `elevated-helper` teardown,

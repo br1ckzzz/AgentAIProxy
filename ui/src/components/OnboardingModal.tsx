@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import type { TabId } from "../types/backend";
 
 export const ONBOARDING_STORAGE_KEY = "agentaiproxy.onboarding_done_v1";
 
@@ -6,7 +7,41 @@ interface OnboardingModalProps {
   open: boolean;
   onClose: (dontShowAgain: boolean) => void;
   onOpenConnection: () => void;
+  onSelectTab?: (tab: TabId) => void;
 }
+
+const GUIDE_SECTIONS: ReadonlyArray<{ id: TabId; title: string; desc: string }> = [
+  {
+    id: "apps",
+    title: "Приложения",
+    desc: "Список ваших ИИ-программ (Antigravity, Cursor, VS Code, Claude, Codex, CLI). Настройка запуска без изменения .exe, запуск через прокси, проверка/откат и кнопка «Восстановить интернет».",
+  },
+  {
+    id: "connection",
+    title: "Подключение",
+    desc: "Добавление ключей, подписок и покупных прокси (vless://, vpn://, ip:port:user:pass), автоподбор маршрута, DPI-обход, Kill Switch / PAC / Wintun, расширение браузера и автозапуск Windows.",
+  },
+  {
+    id: "accounts",
+    title: "Аккаунты",
+    desc: "Управление несколькими Google-аккаунтами Antigravity (Classic и IDE): поиск на ПК, переключение на лету и просмотр моделей/квот. Токены шифруются через DPAPI.",
+  },
+  {
+    id: "dns",
+    title: "DNS",
+    desc: "Выбор и замер быстрых зашифрованных DNS (Lunemi DoH/DoT/DoQ, Comss и др.), добавление своего DNS или .mobileconfig, системный DNS только для ИИ-доменов (NRPT).",
+  },
+  {
+    id: "logs",
+    title: "Журнал",
+    desc: "Живые события программы и монитор трафика: видно, какие домены идут напрямую, а какие через мост. Безопасное копирование и экспорт логов без секретов.",
+  },
+  {
+    id: "diagnostics",
+    title: "Диагностика",
+    desc: "Проверка доступности ИИ-сервисов и страны выхода, аудит настроек клиентов после обновлений и поиск сетевых конфликтов Windows (чужие VPN, порт 53, DoH).",
+  },
+];
 
 const GOOGLE_REGION_LINKS = [
   {
@@ -48,6 +83,7 @@ export function OnboardingModal({
   open,
   onClose,
   onOpenConnection,
+  onSelectTab,
 }: OnboardingModalProps) {
   const [dontShowAgain, setDontShowAgain] = useState(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -89,7 +125,7 @@ export function OnboardingModal({
         }
       }}
     >
-      <div className="modal">
+      <div className="modal onboarding-modal">
         <div className="modal-header">
           <div>
             <h2 id="onboarding-modal-title" className="modal-title">
@@ -121,6 +157,30 @@ export function OnboardingModal({
               </div>
             </div>
           ))}
+        </div>
+
+        <div className="onboarding-sections-block">
+          <div className="onboarding-step-title">Что находится в разделах программы</div>
+          <div className="onboarding-sections-grid">
+            {GUIDE_SECTIONS.map((sec) => (
+              <button
+                key={sec.id}
+                type="button"
+                className="onboarding-section-card"
+                onClick={() => {
+                  onClose(dontShowAgain);
+                  if (onSelectTab) {
+                    onSelectTab(sec.id);
+                  } else if (sec.id === "connection") {
+                    onOpenConnection();
+                  }
+                }}
+              >
+                <span className="onboarding-section-title">{sec.title}</span>
+                <span className="onboarding-section-desc">{sec.desc}</span>
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="onboarding-region-box">

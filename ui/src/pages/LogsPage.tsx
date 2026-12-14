@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { clearLogs, clearTrafficEvents, exportRedactedLogs } from "../api/tauri";
+import { HelpTip } from "../components/HelpTip";
 import type { LogEntry, LogLevel, RouteAction, TrafficEvent } from "../types/backend";
 import { filterLogs, formatLatency, formatTimestamp, redactPreviewText } from "../utils/uiHelpers";
 
@@ -158,7 +159,13 @@ export function LogsPage({
     <div className="page-fixed">
       <div className="card-header">
         <div>
-          <h2 className="card-title">Журнал событий и трафик</h2>
+          <h2 className="card-title field-label-inline">
+            <span>Журнал событий и трафик</span>
+            <HelpTip
+              label="Что показывают журнал и трафик"
+              text="Во вкладке «Журнал» видны события подключения, DNS и автозапуска; во вкладке «Трафик» — живой список доменов через локальный мост (Напрямую / Прокси / Заблокировано). При копировании и экспорте пароли, ключи и токены автоматически скрываются."
+            />
+          </h2>
           <p className="card-subtitle">
             {viewMode === "logs"
               ? `Показано ${filtered.length} из ${logs.length} записей. Секреты автоматически скрываются.`

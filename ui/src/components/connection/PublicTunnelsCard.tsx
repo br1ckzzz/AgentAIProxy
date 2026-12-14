@@ -1,4 +1,5 @@
 import type { AiService, ScanProgress, VerifiedTunnel } from "../../types/backend";
+import { HelpTip } from "../HelpTip";
 import {
   formatCountryBadge,
   formatLatency,
@@ -38,7 +39,13 @@ export function PublicTunnelsCard({
     <section className="card">
       <div className="card-header">
         <div>
-          <h2 className="card-title">Публичные туннели (многоисточниковый сканер)</h2>
+          <h2 className="card-title field-label-inline">
+            <span>Публичные туннели (многоисточниковый сканер)</span>
+            <HelpTip
+              label="Как работают публичные туннели"
+              text="Ищет и проверяет бесплатные публичные прокси как временный резерв, если у вас пока нет личного ключа или подписки. Скорость и стабильность ниже, чем у личного сервера."
+            />
+          </h2>
           <p className="card-subtitle">
             Источников в списке: {sourceCount}. Трёхэтапная проверка (TCP → Handshake →
             ИИ-сервис + гео-проверка страны выхода).

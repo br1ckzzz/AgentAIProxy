@@ -50,6 +50,7 @@ const mockApi = vi.hoisted(() => ({
   saveRoutingRules: vi.fn(),
   scanExternalVpnProxies: vi.fn(),
   scanPublicTunnels: vi.fn(),
+  setAutostartSettings: vi.fn(),
   setBridgeConnected: vi.fn(),
   setKillSwitch: vi.fn(),
   setProxyAllForeign: vi.fn(),
@@ -127,6 +128,9 @@ const BASE_STATE: AppStateSnapshot = {
   antigravity_classic_running: false,
   antigravity_ide_running: false,
   antigravity_oauth_configured: false,
+  autostart_enabled: false,
+  autostart_bypass_mode: "without_bypass",
+  autostart_minimized: true,
 };
 
 afterEach(() => {
@@ -1321,5 +1325,132 @@ describe("Minimalist UI redesign, HelpTip, OnboardingModal, quick modes & profil
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledWith("https://policies.google.com/country-association-form");
     });
+  });
+
+  it("toggles Windows autostart settings, bypass mode, and minimized option in ConnectionPage", async () => {
+    mockApi.setAutostartSettings.mockResolvedValue({
+      enabled: true,
+      bypass_mode: "with_bypass",
+      minimized: false,
+    });
+    const onRefreshAll = vi.fn().mockResolvedValue(undefined);
+    const onNotify = vi.fn();
+
+    render(
+      <ConnectionPage
+        state={BASE_STATE}
+        profiles={[]}
+        selectedService="antigravity"
+        onSelectService={vi.fn()}
+        autoApplyLaunch={false}
+        onChangeAutoApplyLaunch={vi.fn()}
+        autoRouteProgress={null}
+        onClearAutoRouteProgress={vi.fn()}
+        tunnelScanProgress={null}
+        onRefreshApps={vi.fn().mockResolvedValue(undefined)}
+        onRefreshAll={onRefreshAll}
+        onNotify={onNotify}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("switch", { name: "Запускать вместе с Windows" }));
+    await waitFor(() => {
+      expect(mockApi.setAutostartSettings).toHaveBeenCalledWith({
+        enabled: true,
+        bypassMode: "without_bypass",
+        minimized: true,
+      });
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Сразу с обходом" }));
+    await waitFor(() => {
+      expect(mockApi.setAutostartSettings).toHaveBeenCalledWith({
+        enabled: false,
+        bypassMode: "with_bypass",
+        minimized: true,
+      });
+    });
+
+    fireEvent.click(screen.getByLabelText("Запускать свёрнутым в трей"));
+    await waitFor(() => {
+      expect(mockApi.setAutostartSettings).toHaveBeenCalledWith({
+        enabled: false,
+        bypassMode: "without_bypass",
+        minimized: false,
+      });
+    });
+  });
+
+  it("renders all 6 sections in OnboardingModal and navigates on click", () => {
+    const onClose = vi.fn();
+    const onSelectTab = vi.fn();
+
+    render(
+      <OnboardingModal
+        open={true}
+        onClose={onClose}
+        onOpenConnection={vi.fn()}
+        onSelectTab={onSelectTab}
+      />,
+    );
+
+    for (const title of [
+      "Приложения",
+      "Подключение",
+      "Аккаунты",
+      "DNS",
+      "Журнал",
+      "Диагностика",
+    ]) {
+      expect(screen.getByText(title)).toBeTruthy();
+    }
+
+    fireEvent.click(screen.getByText("DNS").closest("button")!);
+    expect(onClose).toHaveBeenCalledWith(true);
+    expect(onSelectTab).toHaveBeenCalledWith("dns");
+  });
+
+  it("renders and opens HelpTip tooltips in DnsPage, LogsPage, and DiagnosticsPage", () => {
+    render(
+      <DnsPage
+        servers={[]}
+        activeDnsId={null}
+        systemNrptEnabled={false}
+        benchRows={{}}
+        benchmarking={false}
+        onStartBenchmark={vi.fn().mockResolvedValue([])}
+        onRefreshDns={vi.fn().mockResolvedValue(undefined)}
+        onRefreshState={vi.fn().mockResolvedValue(undefined)}
+        onNotify={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Как используются DNS-серверы из списка" }));
+    expect(screen.getByRole("tooltip").textContent).toContain("Lunemi");
+
+    cleanup();
+
+    render(
+      <LogsPage
+        logs={[]}
+        trafficEvents={[]}
+        onClearLocalLogs={vi.fn()}
+        onClearLocalTraffic={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Что показывают журнал и трафик" }));
+    expect(screen.getByRole("tooltip").textContent).toContain("автоматически скрываются");
+
+    cleanup();
+
+    render(
+      <DiagnosticsPage
+        selectedService="antigravity"
+        onSelectService={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Как пользоваться проверками диагностики" }));
+    expect(screen.getByRole("tooltip").textContent).toContain("реальную страну выхода");
   });
 });

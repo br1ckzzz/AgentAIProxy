@@ -9,6 +9,8 @@ import type {
   AppStateSnapshot,
   AutoRouteProgress,
   AutoRouteResult,
+  AutostartBypassMode,
+  AutostartSettingsView,
   ClientAuditItem,
   CustomAppInput,
   DnsBenchRow,
@@ -140,6 +142,9 @@ const PREVIEW_STATE: AppStateSnapshot = {
   antigravity_classic_running: false,
   antigravity_ide_running: false,
   antigravity_oauth_configured: false,
+  autostart_enabled: false,
+  autostart_bypass_mode: "without_bypass",
+  autostart_minimized: true,
 };
 
 const PREVIEW_APPS: AppEntry[] = [
@@ -231,6 +236,42 @@ const PREVIEW_DNS: DnsServerConfig[] = [
     built_in: true,
   },
   {
+    id: "lunemi-doh",
+    name: "Lunemi DNS (DoH)",
+    protocol: "doh",
+    endpoint: "https://lunemi.ru/dns-query",
+    bootstrap_ips: [],
+    port: 443,
+    sni_override: null,
+    use_dpi_desync: true,
+    routing_scope: { scope: "global_ai_domains" },
+    built_in: true,
+  },
+  {
+    id: "lunemi-dot",
+    name: "Lunemi DNS (DoT)",
+    protocol: "dot",
+    endpoint: "tls://lunemi.ru:853",
+    bootstrap_ips: [],
+    port: 853,
+    sni_override: "lunemi.ru",
+    use_dpi_desync: true,
+    routing_scope: { scope: "global_ai_domains" },
+    built_in: true,
+  },
+  {
+    id: "lunemi-doq",
+    name: "Lunemi DNS (DoQ)",
+    protocol: "doq",
+    endpoint: "quic://lunemi.ru:853",
+    bootstrap_ips: [],
+    port: 853,
+    sni_override: "lunemi.ru",
+    use_dpi_desync: false,
+    routing_scope: { scope: "global_ai_domains" },
+    built_in: true,
+  },
+  {
     id: "cloudflare",
     name: "Cloudflare DNS",
     protocol: "doh",
@@ -253,6 +294,25 @@ export const getAppState = (): Promise<AppStateSnapshot> =>
 
 export const setTheme = (theme: ThemeMode): Promise<ThemeMode> =>
   callBackend("set_theme", { theme }, () => theme);
+
+export const setAutostartSettings = (input: {
+  enabled: boolean;
+  bypassMode: AutostartBypassMode;
+  minimized: boolean;
+}): Promise<AutostartSettingsView> =>
+  callBackend(
+    "set_autostart_settings",
+    {
+      enabled: input.enabled,
+      bypassMode: input.bypassMode,
+      minimized: input.minimized,
+    },
+    () => ({
+      enabled: input.enabled,
+      bypass_mode: input.bypassMode,
+      minimized: input.minimized,
+    }),
+  );
 
 export const checkUpdates = (includePrereleases?: boolean): Promise<UpdateStatus> =>
   callBackend("check_updates", { includePrereleases }, () => ({

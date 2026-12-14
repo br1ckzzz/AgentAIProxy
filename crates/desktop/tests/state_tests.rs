@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use agent_ai_proxy_app_manager::updater::UpdateStatus;
 use agent_ai_proxy_core::{
-    AppConfig, ConfigStore, DnsProtocol, DnsRoutingScope, DnsServerConfig, DpiStrategy, ThemeMode,
+    AppConfig, AutostartBypassMode, ConfigStore, DnsProtocol, DnsRoutingScope, DnsServerConfig,
+    DpiStrategy, ThemeMode,
 };
 use agent_ai_proxy_desktop::state::{
     CustomAppInput, SaveProfileInput, derive_release_asset_name, is_trusted_release_url,
@@ -183,11 +184,31 @@ async fn logs_redacted_export_clear_and_custom_apps_crud() {
 fn cli_flag_parser_and_recover_dry_run_helper_work_offline() {
     assert_eq!(
         parse_cli_args(&[]).unwrap(),
-        CliCommand::RunGui { minimized: false }
+        CliCommand::RunGui {
+            minimized: false,
+            autostart: false
+        }
     );
     assert_eq!(
         parse_cli_args(&["--minimized".to_string()]).unwrap(),
-        CliCommand::RunGui { minimized: true }
+        CliCommand::RunGui {
+            minimized: true,
+            autostart: false
+        }
+    );
+    assert_eq!(
+        parse_cli_args(&["--autostart".to_string()]).unwrap(),
+        CliCommand::RunGui {
+            minimized: false,
+            autostart: true
+        }
+    );
+    assert_eq!(
+        parse_cli_args(&["--autostart".to_string(), "--minimized".to_string()]).unwrap(),
+        CliCommand::RunGui {
+            minimized: true,
+            autostart: true
+        }
     );
     assert_eq!(
         parse_cli_args(&["--recover".to_string(), "--dry-run".to_string()]).unwrap(),
@@ -197,6 +218,7 @@ fn cli_flag_parser_and_recover_dry_run_helper_work_offline() {
         parse_cli_args(&["--recover".to_string()]).unwrap(),
         CliCommand::Recover { dry_run: false }
     );
+    assert!(parse_cli_args(&["--autostart".to_string(), "--recover".to_string()]).is_err());
     assert!(parse_cli_args(&["--invalid-flag".to_string()]).is_err());
 
     let report = run_cli_recover(true);
@@ -1356,6 +1378,30 @@ async fn route_pinning_blocks_autoroute_until_unpinned_and_custom_app_requires_r
 
         coord.rollback_app_cmd(&app.id).await.unwrap();
         assert!(coord.remove_custom_app(&app.id).unwrap());
+
+        // Autostart settings persist cleanly via coordinator without mutating host Registry in tests
+        let initial_state = coord.get_app_state().await;
+        assert!(!initial_state.autostart_enabled);
+        assert_eq!(
+            initial_state.autostart_bypass_mode,
+            AutostartBypassMode::WithoutBypass
+        );
+        assert!(initial_state.autostart_minimized);
+
+        let updated_auto = coord
+            .set_autostart_settings(true, AutostartBypassMode::WithBypass, false)
+            .unwrap();
+        assert!(updated_auto.enabled);
+        assert_eq!(updated_auto.bypass_mode, AutostartBypassMode::WithBypass);
+        assert!(!updated_auto.minimized);
+
+        let after_state = coord.get_app_state().await;
+        assert!(after_state.autostart_enabled);
+        assert_eq!(
+            after_state.autostart_bypass_mode,
+            AutostartBypassMode::WithBypass
+        );
+        assert!(!after_state.autostart_minimized);
 
         coord.shutdown().await;
     })

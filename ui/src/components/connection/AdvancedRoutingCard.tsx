@@ -1,4 +1,5 @@
 import type { SidecarKind, SidecarStatus } from "../../types/backend";
+import { HelpTip } from "../HelpTip";
 
 export interface AdvancedRoutingCardProps {
   advancedOpen: boolean;
@@ -125,7 +126,13 @@ export function AdvancedRoutingCard({
           <div className="grid-2">
             <div className="switch-card">
               <div className="switch-card-info">
-                <span className="switch-card-title">Расширение для браузера (Manifest V3)</span>
+                <span className="switch-card-title field-label-inline">
+                  <span>Расширение для браузера (Manifest V3)</span>
+                  <HelpTip
+                    label="Как установить расширение в браузер"
+                    text="Сохраняет папку расширения. В Chrome/Edge/Opera откройте chrome://extensions, включите «Режим разработчика» и нажмите «Загрузить распакованное расширение»."
+                  />
+                </span>
                 <span className="switch-card-desc">
                   Экспортирует папку расширения для Chrome/Edge/Brave с селективным проксированием
                   только ИИ-доменов.
@@ -143,7 +150,13 @@ export function AdvancedRoutingCard({
 
             <div className="switch-card">
               <div className="switch-card-info">
-                <span className="switch-card-title">Переменные среды прокси Windows</span>
+                <span className="switch-card-title field-label-inline">
+                  <span>Переменные среды прокси Windows</span>
+                  <HelpTip
+                    label="Зачем нужны переменные HTTP_PROXY/HTTPS_PROXY"
+                    text="Записывает HTTP_PROXY/HTTPS_PROXY в переменные текущего пользователя — нужно для консольных утилит и скриптов, которые игнорируют системный PAC."
+                  />
+                </span>
                 <span className="switch-card-desc">
                   Записывает пользовательские <span className="mono">HTTP_PROXY</span> /{" "}
                   <span className="mono">HTTPS_PROXY</span> в{" "}

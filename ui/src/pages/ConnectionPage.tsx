@@ -17,6 +17,7 @@ import {
   saveRoutingRules,
   scanExternalVpnProxies,
   scanPublicTunnels,
+  setAutostartSettings,
   setBridgeConnected,
   setKillSwitch,
   setProxyAllForeign,
@@ -38,6 +39,7 @@ import type {
   AiService,
   AppStateSnapshot,
   AutoRouteProgress,
+  AutostartBypassMode,
   DpiProbeReportView,
   DpiStrategy,
   ProfilePingResult,
@@ -345,6 +347,37 @@ export function ConnectionPage({
       setSubscriptions(await listSubscriptions());
       await onRefreshAll();
       onNotify("info", "Подписка и связанные с ней узлы удалены.");
+    } catch (err) {
+      onNotify("error", String(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const autostartEnabled = Boolean(state.autostart_enabled);
+  const autostartBypassMode: AutostartBypassMode =
+    state.autostart_bypass_mode ?? "without_bypass";
+  const autostartMinimized = state.autostart_minimized ?? true;
+
+  const handleUpdateAutostart = async (next: {
+    enabled: boolean;
+    bypassMode: AutostartBypassMode;
+    minimized: boolean;
+  }) => {
+    setBusyKey("autostart");
+    try {
+      const saved = await setAutostartSettings(next);
+      await onRefreshAll();
+      if (saved.enabled) {
+        onNotify(
+          "success",
+          saved.bypass_mode === "with_bypass"
+            ? "Автозапуск включён: программа будет стартовать с автоматическим обходом."
+            : "Автозапуск включён: программа будет стартовать в режиме ожидания без обхода.",
+        );
+      } else {
+        onNotify("info", "Автозапуск Windows выключен.");
+      }
     } catch (err) {
       onNotify("error", String(err));
     } finally {
@@ -962,7 +995,13 @@ export function ConnectionPage({
       <section className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">Профили подключения и протоколы</h2>
+            <h2 className="card-title field-label-inline">
+              <span>Профили подключения и протоколы</span>
+              <HelpTip
+                label="Как выбирать профиль подключения"
+                text="Список маршрутов обхода. Личные ключи (VLESS, AmneziaWG, подписки, покупные прокси) работают быстрее и стабильнее; встроенные профили служат резервом."
+              />
+            </h2>
             <p className="card-subtitle">
               VLESS (Vision / REALITY / TLS / gRPC / XHTTP / WS), VMess, Trojan, Shadowsocks,
               HTTP/HTTPS и SOCKS4/5/5s. Секреты шифруются через Windows DPAPI.
@@ -1238,7 +1277,13 @@ export function ConnectionPage({
 
           <div className="switch-card">
             <div className="switch-card-info">
-              <span className="switch-card-title">Закрепить текущий маршрут (Pin Route)</span>
+              <span className="switch-card-title field-label-inline">
+                <span>Закрепить текущий маршрут (Pin Route)</span>
+                <HelpTip
+                  label="Зачем закреплять маршрут"
+                  text="Фиксирует выбранный профиль: автоподбор и watchdog не переключат его на другой узел, пока вы не снимете закрепление."
+                />
+              </span>
               <span className="switch-card-desc">
                 Блокирует автоподбор маршрута, автоподбор DPI и автоматический сброс на резервный
                 маршрут, пока закрепление не снято или выбранный профиль не удалён.
@@ -1273,8 +1318,12 @@ export function ConnectionPage({
 
           <div className="switch-card">
             <div className="switch-card-info">
-              <span className="switch-card-title">
-                Kill Switch (защита от утечки IP без закрытия программ)
+              <span className="switch-card-title field-label-inline">
+                <span>Kill Switch (защита от утечки IP без закрытия программ)</span>
+                <HelpTip
+                  label="Как работает Kill Switch"
+                  text="Если туннель пропадёт, локальный мост остановит запросы к ИИ-доменам вместо отправки напрямую — ваш реальный IP не засветится, а программы не закроются."
+                />
               </span>
               <span className="switch-card-desc">
                 Если прокси или <span className="mono">xray.exe</span> оборвётся, мост и{" "}
@@ -1314,8 +1363,12 @@ export function ConnectionPage({
 
           <div className="switch-card">
             <div className="switch-card-info">
-              <span className="switch-card-title">
-                Проксировать все зарубежные сайты (включая встроенный браузер Antigravity)
+              <span className="switch-card-title field-label-inline">
+                <span>Проксировать все зарубежные сайты (включая встроенный браузер Antigravity)</span>
+                <HelpTip
+                  label="Когда включать «Все зарубежные сайты»"
+                  text="Направляет через мост все иностранные сайты (включая встроенный браузер Antigravity), оставляя .ru/.su/.рф и локальные адреса напрямую. Выключите, если нужны только ИИ-домены."
+                />
               </span>
               <span className="switch-card-desc">
                 Открывает через мост и <span className="mono">proxy.pac</span> любые зарубежные
@@ -1491,6 +1544,104 @@ export function ConnectionPage({
           })();
         }}
       />
+
+      {/* Autostart Settings */}
+      <section className="card">
+        <div className="switch-card" style={{ border: "none", padding: 0, background: "transparent" }}>
+          <div className="switch-card-info">
+            <span className="switch-card-title field-label-inline">
+              <span>Автозапуск Windows</span>
+              <HelpTip
+                label="Как работает автозапуск"
+                text="Добавляет AgentAIProxy в автозагрузку текущего пользователя (HKCU\...\Run) без прав администратора. Можно выбрать старт в режиме ожидания (без обхода) или автоматический запуск обхода сразу после входа в систему."
+              />
+            </span>
+            <span className="switch-card-desc">
+              {autostartEnabled
+                ? autostartBypassMode === "with_bypass"
+                  ? "Включён · старт сразу с автоподбором / закреплённым маршрутом и PAC"
+                  : "Включён · старт в режиме ожидания без обхода (мост на паузе)"
+                : "Выключен · запускайте программу вручную или включите автостарт с Windows"}
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autostartEnabled}
+            aria-label="Запускать вместе с Windows"
+            className={`toggle${autostartEnabled ? " on" : ""}`}
+            disabled={isBusy}
+            onClick={() =>
+              void handleUpdateAutostart({
+                enabled: !autostartEnabled,
+                bypassMode: autostartBypassMode,
+                minimized: autostartMinimized,
+              })
+            }
+          />
+        </div>
+
+        <div
+          style={{
+            marginTop: 12,
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            opacity: autostartEnabled ? 1 : 0.72,
+          }}
+        >
+          <div className="segmented" role="group" aria-label="Режим обхода при автозапуске">
+            <button
+              type="button"
+              className={`segmented-btn${autostartBypassMode === "without_bypass" ? " active" : ""}`}
+              aria-pressed={autostartBypassMode === "without_bypass"}
+              disabled={isBusy}
+              onClick={() =>
+                void handleUpdateAutostart({
+                  enabled: autostartEnabled,
+                  bypassMode: "without_bypass",
+                  minimized: autostartMinimized,
+                })
+              }
+            >
+              Без обхода
+            </button>
+            <button
+              type="button"
+              className={`segmented-btn${autostartBypassMode === "with_bypass" ? " active" : ""}`}
+              aria-pressed={autostartBypassMode === "with_bypass"}
+              disabled={isBusy}
+              onClick={() =>
+                void handleUpdateAutostart({
+                  enabled: autostartEnabled,
+                  bypassMode: "with_bypass",
+                  minimized: autostartMinimized,
+                })
+              }
+            >
+              Сразу с обходом
+            </button>
+          </div>
+
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={autostartMinimized}
+              disabled={isBusy}
+              onChange={(e) =>
+                void handleUpdateAutostart({
+                  enabled: autostartEnabled,
+                  bypassMode: autostartBypassMode,
+                  minimized: e.target.checked,
+                })
+              }
+            />
+            <span>Запускать свёрнутым в трей</span>
+          </label>
+        </div>
+      </section>
 
       {/* Section 4: Collapsible Advanced Settings */}
       <AdvancedRoutingCard

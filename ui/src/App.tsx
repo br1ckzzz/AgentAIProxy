@@ -748,6 +748,7 @@ export function App() {
           open={guideOpen}
           onClose={handleCloseGuide}
           onOpenConnection={() => setActiveTab("connection")}
+          onSelectTab={(tab) => setActiveTab(tab)}
         />
         {toastStack}
       </main>

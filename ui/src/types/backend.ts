@@ -162,6 +162,14 @@ export interface UpdateStatus {
   error: string | null;
 }
 
+export type AutostartBypassMode = "without_bypass" | "with_bypass";
+
+export interface AutostartSettingsView {
+  enabled: boolean;
+  bypass_mode: AutostartBypassMode;
+  minimized: boolean;
+}
+
 export interface AppStateSnapshot {
   version: string;
   theme: ThemeMode;
@@ -182,6 +190,9 @@ export interface AppStateSnapshot {
   antigravity_classic_running: boolean;
   antigravity_ide_running: boolean;
   antigravity_oauth_configured: boolean;
+  autostart_enabled?: boolean;
+  autostart_bypass_mode?: AutostartBypassMode;
+  autostart_minimized?: boolean;
 }
 
 export interface AntigravityModelQuota {

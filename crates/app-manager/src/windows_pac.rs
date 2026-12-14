@@ -445,7 +445,7 @@ fn close_reg_key(hkey: HKEY) {
 }
 
 #[allow(unsafe_code)]
-fn reg_write_sz(subkey: &str, value_name: &str, data: &str) -> Result<()> {
+pub(crate) fn reg_write_sz(subkey: &str, value_name: &str, data: &str) -> Result<()> {
     let subkey_w = to_wide_null(subkey);
     let name_w = to_wide_null(value_name);
     let data_w = to_wide_null(data);
@@ -583,7 +583,7 @@ pub(crate) fn reg_read_dword(subkey: &str, value_name: &str) -> Result<Option<u3
 }
 
 #[allow(unsafe_code)]
-fn reg_delete_value(subkey: &str, value_name: &str) -> Result<()> {
+pub(crate) fn reg_delete_value(subkey: &str, value_name: &str) -> Result<()> {
     let subkey_w = to_wide_null(subkey);
     let name_w = to_wide_null(value_name);
 
