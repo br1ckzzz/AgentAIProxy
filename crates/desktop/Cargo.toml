@@ -33,9 +33,12 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["fmt", "registry"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_System_Console",
+    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_UI_Controls_Dialogs",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 

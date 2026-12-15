@@ -2,10 +2,11 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use agent_ai_proxy_dns_engine::windows_dns;
 use agent_ai_proxy_elevated_helper::ElevatedClient;
 use serde::{Deserialize, Serialize};
 
-use crate::{AppEntry, AppFamily, rollback_app, windows_pac};
+use crate::{AppEntry, AppFamily, autostart, rollback_app, windows_pac};
 
 const ELEVATED_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const ELEVATED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
@@ -64,6 +65,13 @@ pub fn recover_internet(opts: RecoveryOptions) -> RecoveryReport {
             ));
         }
 
+        if windows_dns::has_owned_nrpt_rules().unwrap_or(false) {
+            actions.push(
+                "Found leftover AgentAIProxy NRPT rules in Windows DNS policy (would remove)"
+                    .to_string(),
+            );
+        }
+
         for app in &entries {
             let Ok(clean_id) = crate::validate_app_id(&app.id) else {
                 errors.push(format!("Skipped invalid app id `{}`", app.id));
@@ -102,8 +110,22 @@ pub fn recover_internet(opts: RecoveryOptions) -> RecoveryReport {
         Err(err) => errors.push(format!("Failed to clear owned proxy env vars: {err}")),
     }
 
+    let _ = autostart::clear_boot_proxy_cleanup_guard();
+
     if let Some(pid) = opts.gui_pid {
         teardown_elevated_helper(pid, &mut actions, &mut errors);
+    }
+
+    if windows_dns::has_owned_nrpt_rules().unwrap_or(false) {
+        match windows_dns::remove_owned_nrpt_native(true) {
+            Ok(removed) if removed > 0 => actions.push(format!(
+                "Removed {removed} leftover AgentAIProxy NRPT rule(s) from Windows DNS policy"
+            )),
+            Ok(_) => {}
+            Err(err) => errors.push(format!(
+                "Leftover AgentAIProxy NRPT rules remain in Windows DNS policy (administrator privileges required; use «Восстановить DNS»): {err}"
+            )),
+        }
     }
 
     for app in &entries {

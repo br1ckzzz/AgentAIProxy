@@ -4,6 +4,7 @@ pub mod benchmark;
 pub mod client;
 pub mod fakeip;
 pub mod mobileconfig;
+pub mod nrpt_native;
 pub mod router;
 pub mod sanity;
 pub mod server;

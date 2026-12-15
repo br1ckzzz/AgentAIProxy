@@ -1453,4 +1453,30 @@ describe("Minimalist UI redesign, HelpTip, OnboardingModal, quick modes & profil
     fireEvent.click(screen.getByRole("button", { name: "Как пользоваться проверками диагностики" }));
     expect(screen.getByRole("tooltip").textContent).toContain("реальную страну выхода");
   });
+
+  it("clarifies direct DNS IP field and warns against NotValidForName in DnsPage modal", () => {
+    render(
+      <DnsPage
+        servers={[]}
+        activeDnsId={null}
+        systemNrptEnabled={false}
+        benchRows={{}}
+        benchmarking={false}
+        onStartBenchmark={vi.fn().mockResolvedValue([])}
+        onRefreshDns={vi.fn().mockResolvedValue(undefined)}
+        onRefreshState={vi.fn().mockResolvedValue(undefined)}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Добавить свой DNS…" }));
+    const bootstrapField = screen.getByLabelText(
+      "Прямые IP-адреса самого DNS-сервера (опционально)",
+    ) as HTMLTextAreaElement;
+    expect(bootstrapField.placeholder).not.toContain("1.1.1.1");
+    expect(bootstrapField.placeholder).toContain("автоопределение");
+
+    fireEvent.click(screen.getByRole("button", { name: "Что вводить в прямые IP DNS-сервера" }));
+    expect(screen.getByRole("tooltip").textContent).toContain("NotValidForName");
+  });
 });

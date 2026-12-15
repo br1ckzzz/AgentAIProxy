@@ -3,6 +3,20 @@
 Все заметные изменения проекта `AgentAIProxy` документируются в этом файле.
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версионирование следует [Semantic Versioning](https://semver.org/).
 
+## [0.5.14] - 2026-12-15
+
+### Добавлено
+- **Автоочистка прокси и NRPT при перезагрузке/выключении Windows:** добавлен нативный Win32-перехватчик `WM_QUERYENDSESSION` / `WM_ENDSESSION` (`crates/desktop/src/shutdown_hook.rs`, `SetProcessShutdownParameters(0x3FF)`), который синхронно за < 2 мс удаляет `AutoConfigURL` и `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` из `HKCU\Environment` до завершения сеанса ОС.
+- **Страховка `RunOnce` на случай BSOD или отключения питания:** при включённом PAC или `Proxy ENV` регистрируется `HKCU\...\RunOnce\AgentAIProxyBootCleanup` (`AgentAIProxy.exe --recover-proxy-on-boot`), который автоматически очищает зависшие настройки прокси при следующем входе в Windows, если приложение не запущено.
+- **Нативное Win32-удаление NRPT и обработчик завершения ОС в `elevated-helper`:** добавлены `crates/dns-engine/src/nrpt_native.rs` (`has_owned_nrpt_rules`, `remove_owned_nrpt_native`, сброс кеша через `System32\dnsapi.dll`) и `crates/elevated-helper/src/shutdown.rs` (`CTRL_SHUTDOWN_EVENT` / `CTRL_LOGOFF_EVENT`) — удаление правил NRPT занимает ~1 мс без запуска `powershell.exe`.
+- **Обнаружение оставшихся правил NRPT:** `AppCoordinator` при старте и `recover_internet` проверяют `HKLM\...\DnsPolicyConfig` (без прав администратора) и сообщают/очищают «осиротевшие» правила `AgentAIProxy`.
+
+### Исправлено
+- **Очистка логов от внутренних полей `log.*` (`crates/core/src/logging.rs`):** в `RedactingLogLayer` исключены `log.file`, `log.line` и `log.module_path`, чтобы пути сборки `.cargo` и имя пользователя Windows не попадали в журнал и экспорт; `log.target` отображается как подсистема вместо `[log]`.
+- **Мгновенное восстановление встроенных DNS после удаления дубликата (`crates/desktop/src/state/dns_diag.rs`):** удаление пользовательской DNS-записи, перекрывавшей встроенный сервер (например, `Lunemi DNS`), сразу возвращает встроенный профиль в список без перезапуска.
+- **Уточнение поля прямых IP DNS в UI (`ui/src/pages/DnsPage.tsx`):** поле переименовано в «Прямые IP-адреса самого DNS-сервера (опционально)» с подсказкой `?` против ввода `1.1.1.1`/`8.8.8.8` для чужого домена (причина ошибки TLS `NotValidForName`).
+- **Ускоренный fallback расширения браузера (`browser-extension/background.js`):** таймаут опроса `127.0.0.1` сокращён с `1.5 с` до `0.6 с` для более быстрого перехода в `DIRECT` при выключенном `AgentAIProxy`.
+
 ## [0.5.13] - 2026-12-14
 
 ### Добавлено

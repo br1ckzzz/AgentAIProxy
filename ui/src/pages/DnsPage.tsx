@@ -742,14 +742,20 @@ export function DnsPage({
             </div>
 
             <div className="field">
-              <label htmlFor="dns-bootstrap">
-                Явные Bootstrap IPv4 / IPv6 адреса (через запятую или с новой строки)
-              </label>
+              <div className="field-label-inline">
+                <label htmlFor="dns-bootstrap">
+                  Прямые IP-адреса самого DNS-сервера (опционально)
+                </label>
+                <HelpTip
+                  label="Что вводить в прямые IP DNS-сервера"
+                  text="Указывайте только реальный IP самого этого DNS-сервера (НЕ вводите 1.1.1.1 или 8.8.8.8 для чужого домена — иначе проверка TLS завершится ошибкой NotValidForName). Если оставить поле пустым, IP определится автоматически."
+                />
+              </div>
               <textarea
                 id="dns-bootstrap"
                 className="textarea"
                 style={{ minHeight: 56 }}
-                placeholder="1.1.1.1, 2606:4700:4700::1111"
+                placeholder="Оставьте пустым (автоопределение) или укажите IP этого сервера"
                 value={bootstrapIpsText}
                 onChange={(e) => setBootstrapIpsText(e.target.value)}
               />

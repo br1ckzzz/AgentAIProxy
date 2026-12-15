@@ -9,6 +9,7 @@
 
 pub mod pipe_acl;
 pub mod rpc;
+pub mod shutdown;
 pub mod staging;
 pub mod winws;
 

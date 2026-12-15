@@ -5,7 +5,9 @@ use agent_ai_proxy_app_manager::diagnostics::{
     ClientAuditItem, DiagnosticsReport, SystemConflictReport, run_client_audit,
     run_full_diagnostics, run_service_diagnostics, run_system_conflict_scan,
 };
-use agent_ai_proxy_core::{AiService, DnsServerConfig, LogEntry, LogLevel, redact_secrets};
+use agent_ai_proxy_core::{
+    AiService, DnsServerConfig, LogEntry, LogLevel, ensure_builtin_dns_servers, redact_secrets,
+};
 use agent_ai_proxy_dns_engine::{DnsBenchRow, parse_mobileconfig, run_dns_benchmark, windows_dns};
 use agent_ai_proxy_elevated_helper::{HelperRequest, HelperResponse};
 use agent_ai_proxy_net_engine::TrafficEvent;
@@ -82,6 +84,7 @@ impl AppCoordinator {
                 )));
             }
             cfg.dns_servers.remove(idx);
+            ensure_builtin_dns_servers(&mut cfg.dns_servers);
             if cfg.active_dns_id.as_deref() == Some(target) {
                 cfg.active_dns_id = cfg.dns_servers.first().map(|s| s.id.clone());
             }

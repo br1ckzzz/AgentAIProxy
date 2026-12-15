@@ -327,6 +327,12 @@ async fn run_helper(cli: CliArgs) -> Result<()> {
         return Err(err);
     }
 
+    let os_shutdown_tx = shutdown_tx.clone();
+    let os_shutdown_guard =
+        agent_ai_proxy_elevated_helper::shutdown::install_os_shutdown_handler(move || {
+            let _ = os_shutdown_tx.send(true);
+        });
+
     let ctrl_tx = shutdown_tx.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -356,6 +362,7 @@ async fn run_helper(cli: CliArgs) -> Result<()> {
     .await;
 
     let _ = timeout(TEARDOWN_TIMEOUT, teardown_all(&state)).await;
+    os_shutdown_guard.mark_teardown_complete();
     serve_res
 }
 

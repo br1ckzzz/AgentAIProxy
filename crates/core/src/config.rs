@@ -763,7 +763,7 @@ fn canonical_dns_endpoint(raw: &str, protocol: DnsProtocol) -> String {
     }
 }
 
-fn ensure_builtin_dns_servers(servers: &mut Vec<DnsServerConfig>) {
+pub fn ensure_builtin_dns_servers(servers: &mut Vec<DnsServerConfig>) {
     for builtin in default_dns_servers() {
         let builtin_canon = canonical_dns_endpoint(&builtin.endpoint, builtin.protocol);
         let exists = servers.iter().any(|existing| {

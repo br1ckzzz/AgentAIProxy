@@ -268,15 +268,48 @@ pub(crate) fn build_remove_owned_nrpt_script() -> String {
     )
 }
 
+/// Checks (read-only, no Administrator privileges required) whether any `AgentAIProxy`-owned
+/// NRPT rules exist in Windows `DnsPolicyConfig`.
+pub fn has_owned_nrpt_rules() -> Result<bool> {
+    crate::nrpt_native::has_owned_nrpt_rules()
+}
+
+/// Instantly removes `AgentAIProxy`-owned NRPT rules directly via Win32 Registry APIs
+/// (safe to call synchronously during OS shutdown) and optionally flushes DNS cache.
+pub fn remove_owned_nrpt_native(flush_cache: bool) -> Result<usize> {
+    crate::nrpt_native::remove_owned_nrpt_native(flush_cache)
+}
+
 /// Removes only NRPT rules owned by `AgentAIProxy` (`Comment -eq 'AgentAIProxy'`).
+/// Uses instant native Win32 Registry deletion first, falling back to PowerShell if needed.
 pub async fn remove_owned_nrpt() -> Result<()> {
+    let native_ok =
+        tokio::task::spawn_blocking(|| crate::nrpt_native::remove_owned_nrpt_native(false))
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+            .is_some();
+    if native_ok {
+        return Ok(());
+    }
     let script = build_remove_owned_nrpt_script();
     run_powershell(&script).await?;
     Ok(())
 }
 
 /// Removes `AgentAIProxy`-owned NRPT rules and flushes the Windows DNS cache in one call.
+/// Uses instant native Win32 Registry deletion + `DnsFlushResolverCache` first, falling back to
+/// PowerShell if native registry removal fails.
 pub async fn remove_owned_nrpt_and_flush() -> Result<()> {
+    let native_ok =
+        tokio::task::spawn_blocking(|| crate::nrpt_native::remove_owned_nrpt_native(true))
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+            .is_some();
+    if native_ok {
+        return Ok(());
+    }
     let script = format!(
         "{}\nipconfig /flushdns | Out-Null",
         build_remove_owned_nrpt_script()

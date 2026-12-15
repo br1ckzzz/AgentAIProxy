@@ -42,6 +42,12 @@ pub fn disable_owned_pac() -> Result<bool> {
     disable_owned_pac_at(INTERNET_SETTINGS_SUBKEY, OWNERSHIP_STATE_SUBKEY, true)
 }
 
+/// Fast, non-broadcast variant of [`disable_owned_pac`] safe to call synchronously inside
+/// Windows `WM_ENDSESSION` shutdown handlers where `InternetSetOptionW` may stall.
+pub fn disable_owned_pac_no_notify() -> Result<bool> {
+    disable_owned_pac_at(INTERNET_SETTINGS_SUBKEY, OWNERSHIP_STATE_SUBKEY, false)
+}
+
 /// Returns the active `AutoConfigURL` if and only if it is currently owned by `AgentAIProxy`.
 pub fn active_owned_pac() -> Result<Option<String>> {
     active_owned_pac_at(INTERNET_SETTINGS_SUBKEY, OWNERSHIP_STATE_SUBKEY)
@@ -57,6 +63,12 @@ pub fn set_user_proxy_env(port: u16) -> Result<()> {
 /// Returns `true` if any owned variable was removed.
 pub fn clear_owned_proxy_env() -> Result<bool> {
     clear_owned_proxy_env_at(USER_ENV_SUBKEY, OWNERSHIP_STATE_SUBKEY, true)
+}
+
+/// Fast, non-broadcast variant of [`clear_owned_proxy_env`] safe to call synchronously inside
+/// Windows `WM_ENDSESSION` shutdown handlers where `HWND_BROADCAST` may stall.
+pub fn clear_owned_proxy_env_no_notify() -> Result<bool> {
+    clear_owned_proxy_env_at(USER_ENV_SUBKEY, OWNERSHIP_STATE_SUBKEY, false)
 }
 
 /// Adds or removes `shims_dir` in per-user `HKCU\Environment\Path` using native Win32 Registry APIs

@@ -18,7 +18,7 @@ use agent_ai_proxy_core::{
     DpiStrategy, LogLevel, LogRingBuffer, ProfileKind, RoutingConfig, SecretStore, SidecarKind,
     ThemeMode, redact_secrets,
 };
-use agent_ai_proxy_dns_engine::DomainDnsRouter;
+use agent_ai_proxy_dns_engine::{DomainDnsRouter, windows_dns};
 use agent_ai_proxy_elevated_helper::{ElevatedClient, HelperError, HelperRequest, HelperResponse};
 use agent_ai_proxy_net_engine::amnezia::{ImportedAmneziaPayload, parse_amnezia_or_wireguard};
 use agent_ai_proxy_net_engine::bridge::{AsyncDomainLookup, LocalProxyBridge};
@@ -227,12 +227,13 @@ impl AppCoordinator {
             .await?
         };
 
-        let (windows_pac_enabled, windows_proxy_env_enabled) = if is_test {
-            (false, false)
+        let (windows_pac_enabled, windows_proxy_env_enabled, stale_nrpt_detected) = if is_test {
+            (false, false, false)
         } else {
             (
                 windows_pac::active_owned_pac().ok().flatten().is_some(),
                 windows_pac::has_owned_proxy_env().unwrap_or(false),
+                windows_dns::has_owned_nrpt_rules().unwrap_or(false),
             )
         };
 
@@ -276,6 +277,7 @@ impl AppCoordinator {
                 target_label: initial_label,
                 windows_pac_enabled,
                 windows_proxy_env_enabled,
+                system_nrpt_enabled: stale_nrpt_detected,
                 ..RuntimeFlags::default()
             }),
             log_forward_stop,
@@ -284,6 +286,14 @@ impl AppCoordinator {
 
         if !is_test {
             coord.sync_bundled_sidecars_from_install_dir().await;
+            coord.sync_boot_proxy_cleanup_guard();
+            if stale_nrpt_detected {
+                coord.logger.push(
+                    LogLevel::Warn,
+                    "DNS",
+                    "Обнаружены оставшиеся правила Windows NRPT от предыдущего сеанса — при проблемах с сайтами нажмите «Восстановить DNS» или «Восстановить интернет»",
+                );
+            }
             if prev_wintun_enabled {
                 coord.logger.push(
                     LogLevel::Warn,
@@ -969,6 +979,7 @@ impl AppCoordinator {
             match tokio::task::spawn_blocking(|| {
                 let pac_res = windows_pac::disable_owned_pac();
                 let env_res = windows_pac::clear_owned_proxy_env();
+                let _ = autostart::clear_boot_proxy_cleanup_guard();
                 (pac_res, env_res)
             })
             .await
@@ -1010,6 +1021,63 @@ impl AppCoordinator {
         }
 
         self.bridge.shutdown();
+    }
+
+    /// Fast, non-blocking shutdown path invoked from Windows `WM_ENDSESSION` when the OS is
+    /// restarting, shutting down, or signing out.
+    ///
+    /// Clears owned Windows PAC/ProxyEnv and `RunOnce` synchronously without broadcasting
+    /// `WM_SETTINGCHANGE` (which can stall during OS shutdown), then stops sidecars and
+    /// signals `elevated-helper` within a strict 2-second budget.
+    pub async fn shutdown_for_os_session_end(&self) {
+        let _ = self.log_forward_stop.send(true);
+
+        if !self.is_test {
+            let _ = windows_pac::disable_owned_pac_no_notify();
+            let _ = windows_pac::clear_owned_proxy_env_no_notify();
+            let _ = autostart::clear_boot_proxy_cleanup_guard();
+        }
+
+        self.stop_xray_sidecar().await;
+
+        let maybe_client = {
+            let mut guard = self.elevated_client.lock().await;
+            guard.take()
+        };
+        if let Some(client) = maybe_client
+            && client.is_alive()
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(2), client.shutdown()).await;
+        }
+
+        {
+            let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            flags.windows_pac_enabled = false;
+            flags.windows_proxy_env_enabled = false;
+            flags.split_wintun_enabled = false;
+            flags.system_nrpt_enabled = false;
+            flags.winws_active = false;
+            flags.bridge_paused = true;
+        }
+
+        self.bridge.shutdown();
+    }
+
+    pub(super) fn sync_boot_proxy_cleanup_guard(&self) {
+        if self.is_test {
+            return;
+        }
+        let needs_guard = {
+            let flags = self.flags.read().unwrap_or_else(|p| p.into_inner());
+            flags.windows_pac_enabled || flags.windows_proxy_env_enabled
+        };
+        if needs_guard {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = autostart::set_boot_proxy_cleanup_guard(&exe);
+            }
+        } else {
+            let _ = autostart::clear_boot_proxy_cleanup_guard();
+        }
     }
 
     pub(super) async fn replace_xray_sidecar(&self, new_xray: Option<XraySupervisor>) {

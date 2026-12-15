@@ -4,8 +4,10 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use agent_ai_proxy_app_manager::{autostart, windows_pac};
 use agent_ai_proxy_core::{AppPaths, LogRingBuffer, RedactingLogLayer};
 use agent_ai_proxy_desktop::commands;
+use agent_ai_proxy_desktop::shutdown_hook::ShutdownHookGuard;
 use agent_ai_proxy_desktop::single_instance::{SingleInstanceGuard, attach_parent_console};
 use agent_ai_proxy_desktop::state::{AppCoordinator, CliCommand, parse_cli_args, run_cli_recover};
 use agent_ai_proxy_desktop::tray;
@@ -37,12 +39,24 @@ fn main() -> ExitCode {
         };
     }
 
+    if let CliCommand::RecoverProxyOnBoot = command {
+        // Crash/power-loss safety net triggered via HKCU\...\RunOnce: if the GUI is already
+        // running (e.g. launched via autostart), do nothing; otherwise wipe any leftover
+        // AgentAIProxy-owned PAC/ProxyEnv registry settings so normal internet works immediately.
+        if let Ok(Some(_guard)) = SingleInstanceGuard::acquire() {
+            let _ = windows_pac::disable_owned_pac();
+            let _ = windows_pac::clear_owned_proxy_env();
+            let _ = autostart::clear_boot_proxy_cleanup_guard();
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let (minimized, autostart) = match command {
         CliCommand::RunGui {
             minimized,
             autostart,
         } => (minimized, autostart),
-        CliCommand::Recover { .. } => (false, false),
+        CliCommand::Recover { .. } | CliCommand::RecoverProxyOnBoot => (false, false),
     };
 
     let _single_instance = match SingleInstanceGuard::acquire() {
@@ -78,6 +92,17 @@ fn main() -> ExitCode {
 
     let coord_for_setup = Arc::clone(&coordinator);
     let coord_for_events = Arc::clone(&coordinator);
+    let coord_for_os_shutdown = Arc::clone(&coordinator);
+
+    let _shutdown_hook = ShutdownHookGuard::install(move || {
+        // Immediately wipe owned Windows PAC / ProxyEnv / RunOnce (< 2 ms, no HWND_BROADCAST)
+        // before awaiting async sidecar/helper shutdown so a fast reboot can never leave stale
+        // proxy settings behind.
+        let _ = windows_pac::disable_owned_pac_no_notify();
+        let _ = windows_pac::clear_owned_proxy_env_no_notify();
+        let _ = autostart::clear_boot_proxy_cleanup_guard();
+        tauri::async_runtime::block_on(coord_for_os_shutdown.shutdown_for_os_session_end());
+    });
 
     let builder = tauri::Builder::default()
         .manage(Arc::clone(&coordinator))

@@ -33,14 +33,17 @@ pub const EVENT_TRAFFIC_EVENT: &str = "traffic-event";
 pub enum CliCommand {
     RunGui { minimized: bool, autostart: bool },
     Recover { dry_run: bool },
+    RecoverProxyOnBoot,
 }
 
-/// Parses `AgentAIProxy.exe` CLI flags (`--minimized`, `--autostart`, `--recover [--dry-run]`).
+/// Parses `AgentAIProxy.exe` CLI flags (`--minimized`, `--autostart`, `--recover [--dry-run]`,
+/// `--recover-proxy-on-boot`).
 pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
     let mut minimized = false;
     let mut autostart = false;
     let mut recover = false;
     let mut dry_run = false;
+    let mut recover_proxy_on_boot = false;
 
     for raw in args {
         match raw.as_str() {
@@ -48,12 +51,22 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
             "--autostart" => autostart = true,
             "--recover" => recover = true,
             "--dry-run" => dry_run = true,
+            "--recover-proxy-on-boot" => recover_proxy_on_boot = true,
             other => {
                 return Err(DesktopError::InvalidInput(format!(
-                    "unknown CLI flag `{other}` (supported: --minimized, --autostart, --recover [--dry-run])"
+                    "unknown CLI flag `{other}` (supported: --minimized, --autostart, --recover [--dry-run], --recover-proxy-on-boot)"
                 )));
             }
         }
+    }
+
+    if recover_proxy_on_boot {
+        if minimized || autostart || recover || dry_run {
+            return Err(DesktopError::InvalidInput(
+                "`--recover-proxy-on-boot` cannot be combined with other CLI flags".to_string(),
+            ));
+        }
+        return Ok(CliCommand::RecoverProxyOnBoot);
     }
 
     if dry_run && !recover {

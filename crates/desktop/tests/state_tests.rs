@@ -218,6 +218,17 @@ fn cli_flag_parser_and_recover_dry_run_helper_work_offline() {
         parse_cli_args(&["--recover".to_string()]).unwrap(),
         CliCommand::Recover { dry_run: false }
     );
+    assert_eq!(
+        parse_cli_args(&["--recover-proxy-on-boot".to_string()]).unwrap(),
+        CliCommand::RecoverProxyOnBoot
+    );
+    assert!(
+        parse_cli_args(&[
+            "--recover-proxy-on-boot".to_string(),
+            "--minimized".to_string()
+        ])
+        .is_err()
+    );
     assert!(parse_cli_args(&["--autostart".to_string(), "--recover".to_string()]).is_err());
     assert!(parse_cli_args(&["--invalid-flag".to_string()]).is_err());
 
@@ -1402,6 +1413,59 @@ async fn route_pinning_blocks_autoroute_until_unpinned_and_custom_app_requires_r
             AutostartBypassMode::WithBypass
         );
         assert!(!after_state.autostart_minimized);
+
+        coord.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn deleting_shadowing_custom_dns_restores_builtin_immediately() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let custom_cfg = AppConfig {
+            dns_servers: vec![DnsServerConfig {
+                id: "custom-lunemi-doh".to_string(),
+                name: "Manual Lunemi DoH".to_string(),
+                protocol: DnsProtocol::Doh,
+                endpoint: "https://lunemi.ru/dns-query".to_string(),
+                bootstrap_ips: Vec::new(),
+                port: Some(443),
+                sni_override: None,
+                use_dpi_desync: true,
+                routing_scope: DnsRoutingScope::GlobalAiDomains,
+                built_in: false,
+            }],
+            active_dns_id: Some("custom-lunemi-doh".to_string()),
+            ..AppConfig::default()
+        };
+        ConfigStore::new(config_dir)
+            .save_atomic(&custom_cfg)
+            .unwrap();
+
+        let coord = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        let before = coord.list_dns_servers();
+        assert!(before.iter().any(|s| s.id == "custom-lunemi-doh"));
+        assert!(
+            !before.iter().any(|s| s.id == "lunemi-doh"),
+            "built-in lunemi-doh should be shadowed by custom duplicate before deletion"
+        );
+
+        coord.delete_custom_dns("custom-lunemi-doh").await.unwrap();
+
+        let after = coord.list_dns_servers();
+        assert!(!after.iter().any(|s| s.id == "custom-lunemi-doh"));
+        assert!(
+            after.iter().any(|s| s.id == "lunemi-doh" && s.built_in),
+            "built-in lunemi-doh must be restored immediately after deleting shadowing custom entry"
+        );
 
         coord.shutdown().await;
     })

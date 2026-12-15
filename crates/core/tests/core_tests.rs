@@ -509,3 +509,38 @@ fn lunemi_dns_defaults_and_legacy_config_migration_deduplicate_canonical_endpoin
             .any(|s| s.id == "lunemi-doq")
     );
 }
+
+#[test]
+fn redacting_layer_strips_log_bridge_build_paths_and_promotes_log_target() {
+    let ring = LogRingBuffer::new(16);
+    let layer = RedactingLogLayer::new(ring.clone(), None);
+    let subscriber = tracing_subscriber::registry().with(layer);
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::event!(
+            target: "log",
+            tracing::Level::ERROR,
+            reason = "NotValidForName",
+            log.target = "rustls_platform_verifier::verification::windows",
+            log.module_path = "rustls_platform_verifier::verification::windows",
+            log.file = r"C:\Users\dev\.cargo\registry\src\index.crates.io\rustls-platform-verifier\src\verification\windows.rs",
+            log.line = 673u32,
+            "failed to verify TLS certificate"
+        );
+    });
+
+    let snap = ring.snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].level, LogLevel::Error);
+    assert_eq!(
+        snap[0].subsystem,
+        "rustls_platform_verifier::verification::windows"
+    );
+    assert!(snap[0].message.contains("failed to verify TLS certificate"));
+    assert!(snap[0].message.contains("reason=NotValidForName"));
+    assert!(!snap[0].message.contains(".cargo"));
+    assert!(!snap[0].message.contains(r"C:\Users"));
+    assert!(!snap[0].message.contains("log.file"));
+    assert!(!snap[0].message.contains("log.line"));
+    assert!(!snap[0].message.contains("log.module_path"));
+    assert!(!snap[0].message.contains("log.target"));
+}

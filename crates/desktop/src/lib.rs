@@ -8,6 +8,7 @@
 
 pub mod commands;
 pub mod file_dialog;
+pub mod shutdown_hook;
 pub mod single_instance;
 pub mod state;
 pub mod tray;

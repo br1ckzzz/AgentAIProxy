@@ -1188,6 +1188,7 @@ impl AppCoordinator {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .windows_pac_enabled = enabled;
+        self.sync_boot_proxy_cleanup_guard();
         self.emit_route_state();
         Ok(enabled)
     }
@@ -1225,6 +1226,7 @@ impl AppCoordinator {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .windows_proxy_env_enabled = enabled;
+        self.sync_boot_proxy_cleanup_guard();
         self.emit_route_state();
         Ok(enabled)
     }

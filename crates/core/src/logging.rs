@@ -247,6 +247,14 @@ impl<S: Subscriber> Layer<S> for RedactingLogLayer {
         let subsystem = visitor
             .subsystem
             .take()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if event.metadata().target() == "log" {
+                    visitor.log_target.take().filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            })
             .unwrap_or_else(|| event.metadata().target().to_string());
         let raw_message = visitor.into_message();
         let redacted = redact_secrets(&raw_message);
@@ -272,6 +280,7 @@ impl<S: Subscriber> Layer<S> for RedactingLogLayer {
 #[derive(Default)]
 struct FieldVisitor {
     subsystem: Option<String>,
+    log_target: Option<String>,
     message: Option<String>,
     extra: Vec<String>,
 }
@@ -289,23 +298,26 @@ impl FieldVisitor {
 
 impl tracing::field::Visit for FieldVisitor {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
-        let formatted = format!("{value:?}");
-        if field.name() == "message" {
-            self.message = Some(formatted);
-        } else if field.name() == "subsystem" {
-            self.subsystem = Some(formatted.trim_matches('"').to_string());
-        } else {
-            self.extra.push(format!("{}={formatted}", field.name()));
+        match field.name() {
+            "message" => self.message = Some(format!("{value:?}")),
+            "subsystem" => {
+                self.subsystem = Some(format!("{value:?}").trim_matches('"').to_string());
+            }
+            "log.target" => {
+                self.log_target = Some(format!("{value:?}").trim_matches('"').to_string());
+            }
+            "log.module_path" | "log.file" | "log.line" => {}
+            name => self.extra.push(format!("{name}={value:?}")),
         }
     }
 
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        if field.name() == "message" {
-            self.message = Some(value.to_string());
-        } else if field.name() == "subsystem" {
-            self.subsystem = Some(value.to_string());
-        } else {
-            self.extra.push(format!("{}={value}", field.name()));
+        match field.name() {
+            "message" => self.message = Some(value.to_string()),
+            "subsystem" => self.subsystem = Some(value.to_string()),
+            "log.target" => self.log_target = Some(value.to_string()),
+            "log.module_path" | "log.file" | "log.line" => {}
+            name => self.extra.push(format!("{name}={value}")),
         }
     }
 }
