@@ -73,13 +73,35 @@ else {
 if (-not $SkipRustBuild) {
     Write-Host "[2/5] Building Rust workspace (cargo build --release --workspace)..."
     Push-Location $RepoRoot
+    $prevEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
     try {
+        $us = [char]0x1f
+        $encodedFlags = @()
+        if (-not [string]::IsNullOrWhiteSpace($prevEncodedRustFlags)) {
+            $encodedFlags += $prevEncodedRustFlags.Split($us)
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {
+            $encodedFlags += ($env:RUSTFLAGS -split '\s+' | Where-Object { $_ })
+        }
+        $encodedFlags += "--remap-path-prefix=$RepoRoot=/src"
+        if ($env:USERPROFILE) {
+            $encodedFlags += "--remap-path-prefix=$($env:USERPROFILE)=/user"
+        }
+        if ($env:CARGO_HOME) {
+            $encodedFlags += "--remap-path-prefix=$($env:CARGO_HOME)=/cargo"
+        }
+        if ($env:RUSTUP_HOME) {
+            $encodedFlags += "--remap-path-prefix=$($env:RUSTUP_HOME)=/rustup"
+        }
+        $env:CARGO_ENCODED_RUSTFLAGS = $encodedFlags -join $us
+
         & cargo build --release --workspace
         if ($LASTEXITCODE -ne 0) {
             throw "Rust release build failed with exit code $LASTEXITCODE."
         }
     }
     finally {
+        $env:CARGO_ENCODED_RUSTFLAGS = $prevEncodedRustFlags
         Pop-Location
     }
 }
@@ -287,6 +309,13 @@ try {
             $text = [System.IO.File]::ReadAllText($file.FullName, [System.Text.Encoding]::UTF8)
             if ($text -match $SecretTextRegex) {
                 throw ("Privacy gate detected potential personal path or secret token in staged text file '{0}'." -f $file.FullName)
+            }
+        }
+        elseif ($file.Name -in $RequiredBinaries) {
+            $binBytes = [System.IO.File]::ReadAllBytes($file.FullName)
+            $binAscii = [System.Text.Encoding]::ASCII.GetString($binBytes)
+            if ($binAscii -match 'C:\\Users\\(?!Public\b|Default\b|runneradmin\b)[^\\/"''\s\x00]+') {
+                throw ("Privacy gate detected personal Windows user path in compiled binary '{0}': {1}" -f $file.Name, $Matches[0])
             }
         }
     }
