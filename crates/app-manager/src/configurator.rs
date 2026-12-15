@@ -479,7 +479,7 @@ pub fn verify_and_repair_app(
         let inspected = inspect_shortcuts_via_powershell(&existing_lnk)?;
         for sc in &manifest.shortcuts {
             let matches_shim = inspected.iter().any(|info| {
-                info.lnk_path == sc.lnk_path
+                paths_equal_ignore_case(&info.lnk_path, &sc.lnk_path)
                     && paths_equal_ignore_case(&info.target_path, shim_exe)
                     && args_contain_launch_id(&info.arguments, &app_id)
             });
@@ -1337,8 +1337,17 @@ fn build_shortcut_args(app_id: &str, original_args: &str) -> String {
 }
 
 fn paths_equal_ignore_case(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy()
+    if a.to_string_lossy()
         .eq_ignore_ascii_case(&b.to_string_lossy())
+    {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&cb.to_string_lossy()),
+        _ => false,
+    }
 }
 
 fn explicit_powershell_exe() -> PathBuf {
