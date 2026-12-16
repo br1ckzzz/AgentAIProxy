@@ -1711,3 +1711,110 @@ fn recovery_discovers_orphaned_app_backups_and_scanner_detects_new_clients() {
         Some(embedded_claude.as_path())
     );
 }
+
+#[test]
+fn antigravity_classic_credential_payload_supports_unified_schema_and_jwt_email_fallback() {
+    use agent_ai_proxy_app_manager::antigravity::{
+        AntigravityTokenSecret, ClassicCredentialPayload, parse_iso_to_unix_secs,
+    };
+    use base64::Engine as _;
+
+    // 1. Unified payload produced from stored account normalizes legacy `personal` -> `consumer`
+    //    and marks `unified: true` for `gemini:antigravity-unified`.
+    let legacy_secret = AntigravityTokenSecret {
+        access_token: "ya29.test-unified-token".to_string(),
+        refresh_token: "1//test-unified-refresh".to_string(),
+        token_type: "Bearer".to_string(),
+        expiry: Some("2026-12-17T00:47:34.8055271+03:00".to_string()),
+        expires_in: Some(3599),
+        id_token: None,
+        writer_id: Some("old-process-writer-id".to_string()),
+        auth_method: Some("personal".to_string()),
+    };
+    let legacy = ClassicCredentialPayload::from_account("user@example.com", &legacy_secret);
+    assert_eq!(legacy.unified, None);
+    assert_eq!(legacy.auth_method.as_deref(), Some("consumer"));
+    assert_eq!(legacy.writer_id.as_deref(), Some("AgentAIProxy"));
+
+    let unified = legacy.as_unified();
+    assert_eq!(unified.unified, Some(true));
+    assert_eq!(unified.auth_method.as_deref(), Some("consumer"));
+    assert_eq!(
+        unified.resolved_email().as_deref(),
+        Some("user@example.com")
+    );
+    let unified_json = serde_json::to_string(&unified).unwrap();
+    assert!(unified_json.contains("\"unified\":true"));
+    assert!(unified_json.contains("\"auth_method\":\"consumer\""));
+
+    // Preserve explicit non-legacy auth_method (e.g. enterprise)
+    let mut ent_secret = legacy_secret.clone();
+    ent_secret.auth_method = Some("enterprise".to_string());
+    let ent_unified =
+        ClassicCredentialPayload::from_account("corp@example.com", &ent_secret).as_unified();
+    assert_eq!(ent_unified.auth_method.as_deref(), Some("enterprise"));
+
+    // 2. Deserializing legacy `gemini:antigravity` blob without top-level `id_token_email`
+    //    falls back to decoding email from `token.id_token` JWT and keeps `project_id`.
+    let jwt_header =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+    let jwt_payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(r#"{"email":"jwt-user@example.com","sub":"12345"}"#);
+    let fake_jwt = format!("{jwt_header}.{jwt_payload}.sig");
+
+    let raw_legacy_blob = serde_json::json!({
+        "token": {
+            "access_token": "ya29.legacy-token",
+            "token_type": "Bearer",
+            "refresh_token": "1//legacy-refresh",
+            "expiry": "2026-12-16T22:12:37.000000Z",
+            "id_token": fake_jwt,
+            "project_id": "aicode-consumers"
+        },
+        "auth_method": "consumer"
+    })
+    .to_string();
+    let parsed_legacy: ClassicCredentialPayload = serde_json::from_str(&raw_legacy_blob).unwrap();
+    assert_eq!(parsed_legacy.id_token_email, None);
+    assert_eq!(
+        parsed_legacy.resolved_email().as_deref(),
+        Some("jwt-user@example.com")
+    );
+    assert_eq!(
+        parsed_legacy.token.project_id.as_deref(),
+        Some("aicode-consumers")
+    );
+    assert_eq!(
+        parsed_legacy.as_unified().id_token_email.as_deref(),
+        Some("jwt-user@example.com")
+    );
+
+    // 3. Deserializing real Antigravity 2.41+ `gemini:antigravity-unified` JSON blob
+    let raw_unified_blob = serde_json::json!({
+        "token": {
+            "access_token": "ya29.unified-live",
+            "token_type": "Bearer",
+            "refresh_token": "1//unified-live",
+            "expiry": "2026-12-17T00:47:34.8055271+03:00"
+        },
+        "auth_method": "consumer",
+        "unified": true,
+        "id_token_email": "unified@example.com",
+        "writer_id": "writer-abc"
+    })
+    .to_string();
+    let parsed_unified: ClassicCredentialPayload = serde_json::from_str(&raw_unified_blob).unwrap();
+    assert_eq!(parsed_unified.unified, Some(true));
+    assert_eq!(
+        parsed_unified.resolved_email().as_deref(),
+        Some("unified@example.com")
+    );
+    assert!(
+        parsed_unified
+            .token
+            .expiry
+            .as_deref()
+            .and_then(parse_iso_to_unix_secs)
+            .is_some()
+    );
+}

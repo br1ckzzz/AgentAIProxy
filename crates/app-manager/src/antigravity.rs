@@ -25,6 +25,9 @@ use windows_sys::Win32::System::Threading::{
 use crate::{AppEntry, AppManagerError, Result, launch_via_proxy};
 
 const CLASSIC_CRED_TARGET: &str = "gemini:antigravity";
+const CLASSIC_UNIFIED_CRED_TARGET: &str = "gemini:antigravity-unified";
+const CLASSIC_CRED_USER: &str = "antigravity";
+const CLASSIC_UNIFIED_CRED_USER: &str = "antigravity-unified";
 const DEFAULT_QUOTA_BASES: &[&str] = &[
     "https://daily-cloudcode-pa.googleapis.com",
     "https://cloudcode-pa.googleapis.com",
@@ -66,28 +69,63 @@ impl Default for AntigravityTokenSecret {
     }
 }
 
-/// Inner `token` object stored in Windows Credential Manager target `gemini:antigravity`.
+/// Inner `token` object stored in Windows Credential Manager (`gemini:antigravity-unified` / `gemini:antigravity`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassicTokenInner {
     pub access_token: String,
     pub token_type: String,
     pub refresh_token: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expiry: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_in: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
-/// UTF-8 JSON contract stored under Windows Generic Credential `gemini:antigravity`.
+/// UTF-8 JSON contract stored under Windows Generic Credentials
+/// `gemini:antigravity-unified` (Antigravity 2.41+) and legacy `gemini:antigravity`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassicCredentialPayload {
     pub token: ClassicTokenInner,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_method: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_token_email: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer_id: Option<String>,
+}
+
+fn normalize_classic_auth_method(raw: Option<&str>) -> String {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => "consumer".to_string(),
+        Some(v) if v.eq_ignore_ascii_case("personal") || v.eq_ignore_ascii_case("ide") => {
+            "consumer".to_string()
+        }
+        Some(v) => v.to_string(),
+    }
+}
+
+fn extract_email_from_jwt(jwt: &str) -> Option<String> {
+    let mut parts = jwt.trim().split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    if payload_b64.is_empty() {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64.trim_end_matches('='))
+        .ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    val.get("email")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 impl ClassicCredentialPayload {
@@ -103,17 +141,54 @@ impl ClassicCredentialPayload {
                 refresh_token: secret.refresh_token.clone(),
                 expiry: secret.expiry.clone(),
                 expires_in: secret.expires_in.or(Some(3599)),
+                id_token: secret.id_token.clone(),
+                project_id: None,
             },
-            auth_method: secret
-                .auth_method
-                .clone()
-                .or_else(|| Some("personal".to_string())),
+            auth_method: Some(normalize_classic_auth_method(secret.auth_method.as_deref())),
+            unified: None,
             id_token_email: Some(email.trim().to_string()),
-            writer_id: secret
-                .writer_id
-                .clone()
-                .or_else(|| Some("AgentAIProxy".to_string())),
+            writer_id: Some("AgentAIProxy".to_string()),
         }
+    }
+
+    /// Returns a copy formatted for Antigravity 2.41+'s `gemini:antigravity-unified` target.
+    pub fn as_unified(&self) -> Self {
+        let mut out = self.clone();
+        out.unified = Some(true);
+        out.auth_method = Some(normalize_classic_auth_method(self.auth_method.as_deref()));
+        if out
+            .id_token_email
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            out.id_token_email = self.resolved_email();
+        }
+        if out
+            .writer_id
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            out.writer_id = Some("AgentAIProxy".to_string());
+        }
+        out
+    }
+
+    /// Resolves the account email from `id_token_email`, falling back to the JWT `token.id_token`.
+    pub fn resolved_email(&self) -> Option<String> {
+        if let Some(email) = self
+            .id_token_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(email.to_string());
+        }
+        self.token
+            .id_token
+            .as_deref()
+            .and_then(extract_email_from_jwt)
     }
 }
 
@@ -182,10 +257,9 @@ fn to_wide_null(s: &str) -> Vec<u16> {
         .collect()
 }
 
-/// Reads the live Windows Generic Credential `gemini:antigravity` used by Antigravity Classic.
 #[allow(unsafe_code)]
-pub fn read_classic_credential() -> Result<Option<ClassicCredentialPayload>> {
-    let target_w = to_wide_null(CLASSIC_CRED_TARGET);
+fn read_classic_credential_target(target: &str) -> Result<Option<ClassicCredentialPayload>> {
+    let target_w = to_wide_null(target);
     let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
 
     // SAFETY: `target_w` is NUL-terminated UTF-16 and `cred_ptr` receives a heap allocation freed via `CredFree`.
@@ -223,24 +297,49 @@ pub fn read_classic_credential() -> Result<Option<ClassicCredentialPayload>> {
     if bytes.is_empty() {
         return Ok(None);
     }
-    let text = String::from_utf8(bytes).map_err(|e| {
-        AppManagerError::InvalidInput(format!("invalid UTF-8 in `gemini:antigravity`: {e}"))
-    })?;
+    let text = String::from_utf8(bytes)
+        .map_err(|e| AppManagerError::InvalidInput(format!("invalid UTF-8 in `{target}`: {e}")))?;
     let payload: ClassicCredentialPayload = serde_json::from_str(&text)?;
     Ok(Some(payload))
 }
 
-/// Writes Windows Generic Credential `gemini:antigravity` and verifies readback.
+/// Reads the live Windows Generic Credential used by Antigravity Classic,
+/// preferring `gemini:antigravity-unified` (Antigravity 2.41+) and falling back to `gemini:antigravity`.
+pub fn read_classic_credential() -> Result<Option<ClassicCredentialPayload>> {
+    if let Ok(Some(unified)) = read_classic_credential_target(CLASSIC_UNIFIED_CRED_TARGET) {
+        return Ok(Some(unified));
+    }
+    read_classic_credential_target(CLASSIC_CRED_TARGET)
+}
+
+fn read_all_classic_credentials() -> Vec<ClassicCredentialPayload> {
+    let mut out = Vec::new();
+    for target in [CLASSIC_UNIFIED_CRED_TARGET, CLASSIC_CRED_TARGET] {
+        if let Ok(Some(cred)) = read_classic_credential_target(target) {
+            out.push(cred);
+        }
+    }
+    out
+}
+
 #[allow(unsafe_code)]
-pub fn write_classic_credential(payload: &ClassicCredentialPayload) -> Result<()> {
+fn write_classic_credential_target(
+    target: &str,
+    default_user: &str,
+    payload: &ClassicCredentialPayload,
+) -> Result<()> {
     let json = serde_json::to_string(payload)?;
     let mut blob = json.into_bytes();
     let blob_len = u32::try_from(blob.len()).map_err(|_| {
         AppManagerError::InvalidInput("credential JSON exceeds u32 length".to_string())
     })?;
 
-    let mut target_w = to_wide_null(CLASSIC_CRED_TARGET);
-    let user_str = payload.id_token_email.as_deref().unwrap_or("");
+    let mut target_w = to_wide_null(target);
+    let user_str = if !default_user.is_empty() {
+        default_user
+    } else {
+        payload.id_token_email.as_deref().unwrap_or("")
+    };
     let mut user_w = to_wide_null(user_str);
 
     let cred = CREDENTIALW {
@@ -276,17 +375,32 @@ pub fn write_classic_credential(payload: &ClassicCredentialPayload) -> Result<()
         });
     }
 
-    let readback = read_classic_credential()?;
+    let readback = read_classic_credential_target(target)?;
     let matches = readback.as_ref().is_some_and(|got| {
         got.token.access_token == payload.token.access_token
+            && got.token.refresh_token == payload.token.refresh_token
             && got.id_token_email == payload.id_token_email
+            && got.unified == payload.unified
     });
     if !matches {
-        return Err(AppManagerError::BackupIntegrity(
-            "Windows Credential Manager readback mismatch after CredWriteW".to_string(),
-        ));
+        return Err(AppManagerError::BackupIntegrity(format!(
+            "Windows Credential Manager readback mismatch after CredWriteW for `{target}`"
+        )));
     }
 
+    Ok(())
+}
+
+/// Writes both `gemini:antigravity-unified` (Antigravity 2.41+) and legacy `gemini:antigravity`
+/// Windows Generic Credentials and verifies readback for both.
+pub fn write_classic_credential(payload: &ClassicCredentialPayload) -> Result<()> {
+    let unified = payload.as_unified();
+    write_classic_credential_target(
+        CLASSIC_UNIFIED_CRED_TARGET,
+        CLASSIC_UNIFIED_CRED_USER,
+        &unified,
+    )?;
+    write_classic_credential_target(CLASSIC_CRED_TARGET, CLASSIC_CRED_USER, payload)?;
     Ok(())
 }
 
@@ -1197,7 +1311,7 @@ fn build_captured_from_token_json(
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
             writer_id: Some("AgentAIProxy".to_string()),
-            auth_method: Some("personal".to_string()),
+            auth_method: Some("consumer".to_string()),
         },
         quota,
     })
@@ -1596,27 +1710,26 @@ pub fn discover_all_local_accounts() -> Vec<CapturedAntigravityAccount> {
         collected.push(acc);
     }
 
-    if let Ok(Some(cred)) = read_classic_credential()
-        && let Some(email) = cred.id_token_email.as_deref().map(str::trim)
-        && !email.is_empty()
-    {
-        collected.push(CapturedAntigravityAccount {
-            email: email.to_string(),
-            name: None,
-            project_id: None,
-            source: "classic".to_string(),
-            token: AntigravityTokenSecret {
-                access_token: cred.token.access_token,
-                refresh_token: cred.token.refresh_token,
-                token_type: cred.token.token_type,
-                expiry: cred.token.expiry,
-                expires_in: cred.token.expires_in,
-                id_token: None,
-                writer_id: cred.writer_id,
-                auth_method: cred.auth_method,
-            },
-            quota: None,
-        });
+    for cred in read_all_classic_credentials() {
+        if let Some(email) = cred.resolved_email() {
+            collected.push(CapturedAntigravityAccount {
+                email,
+                name: None,
+                project_id: cred.token.project_id,
+                source: "classic".to_string(),
+                token: AntigravityTokenSecret {
+                    access_token: cred.token.access_token,
+                    refresh_token: cred.token.refresh_token,
+                    token_type: cred.token.token_type,
+                    expiry: cred.token.expiry,
+                    expires_in: cred.token.expires_in,
+                    id_token: cred.token.id_token,
+                    writer_id: cred.writer_id,
+                    auth_method: cred.auth_method,
+                },
+                quota: None,
+            });
+        }
     }
 
     merge_discovered_accounts(collected)

@@ -3,6 +3,15 @@
 Все заметные изменения проекта `AgentAIProxy` документируются в этом файле.
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версионирование следует [Semantic Versioning](https://semver.org/).
 
+## [0.5.15] - 2026-12-17
+
+### Исправлено
+- **Переключение и захват аккаунтов Antigravity 2.41+ (`gemini:antigravity-unified`):** в `crates/app-manager/src/antigravity.rs` и `crates/desktop/src/state/accounts.rs` добавлена полная поддержка нового ключа Windows Credential Manager `gemini:antigravity-unified` (`unified: true`, нормализация `auth_method: "consumer"`):
+  - `write_classic_credential` теперь атомарно обновляет и проверяет обратным чтением оба ключа — `gemini:antigravity-unified` и совместимый `gemini:antigravity`, устраняя ситуацию, когда после верификации/входа в Antigravity 2.41+ переключение оставляло старый аккаунт.
+  - `read_classic_credential` и сканирование ПК (`discover_all_local_accounts`) читают оба ключа с приоритетом `gemini:antigravity-unified` и извлекают email из JWT `token.id_token`, если верхнеуровневое поле `id_token_email` отсутствует.
+- **Сравнение коротких 8.3-путей Windows при проверке ярлыков (`crates/app-manager/src/configurator.rs`):** в `paths_equal_ignore_case` добавлена fallback-канонизация путей, устраняющая ложный drift на системах с короткими именами каталогов (`RUNNER~1` и длинные имена пользователей).
+- **Гигиена релизных сборок (`Cargo.toml`, `scripts/package-portable.ps1`):** включён `strip = "symbols"`, `--remap-path-prefix` и бинарная проверка Privacy Gate на отсутствие локальных пользовательских путей сборки в `.exe`.
+
 ## [0.5.14] - 2026-12-15
 
 ### Добавлено

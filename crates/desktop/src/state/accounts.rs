@@ -349,13 +349,12 @@ impl AppCoordinator {
 
             if try_classic
                 && let Ok(Some(cred)) = read_classic_credential()
-                && let Some(email) = cred.id_token_email.as_deref().map(str::trim)
-                && !email.is_empty()
+                && let Some(email) = cred.resolved_email()
             {
                 return Ok(CapturedAntigravityAccount {
-                    email: email.to_string(),
+                    email,
                     name: None,
-                    project_id: None,
+                    project_id: cred.token.project_id,
                     source: "classic".to_string(),
                     token: AntigravityTokenSecret {
                         access_token: cred.token.access_token,
@@ -363,7 +362,7 @@ impl AppCoordinator {
                         token_type: cred.token.token_type,
                         expiry: cred.token.expiry,
                         expires_in: cred.token.expires_in,
-                        id_token: None,
+                        id_token: cred.token.id_token,
                         writer_id: cred.writer_id,
                         auth_method: cred.auth_method,
                     },
