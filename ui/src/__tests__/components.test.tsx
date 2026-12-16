@@ -565,6 +565,12 @@ describe("AccountsPage component", () => {
             remaining_percent: 100,
             reset_time: "2026-12-03T06:00:00Z",
           },
+          {
+            group_name: "Gemini Models",
+            window_label: "weekly",
+            remaining_percent: 62,
+            reset_time: "2099-12-03T06:00:00Z",
+          },
         ],
         models: [
           {
@@ -644,9 +650,13 @@ describe("AccountsPage component", () => {
     expect(screen.getByText("Orchestrator (Neon)")).toBeTruthy();
     expect(screen.getByText("Claude Opus 5.5 (High)")).toBeTruthy();
     expect(screen.getByText("Classic: запущен")).toBeTruthy();
-    // Percentage quotas, retired Argon/Flash/GPT-OSS clutter must NOT be displayed
-    expect(screen.queryByText(/Gemini Models \(5h\)/i)).toBeNull();
-    expect(screen.queryByText(/95%|85%|Сброс:/i)).toBeNull();
+    // Group quota limits (5h / weekly) are displayed cleanly, while noisy per-model % and retired models stay hidden
+    expect(screen.getByText("Лимиты и квоты")).toBeTruthy();
+    expect(screen.getByText("Gemini · 5 ч")).toBeTruthy();
+    expect(screen.getByText("Gemini · Неделя")).toBeTruthy();
+    expect(screen.getByText("62%")).toBeTruthy();
+    expect(screen.getByRole("progressbar", { name: "Gemini Неделя" })).toBeTruthy();
+    expect(screen.queryByText(/95%|85%/)).toBeNull();
     expect(screen.queryByText("Gemini 4 Argon (High)")).toBeNull();
     expect(screen.queryByText("Gemini 3.8 Flash (High)")).toBeNull();
     expect(screen.queryByText("GPT-OSS 120B (Medium)")).toBeNull();
@@ -733,7 +743,7 @@ describe("AccountsPage component", () => {
     expect(screen.getByText("Gemini 4 Carbon")).toBeTruthy();
     expect(screen.getByText("Orchestrator (Carbon)")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Модели" }));
+    fireEvent.click(screen.getByRole("button", { name: "Квоты" }));
     await waitFor(() => {
       expect(mockApi.refreshAntigravityQuotas).toHaveBeenCalledWith("ag-user-401");
     });

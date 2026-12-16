@@ -1818,3 +1818,124 @@ fn antigravity_classic_credential_payload_supports_unified_schema_and_jwt_email_
             .is_some()
     );
 }
+
+#[test]
+fn antigravity_merge_quota_snapshots_preserves_weekly_buckets_and_ignores_degraded_fallback() {
+    use agent_ai_proxy_app_manager::antigravity::merge_quota_snapshots;
+    use agent_ai_proxy_core::{
+        AntigravityModelQuota, AntigravityQuotaGroup, AntigravityQuotaSnapshot,
+    };
+
+    let existing = AntigravityQuotaSnapshot {
+        tier: Some("pro".to_string()),
+        models: vec![
+            AntigravityModelQuota {
+                model_id: "gemini-4-carbon-high".to_string(),
+                display_name: "Gemini 4 Carbon (High)".to_string(),
+                remaining_percent: 86,
+                reset_time: Some("2026-12-22T21:11:49Z".to_string()),
+            },
+            AntigravityModelQuota {
+                model_id: "claude-opus-5-5-high".to_string(),
+                display_name: "Claude Opus 5.5 (High)".to_string(),
+                remaining_percent: 100,
+                reset_time: Some("2026-12-17T01:53:02Z".to_string()),
+            },
+        ],
+        groups: vec![
+            AntigravityQuotaGroup {
+                group_name: "Gemini Models".to_string(),
+                window_label: "weekly".to_string(),
+                remaining_percent: 86,
+                reset_time: Some("2026-12-22T21:11:49Z".to_string()),
+            },
+            AntigravityQuotaGroup {
+                group_name: "Gemini Models".to_string(),
+                window_label: "5h".to_string(),
+                remaining_percent: 100,
+                reset_time: Some("2026-12-17T01:53:02Z".to_string()),
+            },
+        ],
+        fetched_at_ms: 1_797_455_587_032,
+        error: None,
+    };
+
+    // 1. Degraded fallback (e.g. GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT returning vertex models with no resetTime)
+    //    must NOT wipe out existing tier, weekly groups, or Gemini 4 flagship models.
+    let degraded = AntigravityQuotaSnapshot {
+        tier: None,
+        models: vec![AntigravityModelQuota {
+            model_id: "gemini-3.1-pro-high-vertex".to_string(),
+            display_name: "Gemini 3.1 Pro (High)".to_string(),
+            remaining_percent: 100,
+            reset_time: None,
+        }],
+        groups: Vec::new(),
+        fetched_at_ms: 1_797_456_000_000,
+        error: None,
+    };
+    let after_degraded = merge_quota_snapshots(Some(&existing), degraded);
+    assert_eq!(after_degraded.tier.as_deref(), Some("pro"));
+    assert_eq!(after_degraded.groups.len(), 2);
+    assert!(
+        after_degraded
+            .models
+            .iter()
+            .any(|m| m.model_id == "gemini-4-carbon-high")
+    );
+
+    // 2. Live 5h refresh updates the 5h bucket and adds Claude 5h while preserving the cached weekly bucket
+    //    and keeping Gemini 4 Carbon in the model catalog.
+    let live_5h = AntigravityQuotaSnapshot {
+        tier: Some("g1-pro-tier".to_string()),
+        models: vec![AntigravityModelQuota {
+            model_id: "claude-opus-5-5-high".to_string(),
+            display_name: "Claude Opus 5.5 (High)".to_string(),
+            remaining_percent: 72,
+            reset_time: Some("2026-12-17T04:00:00Z".to_string()),
+        }],
+        groups: vec![
+            AntigravityQuotaGroup {
+                group_name: "Gemini Models".to_string(),
+                window_label: "5h".to_string(),
+                remaining_percent: 64,
+                reset_time: Some("2026-12-17T04:00:00Z".to_string()),
+            },
+            AntigravityQuotaGroup {
+                group_name: "Claude and GPT models".to_string(),
+                window_label: "5h".to_string(),
+                remaining_percent: 72,
+                reset_time: Some("2026-12-17T04:00:00Z".to_string()),
+            },
+        ],
+        fetched_at_ms: 1_797_457_000_000,
+        error: None,
+    };
+    let merged = merge_quota_snapshots(Some(&existing), live_5h);
+    assert_eq!(merged.tier.as_deref(), Some("g1-pro-tier"));
+    assert_eq!(merged.groups.len(), 3);
+    let weekly = merged
+        .groups
+        .iter()
+        .find(|g| g.group_name == "Gemini Models" && g.window_label == "weekly")
+        .unwrap();
+    assert_eq!(weekly.remaining_percent, 86);
+    let g5h = merged
+        .groups
+        .iter()
+        .find(|g| g.group_name == "Gemini Models" && g.window_label == "5h")
+        .unwrap();
+    assert_eq!(g5h.remaining_percent, 64);
+    assert!(
+        merged
+            .models
+            .iter()
+            .any(|m| m.model_id == "gemini-4-carbon-high")
+    );
+    let claude = merged
+        .models
+        .iter()
+        .find(|m| m.model_id == "claude-opus-5-5-high")
+        .unwrap();
+    assert_eq!(claude.remaining_percent, 72);
+}

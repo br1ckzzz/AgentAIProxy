@@ -28,6 +28,7 @@ const CLASSIC_CRED_TARGET: &str = "gemini:antigravity";
 const CLASSIC_UNIFIED_CRED_TARGET: &str = "gemini:antigravity-unified";
 const CLASSIC_CRED_USER: &str = "antigravity";
 const CLASSIC_UNIFIED_CRED_USER: &str = "antigravity-unified";
+const ANTIGRAVITY_API_USER_AGENT: &str = "antigravity/2.41.1 windows/amd64";
 const DEFAULT_QUOTA_BASES: &[&str] = &[
     "https://daily-cloudcode-pa.googleapis.com",
     "https://cloudcode-pa.googleapis.com",
@@ -1452,10 +1453,16 @@ fn parse_imported_quota_value(q: &serde_json::Value) -> Option<AntigravityQuotaS
     models.sort_by(|a, b| a.model_id.cmp(&b.model_id));
 
     let mut groups = Vec::new();
-    if let Some(arr) = q.get("quota_groups").and_then(|v| v.as_array()) {
+    let mut latest_bucket_ms = 0u64;
+    if let Some(arr) = q
+        .get("quota_groups")
+        .or_else(|| q.get("quotaGroups"))
+        .and_then(|v| v.as_array())
+    {
         for g in arr {
             let group_name = g
                 .get("display_name")
+                .or_else(|| g.get("displayName"))
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .trim();
@@ -1464,19 +1471,37 @@ fn parse_imported_quota_value(q: &serde_json::Value) -> Option<AntigravityQuotaS
             }
             if let Some(buckets) = g.get("buckets").and_then(|v| v.as_array()) {
                 for b in buckets {
+                    if let Some(obs) = b
+                        .get("observed_at")
+                        .or_else(|| b.get("observedAt"))
+                        .and_then(|v| v.as_u64())
+                    {
+                        let obs_ms = if obs < 10_000_000_000 {
+                            obs * 1000
+                        } else {
+                            obs
+                        };
+                        latest_bucket_ms = latest_bucket_ms.max(obs_ms);
+                    }
                     let window_label = b
                         .get("window")
                         .and_then(|v| v.as_str())
-                        .or_else(|| b.get("display_name").and_then(|v| v.as_str()))
+                        .or_else(|| {
+                            b.get("display_name")
+                                .or_else(|| b.get("displayName"))
+                                .and_then(|v| v.as_str())
+                        })
                         .unwrap_or("limit")
                         .to_string();
                     let pct = b
                         .get("remaining_fraction")
+                        .or_else(|| b.get("remainingFraction"))
                         .and_then(|v| v.as_f64())
                         .map(|f| (f * 100.0).round().clamp(0.0, 100.0) as u8)
                         .unwrap_or(0);
                     let reset_time = b
                         .get("reset_time")
+                        .or_else(|| b.get("resetTime"))
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
@@ -1491,12 +1516,16 @@ fn parse_imported_quota_value(q: &serde_json::Value) -> Option<AntigravityQuotaS
         }
     }
 
-    let fetched_ms = q
+    let base_fetched_ms = q
         .get("last_updated")
         .or_else(|| q.pointer("/subscription/checked_at"))
         .and_then(|v| v.as_u64())
         .map(|s| if s < 10_000_000_000 { s * 1000 } else { s })
-        .unwrap_or_else(unix_now_ms);
+        .unwrap_or(0);
+    let fetched_ms = match base_fetched_ms.max(latest_bucket_ms) {
+        0 => unix_now_ms(),
+        ts => ts,
+    };
     let tier = q
         .get("subscription_tier")
         .and_then(|v| v.as_str())
@@ -1737,7 +1766,7 @@ pub fn discover_all_local_accounts() -> Vec<CapturedAntigravityAccount> {
 
 fn build_http_client(bridge_port: Option<u16>) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
-        .user_agent("antigravity")
+        .user_agent(ANTIGRAVITY_API_USER_AGENT)
         .timeout(HTTP_TIMEOUT);
     if let Some(port) = bridge_port.filter(|&p| p > 0) {
         let proxy = reqwest::Proxy::https(format!("http://127.0.0.1:{port}"))
@@ -1826,7 +1855,7 @@ pub async fn fetch_quota_with_base(
         let load_res = client
             .post(&load_url)
             .bearer_auth(access_token)
-            .header("User-Agent", "antigravity")
+            .header("User-Agent", ANTIGRAVITY_API_USER_AGENT)
             .json(&serde_json::json!({ "metadata": { "ideType": "ANTIGRAVITY" } }))
             .send()
             .await;
@@ -1836,6 +1865,7 @@ pub async fn fetch_quota_with_base(
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let mut tier: Option<String> = None;
+        let mut degraded_tos_fallback = false;
 
         match load_res {
             Ok(resp) if resp.status().is_success() => {
@@ -1853,6 +1883,21 @@ pub async fn fetch_quota_with_base(
                         .or_else(|| json.pointer("/currentTier/id"))
                         .and_then(|v| v.as_str())
                         .map(str::to_string);
+                    if tier.is_none()
+                        && resolved_project.is_none()
+                        && json
+                            .get("ineligibleTiers")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|arr| {
+                                arr.iter().any(|item| {
+                                    item.get("reasonCode").and_then(|v| v.as_str()).is_some_and(
+                                        |code| code == "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT",
+                                    )
+                                })
+                            })
+                    {
+                        degraded_tos_fallback = true;
+                    }
                 }
             }
             Ok(resp) if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 => {
@@ -1879,7 +1924,7 @@ pub async fn fetch_quota_with_base(
         let models_resp = match client
             .post(&models_url)
             .bearer_auth(access_token)
-            .header("User-Agent", "antigravity")
+            .header("User-Agent", ANTIGRAVITY_API_USER_AGENT)
             .json(&req_body)
             .send()
             .await
@@ -1951,12 +1996,25 @@ pub async fn fetch_quota_with_base(
             }
         }
 
+        let groups = if degraded_tos_fallback {
+            Vec::new()
+        } else {
+            let direct_groups = parse_imported_quota_value(&json)
+                .map(|s| s.groups)
+                .unwrap_or_default();
+            if !direct_groups.is_empty() {
+                direct_groups
+            } else {
+                synthesize_live_quota_groups(&models)
+            }
+        };
+
         return Ok((
             resolved_project,
             AntigravityQuotaSnapshot {
                 tier,
                 models,
-                groups: Vec::new(),
+                groups,
                 fetched_at_ms: unix_now_ms(),
                 error: None,
             },
@@ -1966,6 +2024,154 @@ pub async fn fetch_quota_with_base(
     Err(AppManagerError::Http(last_err.unwrap_or_else(|| {
         "all quota endpoints failed".to_string()
     })))
+}
+
+fn synthesize_live_quota_groups(models: &[AntigravityModelQuota]) -> Vec<AntigravityQuotaGroup> {
+    let mut groups = Vec::new();
+
+    let mut gemini_min: Option<(u8, Option<String>)> = None;
+    let mut claude_min: Option<(u8, Option<String>)> = None;
+
+    for m in models {
+        let id_low = m.model_id.to_ascii_lowercase();
+        if id_low.starts_with("tab_") || id_low.contains("image") || m.reset_time.is_none() {
+            continue;
+        }
+        if id_low.starts_with("claude-") {
+            let replace = match &claude_min {
+                None => true,
+                Some((pct, _)) => m.remaining_percent < *pct,
+            };
+            if replace {
+                claude_min = Some((m.remaining_percent, m.reset_time.clone()));
+            }
+        } else if id_low.starts_with("gemini-") {
+            let replace = match &gemini_min {
+                None => true,
+                Some((pct, _)) => m.remaining_percent < *pct,
+            };
+            if replace {
+                gemini_min = Some((m.remaining_percent, m.reset_time.clone()));
+            }
+        }
+    }
+
+    if let Some((pct, reset_time)) = gemini_min {
+        groups.push(AntigravityQuotaGroup {
+            group_name: "Gemini Models".to_string(),
+            window_label: "5h".to_string(),
+            remaining_percent: pct,
+            reset_time,
+        });
+    }
+    if let Some((pct, reset_time)) = claude_min {
+        groups.push(AntigravityQuotaGroup {
+            group_name: "Claude and GPT models".to_string(),
+            window_label: "5h".to_string(),
+            remaining_percent: pct,
+            reset_time,
+        });
+    }
+
+    groups
+}
+
+fn has_modern_flagship_models(models: &[AntigravityModelQuota]) -> bool {
+    models.iter().any(|m| {
+        let id = m.model_id.to_ascii_lowercase();
+        id.starts_with("gemini-4-carbon")
+            || id.starts_with("gemini-4-neon")
+            || id.starts_with("orchestrator")
+    })
+}
+
+fn is_degraded_vertex_fallback(snap: &AntigravityQuotaSnapshot) -> bool {
+    snap.tier.is_none()
+        && snap.groups.is_empty()
+        && !snap.models.is_empty()
+        && snap.models.iter().all(|m| m.reset_time.is_none())
+}
+
+/// Merges an incoming quota snapshot into an existing cached snapshot without wiping out
+/// weekly quota buckets, paid tier metadata, or richer Gemini 4 model lists when a live
+/// REST refresh returns partial or degraded fallback data.
+pub fn merge_quota_snapshots(
+    existing: Option<&AntigravityQuotaSnapshot>,
+    incoming: AntigravityQuotaSnapshot,
+) -> AntigravityQuotaSnapshot {
+    let Some(prev) = existing else {
+        return incoming;
+    };
+
+    if incoming.error.is_none()
+        && is_degraded_vertex_fallback(&incoming)
+        && (prev.tier.is_some()
+            || !prev.groups.is_empty()
+            || has_modern_flagship_models(&prev.models))
+    {
+        let mut preserved = prev.clone();
+        preserved.error = None;
+        return preserved;
+    }
+
+    let tier = incoming.tier.or_else(|| prev.tier.clone());
+
+    let models = if incoming.models.is_empty() {
+        prev.models.clone()
+    } else if has_modern_flagship_models(&prev.models)
+        && !has_modern_flagship_models(&incoming.models)
+    {
+        let incoming_map: HashMap<String, &AntigravityModelQuota> = incoming
+            .models
+            .iter()
+            .map(|m| (m.model_id.to_ascii_lowercase(), m))
+            .collect();
+        let mut merged = Vec::with_capacity(prev.models.len().max(incoming.models.len()));
+        let mut seen = HashSet::new();
+        for old in &prev.models {
+            let key = old.model_id.to_ascii_lowercase();
+            seen.insert(key.clone());
+            if let Some(fresh) = incoming_map.get(&key) {
+                merged.push((*fresh).clone());
+            } else {
+                merged.push(old.clone());
+            }
+        }
+        for fresh in &incoming.models {
+            if seen.insert(fresh.model_id.to_ascii_lowercase()) {
+                merged.push(fresh.clone());
+            }
+        }
+        merged.sort_by(|a, b| a.model_id.cmp(&b.model_id));
+        merged
+    } else {
+        incoming.models
+    };
+
+    let mut groups = prev.groups.clone();
+    for inc in incoming.groups {
+        let inc_group_key = inc.group_name.trim().to_ascii_lowercase();
+        let inc_win_key = inc.window_label.trim().to_ascii_lowercase();
+        if let Some(slot) = groups.iter_mut().find(|g| {
+            g.group_name.trim().to_ascii_lowercase() == inc_group_key
+                && g.window_label.trim().to_ascii_lowercase() == inc_win_key
+        }) {
+            slot.remaining_percent = inc.remaining_percent;
+            if inc.reset_time.is_some() {
+                slot.reset_time = inc.reset_time;
+            }
+        } else {
+            groups.push(inc);
+        }
+    }
+
+    AntigravityQuotaSnapshot {
+        tier,
+        models,
+        groups,
+        fetched_at_ms: incoming.fetched_at_ms.max(prev.fetched_at_ms),
+        error: incoming.error,
+    }
 }
 
 /// Returns `true` if `expiry_iso` is missing/unparseable or expires within the next 120 seconds.

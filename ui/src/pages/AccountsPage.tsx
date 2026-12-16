@@ -10,7 +10,12 @@ import {
   switchAntigravityAccount,
 } from "../api/tauri";
 import { HelpTip } from "../components/HelpTip";
-import type { AntigravityAccount, AntigravityModelQuota, AppStateSnapshot } from "../types/backend";
+import type {
+  AntigravityAccount,
+  AntigravityModelQuota,
+  AntigravityQuotaGroup,
+  AppStateSnapshot,
+} from "../types/backend";
 
 interface AccountsPageProps {
   state: AppStateSnapshot;
@@ -314,6 +319,79 @@ function resolveDisplayedModels(
   return { ...split, totalCount: remaining.length, note: null };
 }
 
+function formatQuotaGroupName(raw: string): string {
+  const low = raw.trim().toLowerCase();
+  if (low.includes("gemini")) return "Gemini";
+  if (low.includes("claude")) return "Claude / GPT";
+  return raw.trim() || "Квота";
+}
+
+function formatQuotaWindowLabel(raw: string): string {
+  const low = raw.trim().toLowerCase();
+  if (low === "5h" || low.includes("five hour") || low.includes("5-hour")) return "5 ч";
+  if (low === "weekly" || low.includes("week")) return "Неделя";
+  if (low === "daily" || low.includes("day")) return "День";
+  if (low === "limit" || !low) return "Лимит";
+  return raw.trim();
+}
+
+export function formatResetCountdown(resetTime: string | null | undefined, nowMs = Date.now()): string | null {
+  if (!resetTime || !resetTime.trim()) return null;
+  const targetMs = Date.parse(resetTime);
+  if (!Number.isFinite(targetMs)) return null;
+  const diffMs = targetMs - nowMs;
+  if (diffMs <= 60_000) return "скоро сброс";
+  const totalMins = Math.round(diffMs / 60_000);
+  const days = Math.floor(totalMins / (60 * 24));
+  const hours = Math.floor((totalMins % (60 * 24)) / 60);
+  const mins = totalMins % 60;
+  if (days > 0) {
+    return hours > 0 ? `через ${days} дн ${hours} ч` : `через ${days} дн`;
+  }
+  if (hours > 0) {
+    return mins > 0 ? `через ${hours} ч ${mins} мин` : `через ${hours} ч`;
+  }
+  return `через ${mins} мин`;
+}
+
+function formatUpdatedAgo(fetchedAtMs: number | undefined, nowMs = Date.now()): string | null {
+  if (!fetchedAtMs || fetchedAtMs <= 0) return null;
+  const diffMs = Math.max(0, nowMs - fetchedAtMs);
+  const mins = Math.floor(diffMs / 60_000);
+  if (mins < 1) return "обновлено только что";
+  if (mins < 60) return `обновлено ${mins} мин назад`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `обновлено ${hours} ч назад`;
+  const days = Math.floor(hours / 24);
+  return `обновлено ${days} дн назад`;
+}
+
+function quotaToneColor(pct: number): string {
+  if (pct >= 50) return "var(--success)";
+  if (pct >= 20) return "var(--warn)";
+  return "var(--danger)";
+}
+
+function sortQuotaGroups(groups: AntigravityQuotaGroup[]): AntigravityQuotaGroup[] {
+  const rankGroup = (name: string) => {
+    const low = name.toLowerCase();
+    if (low.includes("gemini")) return 0;
+    if (low.includes("claude")) return 1;
+    return 2;
+  };
+  const rankWindow = (win: string) => {
+    const low = win.toLowerCase();
+    if (low === "5h" || low.includes("five")) return 0;
+    if (low === "weekly" || low.includes("week")) return 1;
+    return 2;
+  };
+  return [...groups].sort((a, b) => {
+    const gd = rankGroup(a.group_name) - rankGroup(b.group_name);
+    if (gd !== 0) return gd;
+    return rankWindow(a.window_label) - rankWindow(b.window_label);
+  });
+}
+
 function renderModelChip(m: AntigravityModelQuota) {
   return (
     <span
@@ -425,11 +503,11 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
         const prevTs = prevTimestamps.get(accountId) ?? 0;
         const nextTs = next?.quota?.fetched_at_ms ?? 0;
         if (nextTs > prevTs) {
-          onNotify("success", `Подписка и модели для ${next?.email ?? "аккаунта"} обновлены.`);
+          onNotify("success", `Подписка, квоты и модели для ${next?.email ?? "аккаунта"} обновлены.`);
         } else {
           onNotify(
             "info",
-            `Токен ${next?.email ?? "аккаунта"} сейчас неактивен — оставлены сохранённые подписка и модели. Для живой сверки с сервером откройте аккаунт в Antigravity.`,
+            `Токен ${next?.email ?? "аккаунта"} сейчас неактивен — оставлены сохранённые подписка и квоты. Для живой сверки с сервером откройте аккаунт в Antigravity.`,
           );
         }
       } else {
@@ -437,7 +515,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
           (a) => (a.quota?.fetched_at_ms ?? 0) > (prevTimestamps.get(a.id) ?? 0),
         ).length;
         if (freshCount === updated.length && updated.length > 0) {
-          onNotify("success", "Подписки и доступные модели обновлены.");
+          onNotify("success", "Подписки, квоты и доступные модели обновлены.");
         } else if (freshCount > 0) {
           onNotify(
             "info",
@@ -501,9 +579,11 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
               />
             </h2>
             <p className="card-subtitle">
-              Смена Google-аккаунта на лету: в Antigravity Classic перезапускается только дочерний{" "}
-              <code>language_server</code> (окно не закрывается), в Antigravity IDE база{" "}
-              <code>state.vscdb</code> обновляется с безопасным перезапуском. Токены шифруются через DPAPI.
+              Смена Google-аккаунта на лету: в Antigravity Classic обновляются ключи{" "}
+              <code>gemini:antigravity-unified</code> и <code>gemini:antigravity</code> и
+              перезапускается только фоновый <code>language_server</code> (окно не закрывается), в
+              Antigravity IDE база <code>state.vscdb</code> обновляется с безопасным перезапуском.
+              Токены шифруются через DPAPI.
             </p>
           </div>
           <div className="toolbar-group" style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
@@ -548,7 +628,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
               disabled={busyKey !== null || accounts.length === 0}
               onClick={() => void handleRefreshModels()}
             >
-              {busyKey === "models:all" ? "Обновление..." : "Обновить подписки и модели"}
+              {busyKey === "models:all" ? "Обновление..." : "Обновить квоты и модели"}
             </button>
           </div>
 
@@ -631,6 +711,8 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
             const isExpanded = Boolean(expandedModels[acc.id]);
             const visibleError =
               info?.error && !info.error.includes("401") ? info.error : null;
+            const quotaGroups = sortQuotaGroups(info?.groups ?? []);
+            const updatedLabel = formatUpdatedAgo(info?.fetched_at_ms);
 
             return (
               <section
@@ -647,9 +729,23 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                       {plan.label && <span className="pill pill-accent">Подписка: {plan.label}</span>}
                       <span className="pill">{sourceLabel(acc.source)}</span>
                     </div>
-                    {acc.project_id && (
-                      <div className="card-subtitle" style={{ marginTop: "4px" }}>
-                        Project: <code>{acc.project_id}</code>
+                    {(acc.project_id || updatedLabel) && (
+                      <div
+                        className="card-subtitle"
+                        style={{
+                          marginTop: "4px",
+                          display: "flex",
+                          gap: "10px",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                        }}
+                      >
+                        {acc.project_id && (
+                          <span>
+                            Project: <code>{acc.project_id}</code>
+                          </span>
+                        )}
+                        {updatedLabel && <span>{updatedLabel}</span>}
                       </div>
                     )}
                   </div>
@@ -686,10 +782,10 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                       type="button"
                       className="btn btn-sm"
                       disabled={busyKey !== null}
-                      title="Проверить уровень подписки и список доступных моделей для этого аккаунта"
+                      title="Проверить подписку, остаток квот и список доступных моделей для этого аккаунта"
                       onClick={() => void handleRefreshModels(acc.id)}
                     >
-                      {busyKey === `models:${acc.id}` ? "Запрос..." : "Модели"}
+                      {busyKey === `models:${acc.id}` ? "Запрос..." : "Квоты"}
                     </button>
                     <button
                       type="button"
@@ -706,6 +802,92 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                   <p className="card-subtitle" style={{ color: "var(--warn)", marginTop: "8px" }}>
                     Примечание: {visibleError}
                   </p>
+                )}
+
+                {quotaGroups.length > 0 && (
+                  <div style={{ marginTop: "10px" }}>
+                    <div className="card-subtitle" style={{ fontSize: "0.8rem", marginBottom: "6px" }}>
+                      Лимиты и квоты
+                    </div>
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
+                        gap: "8px",
+                      }}
+                    >
+                      {quotaGroups.map((g) => {
+                        const pct = Math.max(0, Math.min(100, Math.round(g.remaining_percent)));
+                        const color = quotaToneColor(pct);
+                        const resetText = formatResetCountdown(g.reset_time);
+                        const titleText = g.reset_time
+                          ? `${g.group_name} (${g.window_label}) · сброс: ${new Date(g.reset_time).toLocaleString()}`
+                          : `${g.group_name} (${g.window_label})`;
+                        return (
+                          <div
+                            key={`${g.group_name}:${g.window_label}`}
+                            title={titleText}
+                            style={{
+                              padding: "8px 10px",
+                              borderRadius: "var(--radius-sm)",
+                              background: "var(--surface-elevated)",
+                              border: "1px solid var(--border)",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: "5px",
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "baseline",
+                                gap: "8px",
+                                fontSize: "0.82rem",
+                              }}
+                            >
+                              <span style={{ fontWeight: 500 }}>
+                                {formatQuotaGroupName(g.group_name)} · {formatQuotaWindowLabel(g.window_label)}
+                              </span>
+                              <strong style={{ color, fontVariantNumeric: "tabular-nums" }}>
+                                {pct}%
+                              </strong>
+                            </div>
+                            <div
+                              role="progressbar"
+                              aria-label={`${formatQuotaGroupName(g.group_name)} ${formatQuotaWindowLabel(g.window_label)}`}
+                              aria-valuenow={pct}
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              style={{
+                                height: "5px",
+                                borderRadius: "var(--radius-pill)",
+                                background: "var(--border)",
+                                overflow: "hidden",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  width: `${pct}%`,
+                                  height: "100%",
+                                  borderRadius: "var(--radius-pill)",
+                                  background: color,
+                                }}
+                              />
+                            </div>
+                            {resetText && (
+                              <div
+                                className="card-subtitle"
+                                style={{ fontSize: "0.74rem", lineHeight: 1.2 }}
+                              >
+                                Сброс {resetText}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
                 )}
 
                 {primary.length > 0 ? (

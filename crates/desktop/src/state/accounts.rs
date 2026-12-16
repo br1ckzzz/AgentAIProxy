@@ -5,8 +5,9 @@ use agent_ai_proxy_app_manager::antigravity::{
     AntigravityTokenSecret, CapturedAntigravityAccount, ClassicCredentialPayload,
     ClientSwitchStatus, SwitchTarget, default_antigravity_tools_accounts_dir,
     default_ide_state_db_path, discover_all_local_accounts, fetch_antigravity_quota,
-    hot_switch_classic, import_accounts_from_path, is_token_expiring_soon, read_classic_credential,
-    read_ide_account_from_db, refresh_google_access_token, switch_ide_account,
+    hot_switch_classic, import_accounts_from_path, is_token_expiring_soon, merge_quota_snapshots,
+    read_classic_credential, read_ide_account_from_db, refresh_google_access_token,
+    switch_ide_account,
 };
 use agent_ai_proxy_core::{AntigravityAccount, AntigravityQuotaSnapshot, LogLevel, redact_secrets};
 
@@ -98,16 +99,18 @@ impl AppCoordinator {
                         acc.last_used_ms = now_ms;
                     }
                     if let Some(new_q) = captured.quota.clone() {
-                        let replace = match &acc.quota {
+                        let should_merge = match &acc.quota {
                             None => true,
                             Some(old_q) => {
                                 new_q.error.is_none()
                                     && (old_q.error.is_some()
-                                        || new_q.fetched_at_ms >= old_q.fetched_at_ms)
+                                        || new_q.fetched_at_ms >= old_q.fetched_at_ms
+                                        || (old_q.groups.is_empty() && !new_q.groups.is_empty())
+                                        || (old_q.tier.is_none() && new_q.tier.is_some()))
                             }
                         };
-                        if replace {
-                            acc.quota = Some(new_q);
+                        if should_merge {
+                            acc.quota = Some(merge_quota_snapshots(acc.quota.as_ref(), new_q));
                         }
                     }
                     acc.id.clone()
@@ -214,15 +217,18 @@ impl AppCoordinator {
                 .as_ref()
                 .and_then(|q| q.error.as_deref())
                 .is_some_and(|e| e.contains("401") || e.contains("403"));
-            let synced_quota_is_newer = match (&existing.quota, &live.quota) {
+            let synced_quota_is_better = match (&existing.quota, &live.quota) {
                 (None, Some(nq)) => nq.error.is_none(),
                 (Some(pq), Some(nq)) => {
                     nq.error.is_none()
-                        && (pq.error.is_some() || nq.fetched_at_ms > pq.fetched_at_ms)
+                        && (pq.error.is_some()
+                            || nq.fetched_at_ms > pq.fetched_at_ms
+                            || (pq.groups.is_empty() && !nq.groups.is_empty())
+                            || (pq.tier.is_none() && nq.tier.is_some()))
                 }
                 _ => false,
             };
-            if synced_quota_is_newer || live_exp > prev_exp || existing_has_stale_auth_err {
+            if synced_quota_is_better || live_exp > prev_exp || existing_has_stale_auth_err {
                 let updated_cfg = {
                     let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
                     if let Some(acc) = cfg
@@ -247,8 +253,8 @@ impl AppCoordinator {
                                 acc.expiry_iso = Some(exp.clone());
                             }
                         }
-                        if synced_quota_is_newer {
-                            acc.quota = live.quota;
+                        if synced_quota_is_better && let Some(nq) = live.quota {
+                            acc.quota = Some(merge_quota_snapshots(acc.quota.as_ref(), nq));
                             acc.source = live.source;
                         } else if existing_has_stale_auth_err && let Some(ref mut q) = acc.quota {
                             q.error = None;
@@ -687,7 +693,8 @@ impl AppCoordinator {
 
             match quota_res {
                 Ok((proj, snap)) => {
-                    updates.push((acc.id, proj.or(acc.project_id), snap));
+                    let merged = merge_quota_snapshots(acc.quota.as_ref(), snap);
+                    updates.push((acc.id, proj.or(acc.project_id), merged));
                 }
                 Err(err) => {
                     let mut snap = acc.quota.unwrap_or_default();
