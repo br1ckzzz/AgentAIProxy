@@ -66,7 +66,7 @@ async function callBackend<T>(cmd: string, args?: Record<string, unknown>, fallb
 // =============================================================================
 
 const PREVIEW_STATE: AppStateSnapshot = {
-  version: "0.6.1",
+  version: "0.6.2",
   theme: "dark",
   ui_mode: "simple",
   check_prereleases: false,
@@ -388,8 +388,8 @@ export const setAutostartSettings = (input: {
 
 export const checkUpdates = (includePrereleases?: boolean): Promise<UpdateStatus> =>
   callBackend("check_updates", { includePrereleases }, () => ({
-    current_version: "0.6.1",
-    latest_version: "0.6.1",
+    current_version: "0.6.2",
+    latest_version: "0.6.2",
     update_available: false,
     release_url: "https://github.com/br1ckzzz/AgentAIProxy/releases",
     asset_url: null,

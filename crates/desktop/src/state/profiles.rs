@@ -728,6 +728,7 @@ impl AppCoordinator {
                 let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
                 flags.effective_active_profile_id = fallback_direct_id(&updated_cfg);
                 flags.target_label = "direct".to_string();
+                flags.route_verified = false;
                 flags.exit_ip = None;
                 flags.exit_country = None;
                 flags.last_latency_ms = None;
@@ -944,6 +945,7 @@ impl AppCoordinator {
                 let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
                 flags.effective_active_profile_id = fallback_direct_id(&updated_cfg);
                 flags.target_label = "direct".to_string();
+                flags.route_verified = false;
                 flags.exit_ip = None;
                 flags.exit_country = None;
                 flags.last_latency_ms = None;
@@ -1026,6 +1028,7 @@ impl AppCoordinator {
                 let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
                 flags.effective_active_profile_id = fallback_direct_id(&updated_cfg);
                 flags.target_label = "direct".to_string();
+                flags.route_verified = false;
                 flags.exit_ip = None;
                 flags.exit_country = None;
                 flags.last_latency_ms = None;

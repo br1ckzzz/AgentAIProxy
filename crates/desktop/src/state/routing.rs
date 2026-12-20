@@ -220,6 +220,7 @@ impl AppCoordinator {
         {
             let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
             flags.bridge_paused = false;
+            flags.route_verified = false;
             flags.effective_active_profile_id = Some(profile.id.clone());
             flags.target_label = target_label;
             flags.last_latency_ms = profile.last_latency_ms;
@@ -468,6 +469,7 @@ impl AppCoordinator {
 
             {
                 let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+                flags.route_verified = true;
                 flags.exit_ip = probe.exit_ip.clone();
                 flags.exit_country = probe.exit_country.clone();
                 flags.last_latency_ms = Some(probe.latency_ms);
@@ -989,6 +991,7 @@ impl AppCoordinator {
                 if let Some(sel_id) = &res.selected_profile_id {
                     flags.effective_active_profile_id = Some(sel_id.clone());
                 }
+                flags.route_verified = true;
                 flags.target_label = res.target_label.clone();
                 flags.exit_ip = res.probe.exit_ip.clone();
                 flags.exit_country = res.probe.exit_country.clone();
@@ -1003,6 +1006,10 @@ impl AppCoordinator {
                 .take();
             if let Some(mut sup) = stale_xray {
                 let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
+            }
+            {
+                let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+                flags.route_verified = false;
             }
             if self.bridge.kill_switch_enabled() {
                 self.bridge.set_kill_switch_tripped(true);
@@ -1467,6 +1474,7 @@ impl AppCoordinator {
                 {
                     let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
                     flags.bridge_paused = true;
+                    flags.route_verified = false;
                     flags.target_label = "Kill Switch (блок без утечки)".to_string();
                     flags.exit_ip = None;
                     flags.exit_country = None;
@@ -1514,6 +1522,7 @@ impl AppCoordinator {
                 flags.system_nrpt_enabled = false;
                 flags.winws_active = false;
                 flags.bridge_paused = true;
+                flags.route_verified = false;
                 flags.target_label = "отключён (напрямую)".to_string();
                 flags.exit_ip = None;
                 flags.exit_country = None;
@@ -1540,16 +1549,83 @@ impl AppCoordinator {
         if let Some(mut sup) = old_xray {
             let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
         }
-        let prep = self.prepare_route_for_launch().await;
-        self.sync_kill_switch_trip_from_state();
-        self.logger.push(
-            LogLevel::Info,
-            "Routing",
-            format!(
-                "Bridge connection resumed (profile={active_id}, PAC={}, ProxyENV={}, Wintun={})",
-                prep.pac_enabled, prep.proxy_env_enabled, prep.wintun_enabled
-            ),
-        );
+
+        let verified_ok = if self.is_test {
+            let has_prior_latency = self
+                .flags
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .last_latency_ms
+                .is_some();
+            if has_prior_latency {
+                self.flags
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .route_verified = true;
+            }
+            has_prior_latency
+        } else {
+            match self
+                .run_service_diagnostics_unlocked(AiService::Antigravity)
+                .await
+            {
+                Ok(probe) if probe.ok => {
+                    let updated_cfg = {
+                        let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
+                        if let Some(p) = c.profiles.iter_mut().find(|p| p.id == active_id) {
+                            p.last_latency_ms = Some(probe.latency_ms);
+                            p.last_country = probe.exit_country.clone();
+                        }
+                        c.clone()
+                    };
+                    let _ = self.persist_config(&updated_cfg);
+                    true
+                }
+                Ok(probe) => {
+                    let reason = probe
+                        .failure
+                        .unwrap_or_else(|| "проверка не пройдена".to_string());
+                    self.logger.push(
+                        LogLevel::Warn,
+                        "Routing",
+                        format!(
+                            "Bridge resumed on `{active_id}`, but live verification failed (launch remains blocked): {}",
+                            redact_secrets(&reason)
+                        ),
+                    );
+                    false
+                }
+                Err(err) => {
+                    self.logger.push(
+                        LogLevel::Warn,
+                        "Routing",
+                        format!(
+                            "Bridge resumed on `{active_id}`, but verification errored (launch remains blocked): {}",
+                            redact_secrets(&err.to_string())
+                        ),
+                    );
+                    false
+                }
+            }
+        };
+
+        if verified_ok || self.is_test {
+            let prep = self.prepare_route_for_launch().await;
+            self.sync_kill_switch_trip_from_state();
+            self.logger.push(
+                LogLevel::Info,
+                "Routing",
+                format!(
+                    "Bridge connection resumed (profile={active_id}, verified={verified_ok}, PAC={}, ProxyENV={}, Wintun={})",
+                    prep.pac_enabled, prep.proxy_env_enabled, prep.wintun_enabled
+                ),
+            );
+        } else {
+            self.sync_kill_switch_trip_from_state();
+            if self.bridge.kill_switch_enabled() {
+                self.bridge.set_kill_switch_tripped(true);
+            }
+        }
         self.emit_route_state();
         Ok(self.route_state_snapshot())
     }

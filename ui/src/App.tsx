@@ -488,6 +488,26 @@ export function App() {
     }
   }, []);
 
+  const maybeAutoEnableKillSwitch = useCallback(async (route: AppStateSnapshot["route"]) => {
+    const profileId = route.active_profile_id;
+    if (
+      !route.route_ready ||
+      route.bridge_paused ||
+      route.kill_switch_enabled ||
+      !profileId ||
+      profileId === "direct" ||
+      profileId === "smart-dns"
+    ) {
+      return false;
+    }
+    try {
+      await setKillSwitch(true);
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
   const handleRunAutoRoute = async () => {
     if (!state) return;
     setAutoRouting(true);
@@ -498,15 +518,67 @@ export function App() {
         state.route.public_pool_enabled,
         autoApplyLaunch,
       );
+      const killSwitchAutoEnabled =
+        uiMode === "simple" && res.probe.ok
+          ? await maybeAutoEnableKillSwitch(res.route)
+          : false;
       await refreshAll();
       if (res.launch_prep && res.launch_prep.configured_apps.length > 0) {
         await refreshApps();
       }
-      notify(res.probe.ok ? "success" : "warn", res.summary_message);
+      notify(
+        res.probe.ok ? "success" : "warn",
+        killSwitchAutoEnabled
+          ? `${res.summary_message} Защита Kill Switch включена автоматически.`
+          : res.summary_message,
+      );
     } catch (err) {
       notify("error", `Автоподбор маршрута не удался: ${String(err)}`);
     } finally {
       setAutoRouting(false);
+      setAutoRouteProgress(null);
+    }
+  };
+
+  const handleSimpleStart = async () => {
+    if (!state) return;
+    setTogglingConnection(true);
+    setAutoRouteProgress(null);
+    try {
+      const pinned = Boolean(state.route.route_pinned);
+      const activeProfileId = state.route.active_profile_id;
+      const res =
+        pinned && activeProfileId
+          ? await activateAndVerifyProfile(activeProfileId, selectedService, true)
+          : await runAutoRouteAndPrepare(
+              selectedService,
+              state.route.public_pool_enabled,
+              true,
+            );
+      const killSwitchAutoEnabled = res.probe.ok
+        ? await maybeAutoEnableKillSwitch(res.route)
+        : false;
+      await refreshAll();
+      if (res.launch_prep && res.launch_prep.configured_apps.length > 0) {
+        await refreshApps();
+      }
+      if (res.probe.ok) {
+        notify(
+          "success",
+          killSwitchAutoEnabled
+            ? `${res.summary_message} Защита Kill Switch включена автоматически.`
+            : res.summary_message,
+        );
+      } else {
+        notify(
+          "warn",
+          `${res.summary_message} Запуск программ заблокирован, пока не будет найден рабочий маршрут.`,
+        );
+      }
+    } catch (err) {
+      notify("error", `Не удалось включить обход: ${String(err)}`);
+    } finally {
+      setTogglingConnection(false);
       setAutoRouteProgress(null);
     }
   };
@@ -517,12 +589,19 @@ export function App() {
       const next = await setBridgeConnected(connected);
       await refreshAll();
       if (connected) {
-        notify(
-          "success",
-          next.split_wintun_enabled
-            ? "Обход подключён (PAC, Proxy ENV и Split-Tunnel Wintun активны)."
-            : "Обход подключён.",
-        );
+        if (next.route_ready) {
+          notify(
+            "success",
+            next.split_wintun_enabled
+              ? "Обход подключён и проверен (PAC, Proxy ENV и Split-Tunnel Wintun активны)."
+              : "Обход подключён и проверен (PAC и Proxy ENV активны).",
+          );
+        } else {
+          notify(
+            "warn",
+            "Сервер не прошёл проверку — запуск программ заблокирован. Выберите другой узел или нажмите «Автоподбор маршрута».",
+          );
+        }
       } else {
         notify("info", "Соединение с мостом остановлено — весь трафик идёт напрямую.");
       }
@@ -780,14 +859,21 @@ export function App() {
 
   const bridgePaused = Boolean(state.route.bridge_paused);
   const killTripped = Boolean(state.route.kill_switch_tripped);
+  const routeReady = Boolean(state.route.route_ready);
   const bridgePillText = killTripped
     ? "Kill Switch: блок"
     : bridgePaused
       ? "Мост на паузе"
-      : uiMode === "simple"
-        ? "Всё включено само · .ru напрямую"
-        : "Мост активен · .ru напрямую";
-  const bridgePillTone = killTripped ? "danger" : bridgePaused ? "warn" : "ok";
+      : !routeReady
+        ? "Маршрут не проверен"
+        : state.route.kill_switch_enabled
+          ? "Защита активна · Kill Switch"
+          : "Подключено · .ru напрямую";
+  const bridgePillTone = killTripped
+    ? "danger"
+    : bridgePaused || !routeReady
+      ? "warn"
+      : "ok";
 
   return (
     <div className={`app-shell mode-${uiMode}`}>
@@ -882,6 +968,7 @@ export function App() {
             checkingModels={checkingModels}
             onCheckModels={() => void handleCheckModelsLive()}
             onRunAutoRoute={() => void handleRunAutoRoute()}
+            onSimpleStart={() => void handleSimpleStart()}
             onToggleConnection={(connected) => void handleToggleConnection(connected)}
             onTogglePin={(pinned) => void handleTogglePin(pinned)}
             onScanApps={refreshApps}

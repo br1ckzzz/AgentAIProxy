@@ -494,10 +494,12 @@ impl AppCoordinator {
         {
             let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
             if probe.ok {
+                flags.route_verified = true;
                 flags.exit_ip = probe.exit_ip.clone();
                 flags.exit_country = probe.exit_country.clone();
                 flags.last_latency_ms = Some(probe.latency_ms);
             } else {
+                flags.route_verified = false;
                 flags.exit_ip = None;
                 flags.exit_country = None;
                 flags.last_latency_ms = None;

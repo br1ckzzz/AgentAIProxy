@@ -1293,6 +1293,19 @@ async fn launch_app_requires_ready_route() {
             .expect_err("once route is ready, app resolution proceeds and fails on unknown id");
         assert!(!not_found_after_ready.to_string().contains("маршрут"));
 
+        // Fool-proof launch guard: activating a profile (even one with stale persisted latency)
+        // must NOT unlock launch until it is live-verified in the current session.
+        let reactivated = coord.activate_profile("direct").await.unwrap();
+        assert!(
+            !reactivated.route_ready,
+            "activate_profile with stale last_latency_ms must keep route_ready=false"
+        );
+        let blocked_stale = coord
+            .launch_app("nonexistent-app")
+            .await
+            .expect_err("launch_app must reject unverified reactivated profile");
+        assert!(blocked_stale.to_string().contains("маршрут"));
+
         // Importing AmneziaWG URI & INI stores normalized config encrypted via DPAPI (never plaintext in config)
         let awg_id = coord
             .import_uri("amneziawg://superSecretWgPrivKey%3D@awg.example.net:51820?publicKey=pubKey999%3D&address=10.8.1.5/32&jc=4&s1=15&s2=25&h1=111&h2=222&h3=333&h4=444#FriendAWG")

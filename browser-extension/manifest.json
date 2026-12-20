@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AgentAIProxy Browser Switcher",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Selective AI-domain PAC routing with automatic fallback and standalone geo-unlock for Google Flow, Flow Music, and AI Studio.",
   "icons": {
     "16": "icons/icon16.png",

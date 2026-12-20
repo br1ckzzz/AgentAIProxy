@@ -319,6 +319,7 @@ impl AppCoordinator {
                 flags.split_wintun_enabled = false;
                 flags.system_nrpt_enabled = false;
                 flags.winws_active = false;
+                flags.route_verified = false;
                 flags.exit_ip = None;
                 flags.exit_country = None;
                 flags.last_latency_ms = None;

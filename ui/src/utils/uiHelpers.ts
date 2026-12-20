@@ -1,5 +1,6 @@
 import type {
   AiService,
+  AppEntry,
   AppFamily,
   DnsBenchRow,
   DnsProtocol,
@@ -807,6 +808,12 @@ export function formatProbeFailureKind(kind?: ProbeFailureKind | null): string |
     unknown: "Неизвестно",
   };
   return map[kind] ?? null;
+}
+
+export function appNeedsSplitTunnel(
+  app: Pick<AppEntry, "family" | "is_cli" | "is_msix">,
+): boolean {
+  return Boolean(app.is_cli || app.is_msix || app.family === "codex");
 }
 
 export function redactPreviewText(text: string): string {

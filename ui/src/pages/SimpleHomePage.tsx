@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { launchApp, recoverInternet, setupApp } from "../api/tauri";
+import { launchApp, recoverInternet, setupApp, toggleSplitWintun } from "../api/tauri";
 import { ModelResponseCard } from "../components/ModelResponseCard";
 import type {
   AppEntry,
@@ -7,7 +7,7 @@ import type {
   RecoveryReport,
   RouteStateSnapshot,
 } from "../types/backend";
-import { formatCountryBadge, formatLatency } from "../utils/uiHelpers";
+import { appNeedsSplitTunnel, formatCountryBadge, formatLatency } from "../utils/uiHelpers";
 
 interface SimpleHomePageProps {
   route: RouteStateSnapshot;
@@ -19,6 +19,7 @@ interface SimpleHomePageProps {
   checkingModels: boolean;
   onCheckModels: () => void;
   onRunAutoRoute: () => void;
+  onSimpleStart?: () => void;
   onToggleConnection: (connected: boolean) => void;
   onTogglePin: (pinned: boolean) => void;
   onScanApps: () => Promise<void>;
@@ -64,6 +65,7 @@ export function SimpleHomePage({
   checkingModels,
   onCheckModels,
   onRunAutoRoute,
+  onSimpleStart,
   onToggleConnection,
   onTogglePin,
   onScanApps,
@@ -118,13 +120,15 @@ export function SimpleHomePage({
       return a.display_name.localeCompare(b.display_name);
     });
 
+  const needsStart = paused || !routeReady;
+
   const handleLaunchSingle = async (app: AppEntry) => {
     if (!routeReady) {
       onNotify(
         "warn",
         paused
-          ? "Мост на паузе — сначала нажмите «Подключить» или «Автоподбор»."
-          : "Маршрут ещё не готов — нажмите «Автоподбор» перед запуском программы.",
+          ? "Мост на паузе — сначала нажмите «Старт» или «Автоподбор»."
+          : "Маршрут ещё не проверен — нажмите «Старт» или «Автоподбор» перед запуском программы.",
       );
       return;
     }
@@ -140,11 +144,27 @@ export function SimpleHomePage({
           // Proceed with direct proxy launch even if persistent setup is unsupported.
         }
       }
+      let splitTunAutoEnabled = false;
+      if (appNeedsSplitTunnel(app) && !route.split_wintun_enabled) {
+        try {
+          const enabled = await toggleSplitWintun(true);
+          splitTunAutoEnabled = Boolean(enabled);
+          await onRefreshState();
+        } catch (tunErr) {
+          onNotify(
+            "warn",
+            `Для «${app.display_name}» не удалось включить Split-Tunnel TUN (${String(tunErr)}) — пробуем запуск через Proxy ENV.`,
+          );
+        }
+      }
       const pid = await launchApp(app.id);
+      const extras: string[] = [];
+      if (autoConfigured) extras.push("автонастройка выполнена");
+      if (splitTunAutoEnabled) extras.push("Split-Tunnel TUN включён");
       onNotify(
         "success",
-        autoConfigured
-          ? `«${app.display_name}» автоматически настроено и запущено через мост (PID ${pid}).`
+        extras.length > 0
+          ? `Запущено «${app.display_name}» (${extras.join(", ")}, PID ${pid}).`
           : `Запущено «${app.display_name}» через мост (PID ${pid}).`,
       );
     } catch (err) {
@@ -270,15 +290,21 @@ export function SimpleHomePage({
             </button>
             <button
               type="button"
-              className={`btn btn-sm ${paused ? "btn-primary" : "btn-danger"}`}
+              className={`btn btn-sm ${needsStart ? "btn-primary" : "btn-danger"}`}
               disabled={autoRouting || togglingConnection}
-              onClick={() => onToggleConnection(paused)}
+              onClick={() =>
+                needsStart
+                  ? onSimpleStart
+                    ? onSimpleStart()
+                    : onToggleConnection(true)
+                  : onToggleConnection(false)
+              }
             >
               {togglingConnection
-                ? paused
+                ? needsStart
                   ? "Включение…"
                   : "Пауза…"
-                : paused
+                : needsStart
                   ? "Старт"
                   : "Стоп"}
             </button>
@@ -332,7 +358,13 @@ export function SimpleHomePage({
                   type="button"
                   className={`btn btn-sm ${app.configured ? "btn-success" : ""}`}
                   disabled={launchingId !== null || !routeReady}
-                  title={!routeReady ? "Сначала включите маршрут" : `Запустить ${app.display_name}`}
+                  title={
+                    !routeReady
+                      ? "Сначала нажмите «Старт» или «Автоподбор»"
+                      : appNeedsSplitTunnel(app) && !route.split_wintun_enabled
+                        ? `Запустить ${app.display_name} (автоматически включит Split-Tunnel TUN)`
+                        : `Запустить ${app.display_name}`
+                  }
                   onClick={() => void handleLaunchSingle(app)}
                 >
                   {launchingId === app.id ? "Запуск…" : "Запуск"}
@@ -357,7 +389,7 @@ export function SimpleHomePage({
           >
             <path d="M5 13l4 4L19 7" />
           </svg>
-          <span>Основные функции работают сразу — вручную настраивать ничего не нужно</span>
+          <span>Kill Switch включается сам · Split-Tunnel TUN — только когда нужен программе</span>
         </div>
         <button
           type="button"

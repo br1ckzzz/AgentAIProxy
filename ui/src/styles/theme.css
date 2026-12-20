@@ -2408,7 +2408,7 @@ textarea:focus-visible,
 }
 
 .apps-page-compact .quick-modes-grid {
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
   gap: 6px;
   padding-top: 8px;
 }

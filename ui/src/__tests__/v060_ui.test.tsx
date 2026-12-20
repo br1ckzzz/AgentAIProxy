@@ -25,6 +25,7 @@ const mockApi = vi.hoisted(() => ({
   setBlockUpdaters: vi.fn(),
   setUiMode: vi.fn(),
   setupApp: vi.fn(),
+  toggleSplitWintun: vi.fn(),
 }));
 
 vi.mock("../api/tauri", () => mockApi);
@@ -288,6 +289,102 @@ describe("SimpleHomePage mini-bento", () => {
     fireEvent.click(launchButtons[1]);
     await waitFor(() => {
       expect(mockApi.setupApp).toHaveBeenCalledWith("codex-desktop");
+      expect(mockApi.launchApp).toHaveBeenCalledWith("codex-desktop");
+    });
+  });
+
+  it("enables Split-Tunnel TUN only when launching an app that needs it, and blocks launch while route is unverified", async () => {
+    const apps: AppEntry[] = [
+      {
+        id: "antigravity",
+        display_name: "Antigravity",
+        family: "antigravity",
+        exe_path: "C:\\Apps\\Antigravity.exe",
+        config_path: null,
+        is_cli: false,
+        is_msix: false,
+        installed: true,
+        configured: true,
+        custom: false,
+        chromium_flag_only: false,
+      },
+      {
+        id: "codex-desktop",
+        display_name: "Codex Desktop",
+        family: "codex",
+        exe_path: "C:\\Apps\\Codex.exe",
+        config_path: null,
+        is_cli: false,
+        is_msix: true,
+        installed: true,
+        configured: true,
+        custom: false,
+        chromium_flag_only: false,
+      },
+    ];
+    mockApi.launchApp.mockResolvedValue(4321);
+    mockApi.toggleSplitWintun.mockResolvedValue(true);
+
+    // 1. Unverified route (even when bridge_paused=false): shows "Старт" and disables all "Запуск" buttons.
+    const onSimpleStart = vi.fn();
+    const { rerender } = render(
+      <SimpleHomePage
+        route={{ ...BASE_STATE.route, route_ready: false, bridge_paused: false, split_wintun_enabled: false }}
+        apps={apps}
+        autoRouting={false}
+        togglingConnection={false}
+        togglingMode={null}
+        modelCheckResult={null}
+        checkingModels={false}
+        onCheckModels={vi.fn()}
+        onRunAutoRoute={vi.fn()}
+        onSimpleStart={onSimpleStart}
+        onToggleConnection={vi.fn()}
+        onTogglePin={vi.fn()}
+        onScanApps={vi.fn().mockResolvedValue(undefined)}
+        onRefreshState={vi.fn().mockResolvedValue(undefined)}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    const startBtn = screen.getByRole("button", { name: "Старт" });
+    fireEvent.click(startBtn);
+    expect(onSimpleStart).toHaveBeenCalledTimes(1);
+    for (const btn of screen.getAllByRole("button", { name: "Запуск" })) {
+      expect((btn as HTMLButtonElement).disabled).toBe(true);
+    }
+
+    // 2. Verified route with Split-Tunnel TUN OFF: Antigravity skips TUN, Codex MSIX enables TUN automatically.
+    rerender(
+      <SimpleHomePage
+        route={{ ...BASE_STATE.route, route_ready: true, bridge_paused: false, split_wintun_enabled: false }}
+        apps={apps}
+        autoRouting={false}
+        togglingConnection={false}
+        togglingMode={null}
+        modelCheckResult={null}
+        checkingModels={false}
+        onCheckModels={vi.fn()}
+        onRunAutoRoute={vi.fn()}
+        onSimpleStart={onSimpleStart}
+        onToggleConnection={vi.fn()}
+        onTogglePin={vi.fn()}
+        onScanApps={vi.fn().mockResolvedValue(undefined)}
+        onRefreshState={vi.fn().mockResolvedValue(undefined)}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    const readyButtons = screen.getAllByRole("button", { name: "Запуск" });
+    fireEvent.click(readyButtons[0]);
+    await waitFor(() => {
+      expect(mockApi.launchApp).toHaveBeenCalledWith("antigravity");
+    });
+    expect(mockApi.toggleSplitWintun).not.toHaveBeenCalled();
+
+    fireEvent.click(readyButtons[1]);
+    await waitFor(() => {
+      expect(mockApi.toggleSplitWintun).toHaveBeenCalledWith(true);
       expect(mockApi.launchApp).toHaveBeenCalledWith("codex-desktop");
     });
   });

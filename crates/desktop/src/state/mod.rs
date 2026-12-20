@@ -102,6 +102,7 @@ struct RuntimeFlags {
     system_nrpt_enabled: bool,
     winws_active: bool,
     bridge_paused: bool,
+    route_verified: bool,
     latest_update: Option<UpdateStatus>,
 }
 
@@ -672,7 +673,7 @@ impl AppCoordinator {
 
     pub fn is_route_ready(&self) -> bool {
         let flags = self.flags.read().unwrap_or_else(|p| p.into_inner());
-        if flags.bridge_paused || self.bridge.kill_switch_tripped() {
+        if flags.bridge_paused || self.bridge.kill_switch_tripped() || !flags.route_verified {
             return false;
         }
         let Some(active_id) = flags.effective_active_profile_id.as_deref() else {
@@ -1135,6 +1136,7 @@ impl AppCoordinator {
             flags.system_nrpt_enabled = false;
             flags.winws_active = false;
             flags.bridge_paused = true;
+            flags.route_verified = false;
         }
 
         self.bridge.shutdown();
@@ -1175,6 +1177,7 @@ impl AppCoordinator {
             flags.system_nrpt_enabled = false;
             flags.winws_active = false;
             flags.bridge_paused = true;
+            flags.route_verified = false;
         }
 
         self.bridge.shutdown();
