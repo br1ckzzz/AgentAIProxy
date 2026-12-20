@@ -5,8 +5,8 @@ use std::time::Duration;
 use agent_ai_proxy_app_manager::external_proxies::discover_external_proxies;
 use agent_ai_proxy_core::{
     AmneziaWgSummary, DnsServerConfig, DomainRule, DpiStrategy, LogLevel, ProfileKind,
-    ProfileSubscription, ProxyProfile, RoutingConfig, SocksVersion, UiMode, XrayProtocol,
-    XraySummary, ensure_builtin_dns_servers, redact_secrets,
+    ProfileSubscription, ProxyProfile, RoutingConfig, SocksVersion, UiMode, WindowSize,
+    XrayProtocol, XraySummary, ensure_builtin_dns_servers, redact_secrets,
 };
 use agent_ai_proxy_net_engine::amnezia::{
     ImportedAmneziaPayload, ParsedAmneziaWg, parse_amnezia_or_wireguard,
@@ -34,6 +34,10 @@ struct SettingsBundleV1 {
     contains_secrets: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ui_mode: Option<UiMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    simple_window_size: Option<WindowSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extended_window_size: Option<WindowSize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dpi_strategy: Option<DpiStrategy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1299,6 +1303,8 @@ impl AppCoordinator {
             exported_at_ms: unix_millis_u64(),
             contains_secrets: include_secrets,
             ui_mode: Some(cfg.ui_mode),
+            simple_window_size: cfg.simple_window_size,
+            extended_window_size: cfg.extended_window_size,
             dpi_strategy: Some(cfg.dpi_strategy),
             routing: Some(cfg.routing),
             dns_servers: Some(cfg.dns_servers),
@@ -1585,6 +1591,12 @@ impl AppCoordinator {
 
             if let Some(ui_mode) = bundle.ui_mode {
                 cfg.ui_mode = ui_mode;
+            }
+            if let Some(sz) = bundle.simple_window_size {
+                cfg.simple_window_size = Some(sz.clamped());
+            }
+            if let Some(sz) = bundle.extended_window_size {
+                cfg.extended_window_size = Some(sz.clamped());
             }
             if let Some(ref dpi) = bundle.dpi_strategy {
                 cfg.dpi_strategy = dpi.clone();

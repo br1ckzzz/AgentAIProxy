@@ -1597,3 +1597,114 @@ async fn settings_bundle_export_respects_include_secrets_and_roundtrips_import()
     .await
     .expect("test timed out");
 }
+
+#[tokio::test]
+async fn window_size_persists_per_mode_clamps_suppresses_and_roundtrips_bundle() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let coord = std::sync::Arc::new(
+            AppCoordinator::new_for_test(tmp.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+
+        // Defaults for Simple and Extended modes.
+        assert_eq!(
+            coord.window_size_for_mode(agent_ai_proxy_core::UiMode::Simple),
+            agent_ai_proxy_core::WindowSize {
+                width: 800,
+                height: 610
+            }
+        );
+        assert_eq!(
+            coord.window_size_for_mode(agent_ai_proxy_core::UiMode::Extended),
+            agent_ai_proxy_core::WindowSize {
+                width: 980,
+                height: 660
+            }
+        );
+
+        // User resize saves for Simple mode and ignores tiny sizes.
+        coord.on_user_window_resized(500, 400);
+        assert_eq!(
+            coord.window_size_for_mode(agent_ai_proxy_core::UiMode::Simple),
+            agent_ai_proxy_core::WindowSize {
+                width: 800,
+                height: 610
+            }
+        );
+        coord.on_user_window_resized(860, 640);
+        assert_eq!(
+            coord.window_size_for_mode(agent_ai_proxy_core::UiMode::Simple),
+            agent_ai_proxy_core::WindowSize {
+                width: 860,
+                height: 640
+            }
+        );
+
+        // Suppressed programmatic resize is ignored.
+        coord.suppress_window_resize_tracking(Duration::from_secs(5));
+        coord.on_user_window_resized(920, 700);
+        assert_eq!(
+            coord.window_size_for_mode(agent_ai_proxy_core::UiMode::Simple),
+            agent_ai_proxy_core::WindowSize {
+                width: 860,
+                height: 640
+            }
+        );
+
+        // Switch to Extended mode, clear suppression, and save a separate clamped size.
+        coord.suppress_window_resize_tracking(Duration::ZERO);
+        coord
+            .set_ui_mode(agent_ai_proxy_core::UiMode::Extended)
+            .unwrap();
+        coord.on_user_window_resized(5000, 3000);
+        assert_eq!(
+            coord.window_size_for_mode(agent_ai_proxy_core::UiMode::Extended),
+            agent_ai_proxy_core::WindowSize {
+                width: 3840,
+                height: 2160
+            }
+        );
+        // Simple size stays independent.
+        assert_eq!(
+            coord.window_size_for_mode(agent_ai_proxy_core::UiMode::Simple),
+            agent_ai_proxy_core::WindowSize {
+                width: 860,
+                height: 640
+            }
+        );
+
+        // Export and import into a fresh coordinator preserves both window sizes.
+        let bundle_path = tmp.path().join("window-size-bundle.json");
+        coord
+            .export_settings_bundle(false, Some(bundle_path.clone()))
+            .unwrap();
+        coord.shutdown().await;
+
+        let tmp_dst = tempfile::TempDir::new().unwrap();
+        let coord_dst = AppCoordinator::new_for_test(tmp_dst.path().to_path_buf())
+            .await
+            .unwrap();
+        coord_dst
+            .import_settings_bundle(&bundle_path.to_string_lossy())
+            .unwrap();
+        assert_eq!(
+            coord_dst.window_size_for_mode(agent_ai_proxy_core::UiMode::Simple),
+            agent_ai_proxy_core::WindowSize {
+                width: 860,
+                height: 640
+            }
+        );
+        assert_eq!(
+            coord_dst.window_size_for_mode(agent_ai_proxy_core::UiMode::Extended),
+            agent_ai_proxy_core::WindowSize {
+                width: 3840,
+                height: 2160
+            }
+        );
+        coord_dst.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}

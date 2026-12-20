@@ -55,12 +55,13 @@ pub async fn set_ui_mode(
     state: State<'_, Arc<AppCoordinator>>,
     mode: UiMode,
 ) -> CmdResult<UiMode> {
+    state.suppress_window_resize_tracking(std::time::Duration::from_millis(450));
     let saved = state.set_ui_mode(mode).map_err(map_err)?;
-    let (w, h) = match saved {
-        UiMode::Simple => (780.0, 560.0),
-        UiMode::Extended => (960.0, 640.0),
-    };
-    let _ = window.set_size(tauri::LogicalSize::new(w, h));
+    let sz = state.window_size_for_mode(saved);
+    let _ = window.set_size(tauri::LogicalSize::new(
+        f64::from(sz.width),
+        f64::from(sz.height),
+    ));
     Ok(saved)
 }
 

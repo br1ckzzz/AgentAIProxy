@@ -24,6 +24,7 @@ const mockApi = vi.hoisted(() => ({
   setAppLaunchOptions: vi.fn(),
   setBlockUpdaters: vi.fn(),
   setUiMode: vi.fn(),
+  setupApp: vi.fn(),
 }));
 
 vi.mock("../api/tauri", () => mockApi);
@@ -234,7 +235,14 @@ describe("SimpleHomePage mini-bento", () => {
     };
     const onTogglePin = vi.fn();
     const onCheckModels = vi.fn();
+    const onScanApps = vi.fn().mockResolvedValue(undefined);
     mockApi.launchApp.mockResolvedValue(1234);
+    mockApi.setupApp.mockResolvedValue({
+      app_id: "codex-desktop",
+      modified_files: [],
+      modified_shortcuts: [],
+      created_shims: [],
+    });
 
     render(
       <SimpleHomePage
@@ -249,7 +257,7 @@ describe("SimpleHomePage mini-bento", () => {
         onRunAutoRoute={vi.fn()}
         onToggleConnection={vi.fn()}
         onTogglePin={onTogglePin}
-        onScanApps={vi.fn().mockResolvedValue(undefined)}
+        onScanApps={onScanApps}
         onRefreshState={vi.fn().mockResolvedValue(undefined)}
         onNotify={vi.fn()}
       />,
@@ -258,7 +266,9 @@ describe("SimpleHomePage mini-bento", () => {
     expect(screen.getByText("155 мс")).toBeTruthy();
     expect(screen.getByText("171 мс")).toBeTruthy();
     expect(screen.getByText("Настроено")).toBeTruthy();
-    expect(screen.getByText(/Нужно настроить/i)).toBeTruthy();
+    expect(screen.queryByText(/Нужно настроить/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Открыть Antigravity + Codex" })).toBeNull();
+    expect(screen.getByText(/Готово к запуску/i)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("switch", { name: "Закрепить сервер" }));
     expect(onTogglePin).toHaveBeenCalledWith(true);
@@ -266,9 +276,18 @@ describe("SimpleHomePage mini-bento", () => {
     fireEvent.click(screen.getByRole("button", { name: "Проверить ответ" }));
     expect(onCheckModels).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(screen.getByRole("button", { name: "Открыть Antigravity + Codex" }));
+    const launchButtons = screen.getAllByRole("button", { name: "Запуск" });
+    // Already configured app launches directly without setupApp
+    fireEvent.click(launchButtons[0]);
     await waitFor(() => {
       expect(mockApi.launchApp).toHaveBeenCalledWith("antigravity");
+    });
+    expect(mockApi.setupApp).not.toHaveBeenCalled();
+
+    // Unconfigured app auto-runs setupApp before launchApp
+    fireEvent.click(launchButtons[1]);
+    await waitFor(() => {
+      expect(mockApi.setupApp).toHaveBeenCalledWith("codex-desktop");
       expect(mockApi.launchApp).toHaveBeenCalledWith("codex-desktop");
     });
   });

@@ -1954,7 +1954,7 @@ textarea:focus-visible,
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
-  padding: 12px 14px;
+  padding: 12px 14px 16px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1967,6 +1967,7 @@ textarea:focus-visible,
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
   min-width: 0;
+  flex-shrink: 0;
 }
 
 @media (max-width: 620px) {
@@ -2223,8 +2224,9 @@ textarea:focus-visible,
 
 /* Simple Quick Launch Apps Card */
 .simple-apps-card {
-  padding: 12px 13px;
-  gap: 10px;
+  padding: 10px 12px;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .simple-apps-head {
@@ -2281,7 +2283,7 @@ textarea:focus-visible,
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 8px 10px;
+  padding: 7px 10px;
   border-radius: var(--radius-md);
   background: var(--surface-elevated);
   border: 1px solid var(--border);
@@ -2360,6 +2362,7 @@ textarea:focus-visible,
   border: 1px solid var(--border);
   margin-top: auto;
   flex-wrap: wrap;
+  flex-shrink: 0;
 }
 
 .simple-footer-text {

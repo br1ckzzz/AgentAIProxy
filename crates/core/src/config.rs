@@ -171,6 +171,23 @@ pub enum DpiStrategy {
     },
 }
 
+/// Persisted logical window dimensions (in CSS/logical pixels) for a UI mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl WindowSize {
+    /// Clamps window dimensions to safe laptop/desktop bounds (`700..=3840` × `500..=2160`).
+    pub fn clamped(self) -> Self {
+        Self {
+            width: self.width.clamp(700, 3840),
+            height: self.height.clamp(500, 2160),
+        }
+    }
+}
+
 /// UI layout mode (`simple` mini-bento or `extended` compact bento).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -281,6 +298,10 @@ pub struct AppConfig {
     pub theme: ThemeMode,
     #[serde(default)]
     pub ui_mode: UiMode,
+    #[serde(default)]
+    pub simple_window_size: Option<WindowSize>,
+    #[serde(default)]
+    pub extended_window_size: Option<WindowSize>,
     pub check_prereleases: bool,
     pub github_pat_secret_ref: Option<String>,
     pub preferred_bridge_port: Option<u16>,
@@ -312,6 +333,8 @@ impl Default for AppConfig {
             autostart_minimized: true,
             theme: ThemeMode::System,
             ui_mode: UiMode::Simple,
+            simple_window_size: None,
+            extended_window_size: None,
             check_prereleases: false,
             github_pat_secret_ref: None,
             preferred_bridge_port: None,

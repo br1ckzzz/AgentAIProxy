@@ -3,9 +3,9 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use agent_ai_proxy_app_manager::antigravity::{
     AntigravityProcessStatus, list_antigravity_process_status,
@@ -16,7 +16,7 @@ use agent_ai_proxy_app_manager::windows_pac;
 use agent_ai_proxy_core::{
     AiService, AntigravityAccount, AppConfig, AppPaths, AutostartBypassMode, ConfigStore,
     DpiStrategy, LogLevel, LogRingBuffer, ProfileKind, RoutingConfig, SecretStore, SidecarKind,
-    ThemeMode, UiMode, redact_secrets,
+    ThemeMode, UiMode, WindowSize, redact_secrets,
 };
 use agent_ai_proxy_dns_engine::{DomainDnsRouter, windows_dns};
 use agent_ai_proxy_elevated_helper::{ElevatedClient, HelperError, HelperRequest, HelperResponse};
@@ -133,6 +133,9 @@ pub struct AppCoordinator {
     app_handle: RwLock<Option<AppHandle>>,
     flags: RwLock<RuntimeFlags>,
     log_forward_stop: watch::Sender<bool>,
+    resize_suppress_until: Mutex<Option<Instant>>,
+    resize_save_seq: AtomicU64,
+    resize_dirty: AtomicBool,
     is_test: bool,
 }
 
@@ -281,6 +284,9 @@ impl AppCoordinator {
                 ..RuntimeFlags::default()
             }),
             log_forward_stop,
+            resize_suppress_until: Mutex::new(None),
+            resize_save_seq: AtomicU64::new(0),
+            resize_dirty: AtomicBool::new(false),
             is_test,
         };
 
@@ -851,6 +857,106 @@ impl AppCoordinator {
         };
         self.persist_config(&updated)?;
         Ok(mode)
+    }
+
+    /// Returns the currently active UI mode (`Simple` or `Extended`).
+    pub fn current_ui_mode(&self) -> UiMode {
+        self.config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .ui_mode
+    }
+
+    /// Returns the persisted logical window size for `mode` (clamped), or the mode default.
+    pub fn window_size_for_mode(&self, mode: UiMode) -> WindowSize {
+        let cfg = self.config.read().unwrap_or_else(|p| p.into_inner());
+        let saved = match mode {
+            UiMode::Simple => cfg.simple_window_size,
+            UiMode::Extended => cfg.extended_window_size,
+        };
+        match saved {
+            Some(sz) => sz.clamped(),
+            None => match mode {
+                UiMode::Simple => WindowSize {
+                    width: 800,
+                    height: 610,
+                },
+                UiMode::Extended => WindowSize {
+                    width: 980,
+                    height: 660,
+                },
+            },
+        }
+    }
+
+    /// Temporarily ignores `Resized` events triggered by programmatic `window.set_size`.
+    pub fn suppress_window_resize_tracking(&self, duration: Duration) {
+        let mut guard = self
+            .resize_suppress_until
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = Some(Instant::now() + duration);
+    }
+
+    /// Records a user-initiated window resize for the current UI mode and debounces persistence.
+    pub fn on_user_window_resized(self: &Arc<Self>, width: u32, height: u32) {
+        if width < 700 || height < 500 {
+            return;
+        }
+        {
+            let guard = self
+                .resize_suppress_until
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(until) = *guard
+                && Instant::now() < until
+            {
+                return;
+            }
+        }
+        let clamped = WindowSize { width, height }.clamped();
+        let (changed, updated_cfg) = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            let slot = match cfg.ui_mode {
+                UiMode::Simple => &mut cfg.simple_window_size,
+                UiMode::Extended => &mut cfg.extended_window_size,
+            };
+            if *slot == Some(clamped) {
+                (false, None)
+            } else {
+                *slot = Some(clamped);
+                (true, Some(cfg.clone()))
+            }
+        };
+        if !changed {
+            return;
+        }
+        if self.is_test {
+            if let Some(cfg) = updated_cfg {
+                let _ = self.persist_config(&cfg);
+            }
+            return;
+        }
+        self.resize_dirty.store(true, Ordering::SeqCst);
+        let seq = self.resize_save_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let coord = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if coord.resize_save_seq.load(Ordering::SeqCst) == seq
+                && coord.resize_dirty.swap(false, Ordering::SeqCst)
+            {
+                let cfg = coord.snapshot_config();
+                let _ = coord.persist_config(&cfg);
+            }
+        });
+    }
+
+    /// Flushes any pending debounced window resize immediately (e.g. before hiding on close).
+    pub fn flush_window_size_if_needed(&self) {
+        if self.resize_dirty.swap(false, Ordering::SeqCst) {
+            let cfg = self.snapshot_config();
+            let _ = self.persist_config(&cfg);
+        }
     }
 
     pub fn set_autostart_settings(

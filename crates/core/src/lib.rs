@@ -52,8 +52,8 @@ pub use config::{
     AmneziaWgSummary, AntigravityAccount, AntigravityModelQuota, AntigravityQuotaGroup,
     AntigravityQuotaSnapshot, AppConfig, AutostartBypassMode, CONFIG_FILE_NAME, CONFIG_VERSION,
     ConfigStore, DnsProtocol, DnsRoutingScope, DnsServerConfig, DpiStrategy, ProfileKind,
-    ProfileSubscription, ProxyProfile, SocksVersion, ThemeMode, UiMode, XrayProtocol, XraySummary,
-    default_public_proxy_sources, ensure_builtin_dns_servers,
+    ProfileSubscription, ProxyProfile, SocksVersion, ThemeMode, UiMode, WindowSize, XrayProtocol,
+    XraySummary, default_public_proxy_sources, ensure_builtin_dns_servers,
 };
 pub use dpapi::SecretStore;
 pub use job_object::KillOnDropJob;

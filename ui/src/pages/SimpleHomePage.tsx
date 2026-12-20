@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { launchApp, recoverInternet } from "../api/tauri";
+import { launchApp, recoverInternet, setupApp } from "../api/tauri";
 import { ModelResponseCard } from "../components/ModelResponseCard";
 import type {
   AppEntry,
@@ -71,7 +71,6 @@ export function SimpleHomePage({
   onNotify,
 }: SimpleHomePageProps) {
   const [launchingId, setLaunchingId] = useState<string | null>(null);
-  const [launchingPair, setLaunchingPair] = useState(false);
   const [recoveryPreview, setRecoveryPreview] = useState<RecoveryReport | null>(null);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
 
@@ -119,9 +118,6 @@ export function SimpleHomePage({
       return a.display_name.localeCompare(b.display_name);
     });
 
-  const antigravityApp = installedApps.find((a) => a.family === "antigravity" && !a.is_cli) ?? null;
-  const codexApp = installedApps.find((a) => a.family === "codex" && !a.is_cli) ?? null;
-
   const handleLaunchSingle = async (app: AppEntry) => {
     if (!routeReady) {
       onNotify(
@@ -134,41 +130,27 @@ export function SimpleHomePage({
     }
     setLaunchingId(app.id);
     try {
+      let autoConfigured = false;
+      if (!app.configured) {
+        try {
+          await setupApp(app.id);
+          autoConfigured = true;
+          void onScanApps();
+        } catch {
+          // Proceed with direct proxy launch even if persistent setup is unsupported.
+        }
+      }
       const pid = await launchApp(app.id);
-      onNotify("success", `Запущено «${app.display_name}» через мост (PID ${pid}).`);
+      onNotify(
+        "success",
+        autoConfigured
+          ? `«${app.display_name}» автоматически настроено и запущено через мост (PID ${pid}).`
+          : `Запущено «${app.display_name}» через мост (PID ${pid}).`,
+      );
     } catch (err) {
       onNotify("error", `Не удалось запустить «${app.display_name}»: ${String(err)}`);
     } finally {
       setLaunchingId(null);
-    }
-  };
-
-  const handleLaunchPair = async () => {
-    const targets = [antigravityApp, codexApp].filter((a): a is AppEntry => a !== null);
-    if (targets.length === 0) {
-      onNotify("info", "Antigravity и ChatGPT / Codex не найдены на этом ПК.");
-      return;
-    }
-    if (!routeReady) {
-      onNotify("warn", "Сначала подключите рабочий маршрут или нажмите «Автоподбор».");
-      return;
-    }
-    setLaunchingPair(true);
-    try {
-      const launched: string[] = [];
-      for (const app of targets) {
-        try {
-          await launchApp(app.id);
-          launched.push(app.display_name);
-        } catch (err) {
-          onNotify("error", `Ошибка запуска «${app.display_name}»: ${String(err)}`);
-        }
-      }
-      if (launched.length > 0) {
-        onNotify("success", `Запущено одновременно: ${launched.join(" и ")}.`);
-      }
-    } finally {
-      setLaunchingPair(false);
     }
   };
 
@@ -317,18 +299,7 @@ export function SimpleHomePage({
         <div className="simple-apps-head">
           <div className="simple-apps-title-group">
             <h2 className="simple-apps-title">Быстрый запуск программ</h2>
-            <span className="simple-apps-hint">Можно открывать вместе</span>
           </div>
-          {(antigravityApp || codexApp) && (
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={launchingPair || launchingId !== null || !routeReady}
-              onClick={() => void handleLaunchPair()}
-            >
-              {launchingPair ? "Запуск…" : "Открыть Antigravity + Codex"}
-            </button>
-          )}
         </div>
 
         {installedApps.length === 0 ? (
@@ -352,19 +323,19 @@ export function SimpleHomePage({
                   <span className="simple-app-name" title={app.display_name}>
                     {app.display_name}
                   </span>
-                  <span className={`simple-app-status${app.configured ? " ok" : " warn"}`}>
-                    {app.configured ? "Настроено" : "Нужно настроить"}
+                  <span className={`simple-app-status${app.configured ? " ok" : ""}`}>
+                    {app.configured ? "Настроено" : "Готово к запуску"}
                     {app.is_msix ? " · MSIX" : app.is_cli ? " · CLI" : ""}
                   </span>
                 </div>
                 <button
                   type="button"
                   className={`btn btn-sm ${app.configured ? "btn-success" : ""}`}
-                  disabled={launchingId !== null || launchingPair || !routeReady}
+                  disabled={launchingId !== null || !routeReady}
                   title={!routeReady ? "Сначала включите маршрут" : `Запустить ${app.display_name}`}
                   onClick={() => void handleLaunchSingle(app)}
                 >
-                  {launchingId === app.id ? "…" : "Запуск"}
+                  {launchingId === app.id ? "Запуск…" : "Запуск"}
                 </button>
               </div>
             ))}
