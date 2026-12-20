@@ -4,10 +4,10 @@ use std::sync::atomic::Ordering;
 use agent_ai_proxy_app_manager::antigravity::{
     AntigravityTokenSecret, CapturedAntigravityAccount, ClassicCredentialPayload,
     ClientSwitchStatus, SwitchTarget, default_antigravity_tools_accounts_dir,
-    default_ide_state_db_path, discover_all_local_accounts, fetch_antigravity_quota,
-    hot_switch_classic, import_accounts_from_path, is_token_expiring_soon, merge_quota_snapshots,
-    read_classic_credential, read_ide_account_from_db, refresh_google_access_token,
-    switch_ide_account,
+    default_ide_state_db_path, default_ide_state_db_paths, discover_all_local_accounts,
+    fetch_antigravity_quota, hot_switch_classic, import_accounts_from_path, is_token_expiring_soon,
+    merge_quota_snapshots, read_classic_credential, read_ide_account_from_db,
+    read_live_antigravity_login_email, refresh_google_access_token, switch_ide_account,
 };
 use agent_ai_proxy_core::{AntigravityAccount, AntigravityQuotaSnapshot, LogLevel, redact_secrets};
 
@@ -162,13 +162,17 @@ impl AppCoordinator {
         if self.is_test {
             return;
         }
-        let Ok(live_pairs) = tokio::task::spawn_blocking(discover_all_local_accounts).await else {
+        let Ok((live_pairs, live_email)) = tokio::task::spawn_blocking(|| {
+            (
+                discover_all_local_accounts(),
+                read_live_antigravity_login_email(),
+            )
+        })
+        .await
+        else {
             return;
         };
 
-        if live_pairs.is_empty() {
-            return;
-        }
         let stored = self.snapshot_config().antigravity_accounts;
         for live in live_pairs {
             let Some(existing) = stored
@@ -222,13 +226,14 @@ impl AppCoordinator {
                 (Some(pq), Some(nq)) => {
                     nq.error.is_none()
                         && (pq.error.is_some()
+                            || pq.token_expired
                             || nq.fetched_at_ms > pq.fetched_at_ms
                             || (pq.groups.is_empty() && !nq.groups.is_empty())
                             || (pq.tier.is_none() && nq.tier.is_some()))
                 }
                 _ => false,
             };
-            if synced_quota_is_better || live_exp > prev_exp || existing_has_stale_auth_err {
+            if synced_quota_is_better || live_exp > prev_exp {
                 let updated_cfg = {
                     let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
                     if let Some(acc) = cfg
@@ -253,11 +258,19 @@ impl AppCoordinator {
                                 acc.expiry_iso = Some(exp.clone());
                             }
                         }
-                        if synced_quota_is_better && let Some(nq) = live.quota {
-                            acc.quota = Some(merge_quota_snapshots(acc.quota.as_ref(), nq));
+                        if synced_quota_is_better && let Some(mut nq) = live.quota {
+                            nq.token_expired = false;
+                            let mut merged = merge_quota_snapshots(acc.quota.as_ref(), nq);
+                            merged.token_expired = false;
+                            acc.quota = Some(merged);
                             acc.source = live.source;
-                        } else if existing_has_stale_auth_err && let Some(ref mut q) = acc.quota {
-                            q.error = None;
+                        } else if live_exp > prev_exp
+                            && let Some(ref mut q) = acc.quota
+                        {
+                            q.token_expired = false;
+                            if existing_has_stale_auth_err {
+                                q.error = None;
+                            }
                         }
                         if acc.project_id.is_none() {
                             acc.project_id = live.project_id;
@@ -269,6 +282,29 @@ impl AppCoordinator {
                     cfg.clone()
                 };
                 let _ = self.persist_config(&updated_cfg);
+            }
+        }
+
+        if let Some(email) = live_email {
+            let changed_cfg = {
+                let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+                let matched_id = cfg
+                    .antigravity_accounts
+                    .iter()
+                    .find(|a| a.email.eq_ignore_ascii_case(&email))
+                    .map(|a| a.id.clone());
+                if let Some(id) = matched_id
+                    && cfg.active_antigravity_account_id.as_deref() != Some(id.as_str())
+                {
+                    cfg.active_antigravity_account_id = Some(id);
+                    Some(cfg.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(updated_cfg) = changed_cfg {
+                let _ = self.persist_config(&updated_cfg);
+                self.emit_route_state();
             }
         }
     }
@@ -376,11 +412,12 @@ impl AppCoordinator {
                 });
             }
 
-            if try_ide
-                && let Some(db_path) = default_ide_state_db_path()
-                && let Some(ide_acc) = read_ide_account_from_db(&db_path)?
-            {
-                return Ok(ide_acc);
+            if try_ide {
+                for db_path in default_ide_state_db_paths() {
+                    if let Ok(Some(ide_acc)) = read_ide_account_from_db(&db_path) {
+                        return Ok(ide_acc);
+                    }
+                }
             }
 
             Err(DesktopError::NotFound(
@@ -692,26 +729,31 @@ impl AppCoordinator {
             }
 
             match quota_res {
-                Ok((proj, snap)) => {
-                    let merged = merge_quota_snapshots(acc.quota.as_ref(), snap);
+                Ok((proj, mut snap)) => {
+                    snap.token_expired = false;
+                    snap.error = None;
+                    let mut merged = merge_quota_snapshots(acc.quota.as_ref(), snap);
+                    merged.token_expired = false;
+                    merged.error = None;
                     updates.push((acc.id, proj.or(acc.project_id), merged));
                 }
                 Err(err) => {
                     let mut snap = acc.quota.unwrap_or_default();
                     let raw_msg = redact_secrets(&err.to_string());
                     if raw_msg.contains("HTTP 401") {
-                        // Offline/inactive access tokens expire after 1h and cannot be refreshed
-                        // without the originating OAuth client secret; preserve cached tier/models silently.
-                        snap.error = None;
+                        snap.token_expired = true;
+                        snap.error =
+                            Some("Квоты из кэша — 1-часовой токен доступа истёк".to_string());
                         self.logger.push(
-                            LogLevel::Info,
+                            LogLevel::Warn,
                             "Antigravity",
                             format!(
-                                "Skipped subscription/models refresh for `{}` (token inactive/expired: 401)",
+                                "Quota refresh returned HTTP 401 for `{}`: preserving cached tier/models with token_expired=true",
                                 acc.email
                             ),
                         );
                     } else {
+                        snap.token_expired = false;
                         snap.error = Some(raw_msg);
                     }
                     updates.push((acc.id, acc.project_id, snap));

@@ -16,7 +16,7 @@ use agent_ai_proxy_app_manager::windows_pac;
 use agent_ai_proxy_core::{
     AiService, AntigravityAccount, AppConfig, AppPaths, AutostartBypassMode, ConfigStore,
     DpiStrategy, LogLevel, LogRingBuffer, ProfileKind, RoutingConfig, SecretStore, SidecarKind,
-    ThemeMode, redact_secrets,
+    ThemeMode, UiMode, redact_secrets,
 };
 use agent_ai_proxy_dns_engine::{DomainDnsRouter, windows_dns};
 use agent_ai_proxy_elevated_helper::{ElevatedClient, HelperError, HelperRequest, HelperResponse};
@@ -763,6 +763,7 @@ impl AppCoordinator {
         AppStateSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
             theme: cfg.theme,
+            ui_mode: cfg.ui_mode,
             check_prereleases: cfg.check_prereleases,
             github_pat_configured: cfg.github_pat_secret_ref.is_some(),
             route,
@@ -840,6 +841,16 @@ impl AppCoordinator {
         };
         self.persist_config(&updated)?;
         Ok(theme)
+    }
+
+    pub fn set_ui_mode(&self, mode: UiMode) -> Result<UiMode> {
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.ui_mode = mode;
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        Ok(mode)
     }
 
     pub fn set_autostart_settings(

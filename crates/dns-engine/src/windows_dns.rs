@@ -268,10 +268,150 @@ pub(crate) fn build_remove_owned_nrpt_script() -> String {
     )
 }
 
+/// Health evaluation of Windows NRPT effective Fake-IP routing (`198.18.0.0/15`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NrptHealthEvaluation {
+    pub rules_present: bool,
+    pub effective: bool,
+    pub test_domain: String,
+    pub resolved_ips: Vec<String>,
+    pub summary_ru: String,
+    pub technical_detail: String,
+}
+
+/// Returns `true` if `ip` parses as an IPv4 address inside the Fake-IP range `198.18.0.0/15`.
+pub fn is_fake_ip_v4(ip: &str) -> bool {
+    ip.trim()
+        .parse::<Ipv4Addr>()
+        .is_ok_and(|v4| matches!(v4.octets(), [198, 18 | 19, _, _]))
+}
+
+/// Resolves `domain` through the system OS resolver (with a 3-second timeout).
+pub async fn resolve_system_ips(domain: &str) -> Vec<String> {
+    let target = domain.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let res = timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((target, 443)),
+    )
+    .await;
+    let Ok(Ok(addrs)) = res else {
+        return Vec::new();
+    };
+    let mut ips = Vec::new();
+    for addr in addrs {
+        let ip_str = addr.ip().to_string();
+        if !ips.contains(&ip_str) {
+            ips.push(ip_str);
+        }
+    }
+    ips
+}
+
+/// Evaluates whether Windows NRPT rules are actively redirecting `test_domain` into Fake-IP.
+pub fn evaluate_nrpt_health(
+    rules_present: bool,
+    test_domain: &str,
+    resolved_ips: &[String],
+) -> NrptHealthEvaluation {
+    evaluate_nrpt_health_with_policies(rules_present, 0, test_domain, resolved_ips)
+}
+
+/// Evaluates Windows NRPT health including any third-party policy rules found under
+/// `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig`.
+pub fn evaluate_nrpt_health_with_policies(
+    rules_present: bool,
+    policy_rules_count: usize,
+    test_domain: &str,
+    resolved_ips: &[String],
+) -> NrptHealthEvaluation {
+    let ips_joined = if resolved_ips.is_empty() {
+        "none".to_string()
+    } else {
+        resolved_ips.join(", ")
+    };
+    let policy_note_ru = if policy_rules_count > 0 {
+        format!(
+            " Обнаружено сторонних правил NRPT в групповых политиках (Policies\\...\\DnsPolicyConfig): {policy_rules_count} — они могут перекрывать DNS/Split-TUN."
+        )
+    } else {
+        String::new()
+    };
+    let policy_detail = if policy_rules_count > 0 {
+        format!(", policy_rules_count={policy_rules_count}")
+    } else {
+        String::new()
+    };
+
+    if !rules_present {
+        let base_summary = if policy_rules_count > 0 {
+            "Правила AgentAIProxy NRPT не установлены.".to_string()
+        } else {
+            "Правила Windows NRPT не установлены (нормально, если Split-TUN выключен).".to_string()
+        };
+        return NrptHealthEvaluation {
+            rules_present: false,
+            effective: false,
+            test_domain: test_domain.to_string(),
+            resolved_ips: resolved_ips.to_vec(),
+            summary_ru: format!("{base_summary}{policy_note_ru}"),
+            technical_detail: format!(
+                "rules_present=false, test_domain={test_domain}, resolved_ips=[{ips_joined}]{policy_detail}"
+            ),
+        };
+    }
+
+    let has_fake_ip = resolved_ips.iter().any(|ip| is_fake_ip_v4(ip));
+    if has_fake_ip {
+        return NrptHealthEvaluation {
+            rules_present: true,
+            effective: true,
+            test_domain: test_domain.to_string(),
+            resolved_ips: resolved_ips.to_vec(),
+            summary_ru: format!(
+                "Windows NRPT работает: {test_domain} направляется в Split-TUN (198.18.0.0/15).{policy_note_ru}"
+            ),
+            technical_detail: format!(
+                "rules_present=true, effective=true, test_domain={test_domain}, resolved_ips=[{ips_joined}]{policy_detail}"
+            ),
+        };
+    }
+
+    let summary_ru = if resolved_ips.is_empty() {
+        format!(
+            "Правила NRPT записаны, но системный DNS не вернул адрес для {test_domain}. Возможен конфликт Windows 11 26H2 Dnscache / DoH или стороннего локального DNS (например, AdGuard). Рекомендуется проверить, не занят ли 127.0.0.1:53, и временно использовать PAC / Proxy ENV / расширение браузера.{policy_note_ru}"
+        )
+    } else {
+        format!(
+            "Правила NRPT записаны в реестр, но система вернула реальные IP вместо 198.18.0.0/15 ({}). На Windows 11 26H2 это часто связано с игнорированием NRPT службой Dnscache, активным DoH или сторонним локальным DNS (например, AdGuard / ag_dns.exe). Рекомендуется отключить конфликтующий DoH/локальный DNS или полагаться на PAC / Proxy ENV / расширение браузера.{policy_note_ru}",
+            resolved_ips.join(", ")
+        )
+    };
+
+    NrptHealthEvaluation {
+        rules_present: true,
+        effective: false,
+        test_domain: test_domain.to_string(),
+        resolved_ips: resolved_ips.to_vec(),
+        summary_ru,
+        technical_detail: format!(
+            "rules_present=true, effective=false, test_domain={test_domain}, resolved_ips=[{ips_joined}]{policy_detail}"
+        ),
+    }
+}
+
 /// Checks (read-only, no Administrator privileges required) whether any `AgentAIProxy`-owned
 /// NRPT rules exist in Windows `DnsPolicyConfig`.
 pub fn has_owned_nrpt_rules() -> Result<bool> {
     crate::nrpt_native::has_owned_nrpt_rules()
+}
+
+/// Counts (read-only, no Administrator privileges required) NRPT rule subkeys under
+/// `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig`.
+pub fn count_policy_nrpt_rules() -> usize {
+    crate::nrpt_native::count_policy_nrpt_rules()
 }
 
 /// Instantly removes `AgentAIProxy`-owned NRPT rules directly via Win32 Registry APIs
@@ -683,6 +823,72 @@ mod tests {
 
         assert!(
             build_manual_adapter_dns_batch_script(&[], &[Ipv4Addr::new(1, 1, 1, 1)], &[]).is_err()
+        );
+    }
+
+    #[test]
+    fn is_fake_ip_v4_checks_198_18_slash_15_range() {
+        assert!(super::is_fake_ip_v4("198.18.0.1"));
+        assert!(super::is_fake_ip_v4("198.18.42.100"));
+        assert!(super::is_fake_ip_v4("198.19.255.254"));
+        assert!(!super::is_fake_ip_v4("198.17.255.254"));
+        assert!(!super::is_fake_ip_v4("198.20.0.1"));
+        assert!(!super::is_fake_ip_v4("104.18.32.7"));
+        assert!(!super::is_fake_ip_v4("2001:db8::1"));
+        assert!(!super::is_fake_ip_v4("not-an-ip"));
+    }
+
+    #[test]
+    fn evaluate_nrpt_health_distinguishes_absent_effective_and_bypassed_rules() {
+        let absent = super::evaluate_nrpt_health(false, "api.openai.com", &["104.18.32.7".into()]);
+        assert!(!absent.rules_present);
+        assert!(!absent.effective);
+
+        let effective =
+            super::evaluate_nrpt_health(true, "api.openai.com", &["198.18.0.42".into()]);
+        assert!(effective.rules_present);
+        assert!(effective.effective);
+        assert!(effective.summary_ru.contains("198.18.0.0/15"));
+
+        let bypassed = super::evaluate_nrpt_health(true, "api.openai.com", &["104.18.32.7".into()]);
+        assert!(bypassed.rules_present);
+        assert!(!bypassed.effective);
+        assert!(bypassed.summary_ru.contains("26H2"));
+        assert!(bypassed.summary_ru.contains("AdGuard"));
+
+        let empty = super::evaluate_nrpt_health(true, "api.openai.com", &[]);
+        assert!(empty.rules_present);
+        assert!(!empty.effective);
+        assert!(empty.summary_ru.contains("26H2"));
+
+        let with_policies = super::evaluate_nrpt_health_with_policies(
+            true,
+            3,
+            "api.openai.com",
+            &["104.18.32.7".into()],
+        );
+        assert!(with_policies.rules_present);
+        assert!(!with_policies.effective);
+        assert!(with_policies.summary_ru.contains("3"));
+        assert!(with_policies.summary_ru.contains("DnsPolicyConfig"));
+        assert!(
+            with_policies
+                .technical_detail
+                .contains("policy_rules_count=3")
+        );
+
+        let absent_with_policies = super::evaluate_nrpt_health_with_policies(
+            false,
+            2,
+            "api.openai.com",
+            &["104.18.32.7".into()],
+        );
+        assert!(!absent_with_policies.rules_present);
+        assert!(absent_with_policies.summary_ru.contains("2"));
+        assert!(
+            absent_with_policies
+                .technical_detail
+                .contains("policy_rules_count=2")
         );
     }
 }

@@ -523,6 +523,167 @@ async function applyProxyStateInner(expectedVersion, syncFullMode = false) {
   return nextState;
 }
 
+/* ============================================================================
+ * Standalone geo-unlock manager (works independently of AgentAIProxy bridge).
+ * Registers MAIN-world `unlock-hook.js` per enabled site via chrome.scripting.
+ * ========================================================================== */
+
+const DEFAULT_UNLOCK_SETTINGS = {
+  flow: true,
+  flowmusic: true,
+  aistudio: true
+};
+
+const UNLOCK_SITES = {
+  flow: {
+    id: "aap-unlock-flow",
+    matches: ["https://flow.google.com/*"]
+  },
+  flowmusic: {
+    id: "aap-unlock-flowmusic",
+    matches: ["https://flowmusic.app/*", "https://www.flowmusic.app/*"]
+  },
+  aistudio: {
+    id: "aap-unlock-aistudio",
+    matches: ["https://aistudio.google.com/*"]
+  }
+};
+
+function normalizeUnlockSettings(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  return {
+    flow: typeof src.flow === "boolean" ? src.flow : DEFAULT_UNLOCK_SETTINGS.flow,
+    flowmusic: typeof src.flowmusic === "boolean" ? src.flowmusic : DEFAULT_UNLOCK_SETTINGS.flowmusic,
+    aistudio: typeof src.aistudio === "boolean" ? src.aistudio : DEFAULT_UNLOCK_SETTINGS.aistudio
+  };
+}
+
+function unlockMatchesEqual(actual, expected) {
+  if (!Array.isArray(actual) || actual.length !== expected.length) {
+    return false;
+  }
+  const a = [...actual].sort();
+  const b = [...expected].sort();
+  return a.every((v, i) => v === b[i]);
+}
+
+function buildUnlockRegistration(siteKey) {
+  const cfg = UNLOCK_SITES[siteKey];
+  return {
+    id: cfg.id,
+    matches: cfg.matches,
+    js: ["unlock-hook.js"],
+    runAt: "document_start",
+    world: "MAIN",
+    persistAcrossSessions: true
+  };
+}
+
+let unlockQueue = Promise.resolve();
+
+function enqueueUnlockTask(fn) {
+  const run = unlockQueue.then(fn);
+  unlockQueue = run.catch(() => {});
+  return run;
+}
+
+async function applyUnlockSettingsInner(settings, forceRefresh = false) {
+  if (!chrome.scripting || typeof chrome.scripting.getRegisteredContentScripts !== "function") {
+    return {
+      ok: false,
+      unlockSettings: settings,
+      error: "API chrome.scripting недоступно в этом браузере"
+    };
+  }
+
+  const allIds = Object.values(UNLOCK_SITES).map((s) => s.id);
+  let existing = [];
+  try {
+    existing = await chrome.scripting.getRegisteredContentScripts({ ids: allIds });
+  } catch (err) {
+    return {
+      ok: false,
+      unlockSettings: settings,
+      error: err && err.message ? err.message : String(err)
+    };
+  }
+
+  const existingById = new Map(existing.map((item) => [item.id, item]));
+  const toUnregister = [];
+  const toRegister = [];
+  const toUpdate = [];
+
+  for (const [siteKey, cfg] of Object.entries(UNLOCK_SITES)) {
+    const want = Boolean(settings[siteKey]);
+    const current = existingById.get(cfg.id);
+
+    if (!want) {
+      if (current) {
+        toUnregister.push(cfg.id);
+      }
+      continue;
+    }
+
+    const descriptor = buildUnlockRegistration(siteKey);
+    if (!current) {
+      toRegister.push(descriptor);
+    } else if (forceRefresh || !unlockMatchesEqual(current.matches, cfg.matches)) {
+      toUpdate.push(descriptor);
+    }
+  }
+
+  try {
+    if (toUnregister.length > 0) {
+      await chrome.scripting.unregisterContentScripts({ ids: toUnregister });
+    }
+    if (toUpdate.length > 0) {
+      try {
+        await chrome.scripting.updateContentScripts(toUpdate);
+      } catch (_updateErr) {
+        await chrome.scripting.unregisterContentScripts({
+          ids: toUpdate.map((d) => d.id)
+        });
+        await chrome.scripting.registerContentScripts(toUpdate);
+      }
+    }
+    if (toRegister.length > 0) {
+      await chrome.scripting.registerContentScripts(toRegister);
+    }
+    await chrome.storage.local.set({
+      unlockSettings: settings,
+      unlockError: null
+    });
+    return { ok: true, unlockSettings: settings, error: null };
+  } catch (err) {
+    const message = err && err.message ? err.message : String(err);
+    await chrome.storage.local.set({
+      unlockSettings: settings,
+      unlockError: message
+    });
+    return { ok: false, unlockSettings: settings, error: message };
+  }
+}
+
+function reconcileUnlockScripts(forceRefresh = false) {
+  return enqueueUnlockTask(async () => {
+    const stored = await chrome.storage.local.get({ unlockSettings: DEFAULT_UNLOCK_SETTINGS });
+    const settings = normalizeUnlockSettings(stored.unlockSettings);
+    return applyUnlockSettingsInner(settings, forceRefresh);
+  });
+}
+
+function setUnlockSite(siteKey, enabled) {
+  if (!Object.prototype.hasOwnProperty.call(UNLOCK_SITES, siteKey)) {
+    return Promise.resolve({ ok: false, error: `Неизвестный сервис: ${siteKey}` });
+  }
+  return enqueueUnlockTask(async () => {
+    const stored = await chrome.storage.local.get({ unlockSettings: DEFAULT_UNLOCK_SETTINGS });
+    const settings = normalizeUnlockSettings(stored.unlockSettings);
+    settings[siteKey] = typeof enabled === "boolean" ? enabled : !settings[siteKey];
+    return applyUnlockSettingsInner(settings, false);
+  });
+}
+
 function ensureHealthAlarm() {
   chrome.alarms.get("agent-ai-proxy-health", (alarm) => {
     if (!alarm) {
@@ -531,17 +692,20 @@ function ensureHealthAlarm() {
   });
 }
 
-chrome.runtime.onInstalled.addListener(() => {
+chrome.runtime.onInstalled.addListener((details) => {
   ensureHealthAlarm();
   void applyProxyState();
+  void reconcileUnlockScripts(Boolean(details && details.reason === "update"));
 });
 
 chrome.runtime.onStartup.addListener(() => {
   ensureHealthAlarm();
   void applyProxyState();
+  void reconcileUnlockScripts(false);
 });
 
 ensureHealthAlarm();
+void reconcileUnlockScripts(false);
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "agent-ai-proxy-health") {
@@ -580,6 +744,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       await chrome.storage.local.set({ enabled: true, fullProxyMode });
     }, true)
       .then((state) => sendResponse({ ok: true, state }))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+  if (msg && msg.type === "getUnlockState") {
+    chrome.storage.local
+      .get({ unlockSettings: DEFAULT_UNLOCK_SETTINGS, unlockError: null })
+      .then((stored) =>
+        sendResponse({
+          ok: true,
+          unlockSettings: normalizeUnlockSettings(stored.unlockSettings),
+          unlockError: stored.unlockError || null
+        })
+      )
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+  if (msg && msg.type === "setUnlockSite") {
+    setUnlockSite(msg.site, msg.enabled)
+      .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;
   }

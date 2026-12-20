@@ -753,3 +753,55 @@ async fn stalled_fin_wait2_flow_is_evicted_after_timeout_and_resets_active_flows
     .await
     .expect("stalled_fin_wait2_flow_is_evicted_after_timeout_and_resets_active_flows timed out");
 }
+
+#[test]
+fn address_conflict_detection_and_show_addresses_parser_work_in_en_and_ru() {
+    use agent_ai_proxy_wintun_engine::router::{
+        is_address_already_exists_error, netsh_show_addresses_command, show_addresses_contains_ip,
+    };
+
+    assert!(is_address_already_exists_error(
+        "netsh interface ipv4 set address failed: The object already exists."
+    ));
+    assert!(is_address_already_exists_error(
+        "netsh failed (exit code: 1): Этот объект уже существует."
+    ));
+    assert!(is_address_already_exists_error(
+        "ошибка: ЭТОТ ОБЪЕКТ УЖЕ СУЩЕСТВУЕТ"
+    ));
+    assert!(!is_address_already_exists_error(
+        "The filename, directory name, or volume label syntax is incorrect."
+    ));
+
+    let show_args = netsh_show_addresses_command(WINTUN_ADAPTER_NAME);
+    assert_eq!(
+        show_args,
+        vec![
+            "interface",
+            "ipv4",
+            "show",
+            "addresses",
+            "name=AgentAIProxy TUN"
+        ]
+    );
+
+    let en_out = r#"
+Configuration for interface "AgentAIProxy TUN"
+    DHCP enabled:                         No
+    IP Address:                           198.18.0.1
+    Subnet Prefix:                        198.18.0.0/15 (mask 255.254.0.0)
+"#;
+    assert!(show_addresses_contains_ip(en_out, "198.18.0.1"));
+
+    let ru_out = r#"
+Настройка интерфейса "AgentAIProxy TUN"
+    DHCP включен:                         Нет
+    IP-адрес:                             198.18.0.1
+    Префикс подсети:                      198.18.0.0/15 (маска 255.254.0.0)
+"#;
+    assert!(show_addresses_contains_ip(ru_out, "198.18.0.1"));
+
+    // Must not falsely match a longer address sharing the same prefix
+    let prefix_only = "    IP Address:                           198.18.0.10\n";
+    assert!(!show_addresses_contains_ip(prefix_only, "198.18.0.1"));
+}

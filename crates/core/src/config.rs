@@ -171,6 +171,15 @@ pub enum DpiStrategy {
     },
 }
 
+/// UI layout mode (`simple` mini-bento or `extended` compact bento).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiMode {
+    #[default]
+    Simple,
+    Extended,
+}
+
 /// UI theme mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -225,6 +234,8 @@ pub struct AntigravityQuotaSnapshot {
     pub groups: Vec<AntigravityQuotaGroup>,
     pub fetched_at_ms: u64,
     pub error: Option<String>,
+    #[serde(default)]
+    pub token_expired: bool,
 }
 
 /// Stored Antigravity account metadata (`config.v1.json`); OAuth tokens live strictly in DPAPI `SecretStore`.
@@ -268,6 +279,8 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub autostart_minimized: bool,
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub ui_mode: UiMode,
     pub check_prereleases: bool,
     pub github_pat_secret_ref: Option<String>,
     pub preferred_bridge_port: Option<u16>,
@@ -298,6 +311,7 @@ impl Default for AppConfig {
             autostart_bypass_mode: AutostartBypassMode::WithoutBypass,
             autostart_minimized: true,
             theme: ThemeMode::System,
+            ui_mode: UiMode::Simple,
             check_prereleases: false,
             github_pat_secret_ref: None,
             preferred_bridge_port: None,

@@ -666,17 +666,48 @@ pub fn hot_switch_classic(
     })
 }
 
-/// Default path to Antigravity IDE's VS Code `state.vscdb`.
-pub fn default_ide_state_db_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA")
-        .filter(|v| !v.is_empty())
-        .map(|v| {
-            PathBuf::from(v)
-                .join("Antigravity IDE")
+/// Candidate paths to Antigravity VS Code `state.vscdb` (both Antigravity IDE and Antigravity).
+pub fn default_ide_state_db_paths() -> Vec<PathBuf> {
+    let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) else {
+        return Vec::new();
+    };
+    let base = PathBuf::from(appdata);
+    ["Antigravity IDE", "Antigravity"]
+        .into_iter()
+        .map(|dir| {
+            base.join(dir)
                 .join("User")
                 .join("globalStorage")
                 .join("state.vscdb")
         })
+        .collect()
+}
+
+/// Default path to Antigravity IDE's VS Code `state.vscdb`.
+/// Returns the first existing path from [`default_ide_state_db_paths`], or the first default path.
+pub fn default_ide_state_db_path() -> Option<PathBuf> {
+    let paths = default_ide_state_db_paths();
+    paths
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .or_else(|| paths.into_iter().next())
+}
+
+/// Reads the live signed-in account email (`agy.onboarding.lastLoginUsername`) from
+/// `%APPDATA%\Antigravity\app_storage.json` if present and containing a non-empty email.
+pub fn read_live_antigravity_login_email() -> Option<String> {
+    let appdata = std::env::var_os("APPDATA").filter(|v| !v.is_empty())?;
+    let path = PathBuf::from(appdata)
+        .join("Antigravity")
+        .join("app_storage.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("agy.onboarding.lastLoginUsername")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.contains('@'))
+        .map(str::to_string)
 }
 
 /// Default path to `~/.antigravity-agent/cloud_accounts.db` used by newer AntigravityManager versions.
@@ -1545,6 +1576,7 @@ fn parse_imported_quota_value(q: &serde_json::Value) -> Option<AntigravityQuotaS
         groups,
         fetched_at_ms: fetched_ms,
         error,
+        token_expired: false,
     })
 }
 
@@ -1733,10 +1765,10 @@ pub fn discover_all_local_accounts() -> Vec<CapturedAntigravityAccount> {
         collected.extend(accs);
     }
 
-    if let Some(ide_db) = default_ide_state_db_path()
-        && let Ok(Some(acc)) = read_ide_account_from_db(&ide_db)
-    {
-        collected.push(acc);
+    for ide_db in default_ide_state_db_paths() {
+        if let Ok(Some(acc)) = read_ide_account_from_db(&ide_db) {
+            collected.push(acc);
+        }
     }
 
     for cred in read_all_classic_credentials() {
@@ -2017,6 +2049,7 @@ pub async fn fetch_quota_with_base(
                 groups,
                 fetched_at_ms: unix_now_ms(),
                 error: None,
+                token_expired: false,
             },
         ));
     }
@@ -2111,6 +2144,7 @@ pub fn merge_quota_snapshots(
     {
         let mut preserved = prev.clone();
         preserved.error = None;
+        preserved.token_expired = false;
         return preserved;
     }
 
@@ -2171,6 +2205,7 @@ pub fn merge_quota_snapshots(
         groups,
         fetched_at_ms: incoming.fetched_at_ms.max(prev.fetched_at_ms),
         error: incoming.error,
+        token_expired: incoming.token_expired,
     }
 }
 

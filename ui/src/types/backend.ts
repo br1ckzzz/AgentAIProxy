@@ -3,6 +3,8 @@
 
 export type ThemeMode = "system" | "dark" | "light";
 
+export type UiMode = "simple" | "extended";
+
 export type AiService = "antigravity" | "gemini" | "codex" | "claude" | "cursor";
 
 export type SidecarKind = "xray" | "wintun" | "wireproxy";
@@ -173,6 +175,7 @@ export interface AutostartSettingsView {
 export interface AppStateSnapshot {
   version: string;
   theme: ThemeMode;
+  ui_mode?: UiMode;
   check_prereleases: boolean;
   github_pat_configured: boolean;
   route: RouteStateSnapshot;
@@ -215,6 +218,7 @@ export interface AntigravityQuotaSnapshot {
   groups?: AntigravityQuotaGroup[];
   fetched_at_ms: number;
   error: string | null;
+  token_expired?: boolean;
 }
 
 export interface AntigravityAccount {
@@ -491,6 +495,41 @@ export interface ExternalProxyScanResult {
   added_count: number;
   updated_count: number;
   profiles: ProxyProfileView[];
+}
+
+export interface ModelServiceCheckItem {
+  service: AiService;
+  label: string;
+  ok: boolean;
+  http_status: number | null;
+  latency_ms: number;
+  geo_blocked: boolean;
+  summary_ru: string;
+  technical_detail: string;
+}
+
+export interface ModelResponseCheckResult {
+  ok: boolean;
+  exit_ip: string | null;
+  exit_country: string | null;
+  checked_at_ms: number;
+  items: ModelServiceCheckItem[];
+}
+
+export interface ImportBundleReport {
+  imported_profiles: number;
+  updated_profiles: number;
+  imported_domains: number;
+  included_secrets: boolean;
+}
+
+export interface NrptHealthStatus {
+  rules_present: boolean;
+  effective: boolean;
+  test_domain: string;
+  resolved_ips: string[];
+  summary_ru: string;
+  technical_detail: string;
 }
 
 export type TabId = "apps" | "connection" | "accounts" | "dns" | "logs" | "diagnostics";

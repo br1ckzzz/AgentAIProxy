@@ -26,7 +26,9 @@ const OWNERSHIP_STATE_SUBKEY: &str = r"Software\AgentAIProxy\State";
 const VAL_AUTO_CONFIG_URL: &str = "AutoConfigURL";
 const VAL_OWNED_PAC_URL: &str = "OwnedPacUrl";
 const VAL_OWNED_PROXY_ENV: &str = "OwnedProxyEnv";
+const VAL_OWNED_NODE_USE_ENV_PROXY: &str = "OwnedNodeUseEnvProxy";
 const OWNED_NO_PROXY: &str = "localhost,127.0.0.1,::1";
+const OWNED_NODE_USE_ENV_PROXY: &str = "1";
 const PROXY_ENV_VARS: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
 
 /// Enables selective PAC in `HKCU\...\Internet Settings\AutoConfigURL` pointing to
@@ -54,7 +56,7 @@ pub fn active_owned_pac() -> Result<Option<String>> {
 }
 
 /// Sets per-user `HKCU\Environment` proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
-/// `NO_PROXY`) and broadcasts `WM_SETTINGCHANGE`.
+/// `NO_PROXY`, and `NODE_USE_ENV_PROXY=1` when not already set by the user) and broadcasts `WM_SETTINGCHANGE`.
 pub fn set_user_proxy_env(port: u16) -> Result<()> {
     set_user_proxy_env_at(USER_ENV_SUBKEY, OWNERSHIP_STATE_SUBKEY, port, true)
 }
@@ -271,6 +273,17 @@ pub fn set_user_proxy_env_at(
         reg_write_sz(env_subkey, var, &proxy_val)?;
     }
     reg_write_sz(env_subkey, "NO_PROXY", OWNED_NO_PROXY)?;
+    let already_owned_node_proxy = reg_read_sz(state_subkey, VAL_OWNED_NODE_USE_ENV_PROXY)?
+        .as_deref()
+        == Some(OWNED_NODE_USE_ENV_PROXY);
+    if reg_read_sz(env_subkey, "NODE_USE_ENV_PROXY")?.is_none() || already_owned_node_proxy {
+        reg_write_sz(env_subkey, "NODE_USE_ENV_PROXY", OWNED_NODE_USE_ENV_PROXY)?;
+        reg_write_sz(
+            state_subkey,
+            VAL_OWNED_NODE_USE_ENV_PROXY,
+            OWNED_NODE_USE_ENV_PROXY,
+        )?;
+    }
     reg_write_sz(state_subkey, VAL_OWNED_PROXY_ENV, &proxy_val)?;
     if notify {
         broadcast_environment_change();
@@ -280,18 +293,28 @@ pub fn set_user_proxy_env_at(
 
 #[doc(hidden)]
 pub fn has_owned_proxy_env_at(env_subkey: &str, state_subkey: &str) -> Result<bool> {
-    let Some(owned_proxy) = reg_read_sz(state_subkey, VAL_OWNED_PROXY_ENV)? else {
+    let owned_proxy = reg_read_sz(state_subkey, VAL_OWNED_PROXY_ENV)?;
+    let owned_node_proxy = reg_read_sz(state_subkey, VAL_OWNED_NODE_USE_ENV_PROXY)?;
+    if owned_proxy.is_none() && owned_node_proxy.is_none() {
         return Ok(false);
-    };
-    for var in PROXY_ENV_VARS {
-        if let Some(cur) = reg_read_sz(env_subkey, var)?
-            && cur == owned_proxy
+    }
+    if let Some(ref owned) = owned_proxy {
+        for var in PROXY_ENV_VARS {
+            if let Some(cur) = reg_read_sz(env_subkey, var)?
+                && cur == *owned
+            {
+                return Ok(true);
+            }
+        }
+        if let Some(cur_no_proxy) = reg_read_sz(env_subkey, "NO_PROXY")?
+            && cur_no_proxy == OWNED_NO_PROXY
         {
             return Ok(true);
         }
     }
-    if let Some(cur_no_proxy) = reg_read_sz(env_subkey, "NO_PROXY")?
-        && cur_no_proxy == OWNED_NO_PROXY
+    if owned_node_proxy.as_deref() == Some(OWNED_NODE_USE_ENV_PROXY)
+        && reg_read_sz(env_subkey, "NODE_USE_ENV_PROXY")?.as_deref()
+            == Some(OWNED_NODE_USE_ENV_PROXY)
     {
         return Ok(true);
     }
@@ -304,27 +327,41 @@ pub fn clear_owned_proxy_env_at(
     state_subkey: &str,
     notify: bool,
 ) -> Result<bool> {
-    let Some(owned_proxy) = reg_read_sz(state_subkey, VAL_OWNED_PROXY_ENV)? else {
+    let owned_proxy = reg_read_sz(state_subkey, VAL_OWNED_PROXY_ENV)?;
+    let owned_node_proxy = reg_read_sz(state_subkey, VAL_OWNED_NODE_USE_ENV_PROXY)?;
+    if owned_proxy.is_none() && owned_node_proxy.is_none() {
         return Ok(false);
-    };
+    }
 
     let mut removed_any = false;
-    for var in PROXY_ENV_VARS {
-        if let Some(cur) = reg_read_sz(env_subkey, var)?
-            && cur == owned_proxy
+    if let Some(ref owned) = owned_proxy {
+        for var in PROXY_ENV_VARS {
+            if let Some(cur) = reg_read_sz(env_subkey, var)?
+                && cur == *owned
+            {
+                reg_delete_value(env_subkey, var)?;
+                removed_any = true;
+            }
+        }
+        if let Some(cur_no_proxy) = reg_read_sz(env_subkey, "NO_PROXY")?
+            && cur_no_proxy == OWNED_NO_PROXY
         {
-            reg_delete_value(env_subkey, var)?;
+            reg_delete_value(env_subkey, "NO_PROXY")?;
             removed_any = true;
         }
+        reg_delete_value(state_subkey, VAL_OWNED_PROXY_ENV)?;
     }
-    if let Some(cur_no_proxy) = reg_read_sz(env_subkey, "NO_PROXY")?
-        && cur_no_proxy == OWNED_NO_PROXY
-    {
-        reg_delete_value(env_subkey, "NO_PROXY")?;
-        removed_any = true;
+    if let Some(owned_node) = owned_node_proxy {
+        if owned_node == OWNED_NODE_USE_ENV_PROXY
+            && reg_read_sz(env_subkey, "NODE_USE_ENV_PROXY")?.as_deref()
+                == Some(OWNED_NODE_USE_ENV_PROXY)
+        {
+            reg_delete_value(env_subkey, "NODE_USE_ENV_PROXY")?;
+            removed_any = true;
+        }
+        reg_delete_value(state_subkey, VAL_OWNED_NODE_USE_ENV_PROXY)?;
     }
 
-    reg_delete_value(state_subkey, VAL_OWNED_PROXY_ENV)?;
     if removed_any && notify {
         broadcast_environment_change();
     }

@@ -7,8 +7,11 @@ import {
   deleteSubscription,
   downloadSidecar,
   exportBrowserExtension,
+  exportSettingsBundle,
   importProfileUri,
+  importSettingsBundle,
   listSubscriptions,
+  pickFile,
   pingAllProfiles,
   probeAndApplyDpi,
   refreshSubscription,
@@ -164,6 +167,7 @@ export function ConnectionPage({
   // Public tunnels
   const [tunnels, setTunnels] = useState<VerifiedTunnel[]>([]);
   const [tunnelSort, setTunnelSort] = useState<"latency" | "country" | "protocol">("latency");
+  const [confirmSecretExportOpen, setConfirmSecretExportOpen] = useState(false);
 
   // Subscriptions, profiles accordion & bulk TCP ping
   const [subscriptions, setSubscriptions] = useState<SubscriptionView[]>([]);
@@ -380,6 +384,42 @@ export function ConnectionPage({
       }
     } catch (err) {
       onNotify("error", String(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleExportBundle = async (includeSecrets: boolean) => {
+    setBusyKey(includeSecrets ? "export_secrets" : "export_safe");
+    setConfirmSecretExportOpen(false);
+    try {
+      const path = await exportSettingsBundle(includeSecrets, null);
+      onNotify(
+        "success",
+        includeSecrets
+          ? `Файл настроек (с секретами) сохранён: ${path}`
+          : `Файл настроек (без секретов) сохранён: ${path}`,
+      );
+    } catch (err) {
+      onNotify("error", `Не удалось экспортировать настройки: ${String(err)}`);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleImportBundle = async () => {
+    setBusyKey("import_bundle");
+    try {
+      const picked = await pickFile("any");
+      if (!picked) return;
+      const rep = await importSettingsBundle(picked);
+      await onRefreshAll();
+      onNotify(
+        "success",
+        `Импорт завершён: добавлено профилей ${rep.imported_profiles}, обновлено ${rep.updated_profiles}, доменов ${rep.imported_domains}${rep.included_secrets ? " (с секретами)" : ""}.`,
+      );
+    } catch (err) {
+      onNotify("error", `Не удалось импортировать файл настроек: ${String(err)}`);
     } finally {
       setBusyKey(null);
     }
@@ -1642,6 +1682,96 @@ export function ConnectionPage({
           </label>
         </div>
       </section>
+
+      {/* Export / Import Settings Bundle */}
+      <section className="card" aria-label="Экспорт и импорт настроек">
+        <div className="toolbar">
+          <div>
+            <h3 className="card-title" style={{ fontSize: 14 }}>
+              Экспорт / Импорт настроек
+            </h3>
+            <p className="card-subtitle">
+              Перенос профилей и правил маршрутизации на другой ПК
+            </p>
+          </div>
+          <div className="toolbar-group">
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={isBusy}
+              onClick={() => void handleExportBundle(false)}
+            >
+              {busyKey === "export_safe" ? "Экспорт…" : "Экспорт без секретов"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-warn btn-sm"
+              disabled={isBusy}
+              onClick={() => setConfirmSecretExportOpen(true)}
+            >
+              {busyKey === "export_secrets" ? "Экспорт…" : "Экспорт с секретами"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={isBusy}
+              onClick={() => void handleImportBundle()}
+            >
+              {busyKey === "import_bundle" ? "Импорт…" : "Импорт файла"}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {confirmSecretExportOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Подтверждение экспорта с секретами"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setConfirmSecretExportOpen(false);
+          }}
+        >
+          <div className="modal">
+            <div className="modal-header">
+              <h3 className="modal-title">Экспорт с секретами</h3>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                aria-label="Закрыть"
+                onClick={() => setConfirmSecretExportOpen(false)}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                  <path d="M18 6L6 18" />
+                  <path d="M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+            <div className="inline-alert warn">
+              Внимание: файл будет содержать расшифрованные ключи VLESS, пароли прокси и ссылки.
+              Храните его только в надёжном месте и не отправляйте посторонним.
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-warn"
+                disabled={isBusy}
+                onClick={() => void handleExportBundle(true)}
+              >
+                Да, экспортировать с секретами
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setConfirmSecretExportOpen(false)}
+              >
+                Отмена
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Section 4: Collapsible Advanced Settings */}
       <AdvancedRoutingCard

@@ -15,7 +15,8 @@ use tokio::task::JoinSet;
 
 use crate::bridge::LocalProxyBridge;
 use crate::probe::{
-    ServiceProbeResult, primary_target_host, probe_routing_config, verify_service_via_proxy,
+    ProbeFailureKind, ServiceProbeResult, classify_probe_failure, primary_target_host,
+    probe_routing_config, verify_service_via_proxy,
 };
 use crate::upstream::{ProxyCredentials, UpstreamTarget, dial_upstream};
 use crate::{NetError, Result};
@@ -939,6 +940,17 @@ impl TunnelFinder {
                 .ok()?;
 
                 if !probe.ok {
+                    return None;
+                }
+                if probe
+                    .details
+                    .iter()
+                    .any(|d| d.failure_kind == Some(ProbeFailureKind::GeoBlocked))
+                    || probe
+                        .failure
+                        .as_deref()
+                        .is_some_and(|f| classify_probe_failure(f) == ProbeFailureKind::GeoBlocked)
+                {
                     return None;
                 }
                 if let Some(country) = &probe.exit_country

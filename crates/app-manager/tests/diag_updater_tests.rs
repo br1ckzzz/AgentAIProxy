@@ -890,6 +890,11 @@ async fn updater_ignores_non_zip_assets_and_prefers_windows_zip() {
                 "url": "https://api.github.com/repos/br1ckzzz/AgentAIProxy/releases/assets/1"
             },
             {
+                "name": "AgentAIProxy-v9.9.9-browser-extension.zip",
+                "browser_download_url": "https://github.com/br1ckzzz/AgentAIProxy/releases/download/v9.9.9/AgentAIProxy-v9.9.9-browser-extension.zip",
+                "url": "https://api.github.com/repos/br1ckzzz/AgentAIProxy/releases/assets/3"
+            },
+            {
                 "name": "SHA256SUMS.txt",
                 "browser_download_url": "https://github.com/br1ckzzz/AgentAIProxy/releases/download/v9.9.9/SHA256SUMS.txt",
                 "url": "https://api.github.com/repos/br1ckzzz/AgentAIProxy/releases/assets/2"
@@ -940,4 +945,48 @@ fn system_conflict_report_deserializes_legacy_json_with_defaults() {
     assert!(parsed.scan_warnings.is_empty());
     assert!(parsed.dead_loopback_proxies.is_empty());
     assert!(parsed.fake_ip_adapters.is_empty());
+}
+
+#[test]
+fn inspect_hosts_file_distinguishes_clean_extra_and_missing() {
+    let dir = TempDir::new().unwrap();
+
+    let missing = dir.path().join("missing-hosts");
+    assert_eq!(
+        diagnostics::inspect_hosts_file(&missing),
+        diagnostics::HostsStatus::Clean
+    );
+
+    let clean = dir.path().join("clean-hosts");
+    std::fs::write(
+        &clean,
+        "# Default Windows hosts\r\n\
+         127.0.0.1 localhost\r\n\
+         ::1 localhost\r\n\
+         127.0.0.1 localhost.localdomain localhost\r\n",
+    )
+    .unwrap();
+    assert_eq!(
+        diagnostics::inspect_hosts_file(&clean),
+        diagnostics::HostsStatus::Clean
+    );
+
+    let extra = dir.path().join("extra-hosts");
+    std::fs::write(
+        &extra,
+        "127.0.0.1 localhost # comment\n\
+         104.18.32.7 api.openai.com\n\
+         1.2.3.4 gemini.google.com # injected\n",
+    )
+    .unwrap();
+    assert_eq!(
+        diagnostics::inspect_hosts_file(&extra),
+        diagnostics::HostsStatus::ExtraEntries(2)
+    );
+
+    // Passing a directory triggers an unreadable I/O error cleanly without panicking.
+    assert!(matches!(
+        diagnostics::inspect_hosts_file(dir.path()),
+        diagnostics::HostsStatus::Unreadable(_)
+    ));
 }

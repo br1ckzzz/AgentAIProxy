@@ -145,6 +145,11 @@ fn main() -> ExitCode {
             // General & Updates
             commands::get_app_state,
             commands::set_theme,
+            commands::set_ui_mode,
+            commands::check_model_response_live,
+            commands::export_settings_bundle,
+            commands::import_settings_bundle,
+            commands::check_nrpt_effective,
             commands::set_autostart_settings,
             commands::check_updates,
             commands::download_and_apply_update,

@@ -23,6 +23,9 @@ fn routing_keeps_ru_and_loopback_direct_and_routes_ai_domains() {
     assert_eq!(routing.classify("accounts.google.com"), RouteAction::Proxy);
     assert_eq!(routing.classify("labs.google"), RouteAction::Proxy);
     assert_eq!(routing.classify("flow.google"), RouteAction::Proxy);
+    assert_eq!(routing.classify("flow.google.com"), RouteAction::Proxy);
+    assert_eq!(routing.classify("flowmusic.app"), RouteAction::Proxy);
+    assert_eq!(routing.classify("www.flowmusic.app"), RouteAction::Proxy);
     assert_eq!(routing.classify("ogs.google.com"), RouteAction::Proxy);
     assert_eq!(routing.classify("myaccount.google.com"), RouteAction::Proxy);
     assert_eq!(routing.classify("accounts.youtube.com"), RouteAction::Proxy);
@@ -40,6 +43,48 @@ fn routing_keeps_ru_and_loopback_direct_and_routes_ai_domains() {
     assert_eq!(routing.classify("api.openai.com"), RouteAction::Proxy);
     assert_eq!(routing.classify("api.anthropic.com"), RouteAction::Proxy);
     assert_eq!(routing.classify("api2.cursor.sh"), RouteAction::Proxy);
+    assert_eq!(
+        routing.classify("oaisidekickupdates.blob.core.windows.net"),
+        RouteAction::Proxy
+    );
+    // Representative checks across all 5 expanded AI domain categories
+    assert_eq!(routing.classify("idx.google.com"), RouteAction::Proxy);
+    assert_eq!(routing.classify("firebase.studio"), RouteAction::Proxy);
+    assert_eq!(routing.classify("anthropic.auth0.com"), RouteAction::Proxy);
+    assert_eq!(routing.classify("statsigapi.net"), RouteAction::Proxy);
+    assert_eq!(routing.classify("lovable.dev"), RouteAction::Proxy);
+    assert_eq!(routing.classify("augmentcode.com"), RouteAction::Proxy);
+    assert_eq!(routing.classify("huggingface.co"), RouteAction::Proxy);
+    assert_eq!(routing.classify("lmarena.ai"), RouteAction::Proxy);
+    assert_eq!(routing.classify("suno.com"), RouteAction::Proxy);
+    assert_eq!(routing.classify("runwayml.com"), RouteAction::Proxy);
+    assert_eq!(routing.classify("ideogram.ai"), RouteAction::Proxy);
+    assert_eq!(routing.classify("gamma.app"), RouteAction::Proxy);
+    assert_eq!(
+        routing.classify("antigravity-hub-auto-updater-974169037036.us-central1.run.app"),
+        RouteAction::Proxy
+    );
+    assert_eq!(
+        routing.classify("antigravity-ide-auto-updater-974169037036.us-central1.run.app"),
+        RouteAction::Proxy
+    );
+}
+
+#[test]
+fn default_ai_domains_contain_no_duplicates() {
+    let routing = RoutingConfig::default();
+    let mut seen = std::collections::HashSet::new();
+    for rule in &routing.ai_domains {
+        let normalized = rule.pattern.trim().to_ascii_lowercase();
+        assert!(
+            seen.insert(normalized.clone()),
+            "duplicate AI domain rule found: {normalized}"
+        );
+    }
+    assert!(seen.contains("oaisidekickupdates.blob.core.windows.net"));
+    assert!(seen.contains("flow.google.com"));
+    assert!(seen.contains("flowmusic.app"));
+    assert!(seen.contains("aistudio.google.com"));
 }
 
 #[test]

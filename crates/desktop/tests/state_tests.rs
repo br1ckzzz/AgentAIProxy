@@ -1472,3 +1472,128 @@ async fn deleting_shadowing_custom_dns_restores_builtin_immediately() {
     .await
     .expect("test timed out");
 }
+
+#[tokio::test]
+async fn settings_bundle_export_respects_include_secrets_and_roundtrips_import() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp_src = tempfile::tempdir().unwrap();
+        let coord_src = AppCoordinator::new_for_test(tmp_src.path().to_path_buf())
+            .await
+            .unwrap();
+
+        let uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let pbk = "BundleTestRealityPublicKey1234567890";
+        let vless_uri = format!(
+            "vless://{uuid}@bundle.example.com:443?type=tcp&security=reality&sni=example.com&pbk={pbk}&sid=0102#BundleVless"
+        );
+        let vless_id = coord_src.import_uri(&vless_uri).await.unwrap();
+        let http_id = coord_src
+            .import_uri("http://bundleuser:bundlepass@proxy.example.net:8080#BundleHttp")
+            .await
+            .unwrap();
+
+        // Mutate routing and dpi_strategy on source
+        let mut routing = coord_src.get_app_state().await.routing;
+        routing
+            .custom_proxy_domains
+            .push(agent_ai_proxy_core::DomainRule::suffix(
+                "custom-bundle.example.org",
+            ));
+        coord_src
+            .save_routing_rules(routing, None, None, None, None)
+            .await
+            .unwrap();
+        coord_src
+            .set_dpi_strategy(DpiStrategy::TlsRecordSplit)
+            .await
+            .unwrap();
+
+        // 1. Export WITHOUT secrets
+        let safe_path = tmp_src.path().join("safe-bundle.json");
+        let exported_safe_path = coord_src
+            .export_settings_bundle(false, Some(safe_path.clone()))
+            .unwrap();
+        assert_eq!(exported_safe_path, safe_path.to_string_lossy());
+        let safe_json = std::fs::read_to_string(&safe_path).unwrap();
+        let safe_val: serde_json::Value = serde_json::from_str(&safe_json).unwrap();
+        assert_eq!(safe_val["schema"], "agentaiproxy.bundle.v1");
+        assert_eq!(safe_val["contains_secrets"], false);
+        assert!(!safe_json.contains(uuid));
+        assert!(!safe_json.contains(pbk));
+        assert!(!safe_json.contains("bundlepass"));
+        assert!(!safe_json.contains("secret_ref"));
+
+        // 2. Export WITH secrets
+        let secret_path = tmp_src.path().join("secret-bundle.json");
+        coord_src
+            .export_settings_bundle(true, Some(secret_path.clone()))
+            .unwrap();
+        let secret_json = std::fs::read_to_string(&secret_path).unwrap();
+        let secret_val: serde_json::Value = serde_json::from_str(&secret_json).unwrap();
+        assert_eq!(secret_val["schema"], "agentaiproxy.bundle.v1");
+        assert_eq!(secret_val["contains_secrets"], true);
+        assert!(secret_json.contains(uuid));
+        assert!(secret_json.contains("bundlepass"));
+
+        // 3. Default destination (dest_path = None) writes inside config_dir
+        let default_exported = coord_src.export_settings_bundle(false, None).unwrap();
+        assert!(std::path::Path::new(&default_exported).is_file());
+        assert!(default_exported.contains("agentaiproxy-export-"));
+
+        coord_src.shutdown().await;
+
+        // 4. Import WITH secrets into a fresh coordinator
+        let tmp_dst = tempfile::tempdir().unwrap();
+        let coord_dst = AppCoordinator::new_for_test(tmp_dst.path().to_path_buf())
+            .await
+            .unwrap();
+
+        let report = coord_dst
+            .import_settings_bundle(&secret_path.to_string_lossy())
+            .unwrap();
+        assert_eq!(report.imported_profiles, 2);
+        assert_eq!(report.updated_profiles, 0);
+        assert!(report.imported_domains >= 1);
+        assert!(report.included_secrets);
+
+        let dst_profiles = coord_dst.list_profiles();
+        assert!(dst_profiles.iter().any(|p| p.id == vless_id && p.has_secret));
+        assert!(dst_profiles.iter().any(|p| p.id == http_id && p.has_secret));
+        let dst_state = coord_dst.get_app_state().await;
+        assert_eq!(dst_state.route.dpi_strategy, DpiStrategy::TlsRecordSplit);
+        assert!(
+            dst_state
+                .routing
+                .custom_proxy_domains
+                .iter()
+                .any(|d| d.pattern == "custom-bundle.example.org")
+        );
+
+        // Secrets stay in DPAPI store, never plaintext in config.v1.json
+        let dst_cfg_raw =
+            std::fs::read_to_string(tmp_dst.path().join("config").join("config.v1.json")).unwrap();
+        assert!(!dst_cfg_raw.contains(uuid));
+        assert!(!dst_cfg_raw.contains("bundlepass"));
+
+        // 5. Re-importing updates existing profiles without duplicating domains
+        let report2 = coord_dst
+            .import_settings_bundle(&secret_path.to_string_lossy())
+            .unwrap();
+        assert_eq!(report2.imported_profiles, 0);
+        assert_eq!(report2.updated_profiles, 2);
+        assert_eq!(report2.imported_domains, 0);
+
+        // 6. Wrong schema is rejected
+        let bad_path = tmp_dst.path().join("bad-bundle.json");
+        std::fs::write(&bad_path, r#"{"schema":"wrong.v9","exported_at_ms":1,"contains_secrets":false,"profiles":[]}"#).unwrap();
+        assert!(
+            coord_dst
+                .import_settings_bundle(&bad_path.to_string_lossy())
+                .is_err()
+        );
+
+        coord_dst.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}

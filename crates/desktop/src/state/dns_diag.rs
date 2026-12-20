@@ -538,6 +538,54 @@ impl AppCoordinator {
             })
     }
 
+    /// Checks whether Windows NRPT rules are present in the registry and actively redirecting
+    /// `api.openai.com` into Fake-IP (`198.18.0.0/15`).
+    pub async fn check_nrpt_effective(&self) -> Result<NrptHealthStatus> {
+        const TEST_DOMAIN: &str = "api.openai.com";
+        if self.is_test {
+            return Ok(NrptHealthStatus {
+                rules_present: false,
+                effective: false,
+                test_domain: TEST_DOMAIN.to_string(),
+                resolved_ips: Vec::new(),
+                summary_ru: "Проверка Windows NRPT пропущена (test mode).".to_string(),
+                technical_detail: "test mode: registry and system DNS lookup skipped".to_string(),
+            });
+        }
+
+        let (rules_present, policy_rules_count, reg_err) = match tokio::task::spawn_blocking(|| {
+            let present = windows_dns::has_owned_nrpt_rules();
+            let policies = windows_dns::count_policy_nrpt_rules();
+            (present, policies)
+        })
+        .await
+        {
+            Ok((Ok(present), policies)) => (present, policies, None),
+            Ok((Err(err), policies)) => (false, policies, Some(err.to_string())),
+            Err(err) => (false, 0, Some(format!("NRPT check task failed: {err}"))),
+        };
+        let resolved_ips = windows_dns::resolve_system_ips(TEST_DOMAIN).await;
+        let eval = windows_dns::evaluate_nrpt_health_with_policies(
+            rules_present,
+            policy_rules_count,
+            TEST_DOMAIN,
+            &resolved_ips,
+        );
+        let technical_detail = match reg_err {
+            Some(err) => format!("{}; registry_error={}", eval.technical_detail, err),
+            None => eval.technical_detail,
+        };
+
+        Ok(NrptHealthStatus {
+            rules_present: eval.rules_present,
+            effective: eval.effective,
+            test_domain: eval.test_domain,
+            resolved_ips: eval.resolved_ips,
+            summary_ru: eval.summary_ru,
+            technical_detail,
+        })
+    }
+
     // -------------------------------------------------------------------------
     // Lifecycle & Shutdown
     // -------------------------------------------------------------------------

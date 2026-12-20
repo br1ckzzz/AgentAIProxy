@@ -53,6 +53,9 @@ jobs:
           if ($manifest.manifest_version -ne 3) { throw "Expected manifest_version 3" }
           node --check browser-extension/background.js
           node --check browser-extension/popup.js
+          node --check browser-extension/unlock-hook.js
+          node --check browser-extension/unlock-status.js
+          node scripts/test-browser-extension.js
 
       - name: Build portable package & run offline CLI smoke check
         shell: pwsh

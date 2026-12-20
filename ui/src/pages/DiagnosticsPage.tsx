@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import {
+  checkNrptEffective,
   runClientAudit,
   runServiceDiagnostics,
   runSystemConflictScan,
@@ -9,6 +10,7 @@ import { HelpTip } from "../components/HelpTip";
 import type {
   AiService,
   ClientAuditItem,
+  NrptHealthStatus,
   ServiceProbeResult,
   SystemConflictReport,
 } from "../types/backend";
@@ -37,6 +39,7 @@ export function DiagnosticsPage({
   const [serviceProbe, setServiceProbe] = useState<ServiceProbeResult | null>(null);
   const [clientAudits, setClientAudits] = useState<ClientAuditItem[] | null>(null);
   const [conflicts, setConflicts] = useState<SystemConflictReport | null>(null);
+  const [nrptStatus, setNrptStatus] = useState<NrptHealthStatus | null>(null);
 
   const formattedReport = useMemo(() => {
     const lines: string[] = [];
@@ -101,14 +104,28 @@ export function DiagnosticsPage({
       lines.push("");
     }
 
-    if (!serviceProbe && !clientAudits && !conflicts) {
+    if (nrptStatus) {
+      lines.push("[4] Проверка системного DNS (NRPT):");
+      lines.push(`  Правила в реестре: ${nrptStatus.rules_present ? "есть" : "не найдены"}`);
+      lines.push(`  Фактически применены (198.18.0.0/15): ${nrptStatus.effective ? "да" : "нет"}`);
       lines.push(
-        "Нажмите «Проверить маршрут», «Проверить клиенты» или «Браузеры, порт 53 и VPN» для запуска диагностики.",
+        `  Тест (${nrptStatus.test_domain}): ${nrptStatus.resolved_ips.length > 0 ? nrptStatus.resolved_ips.join(", ") : "—"}`,
+      );
+      lines.push(`  Итог: ${nrptStatus.summary_ru}`);
+      if (nrptStatus.technical_detail) {
+        lines.push(`  Детали: ${nrptStatus.technical_detail}`);
+      }
+      lines.push("");
+    }
+
+    if (!serviceProbe && !clientAudits && !conflicts && !nrptStatus) {
+      lines.push(
+        "Нажмите «Проверить маршрут», «Проверить клиенты», «Браузеры, порт 53 и VPN» или «Проверить DNS (NRPT)» для запуска диагностики.",
       );
     }
 
     return redactPreviewText(lines.join("\n"));
-  }, [selectedService, serviceProbe, clientAudits, conflicts]);
+  }, [selectedService, serviceProbe, clientAudits, conflicts, nrptStatus]);
 
   const handleRunService = async () => {
     setBusy("service");
@@ -148,6 +165,19 @@ export function DiagnosticsPage({
       const res = await runSystemConflictScan();
       setConflicts(res);
       onNotify("info", res.summary);
+    } catch (err) {
+      onNotify("error", String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleCheckNrpt = async () => {
+    setBusy("nrpt");
+    try {
+      const res = await checkNrptEffective();
+      setNrptStatus(res);
+      onNotify(res.effective ? "success" : "warn", res.summary_ru);
     } catch (err) {
       onNotify("error", String(err));
     } finally {
@@ -226,6 +256,15 @@ export function DiagnosticsPage({
             onClick={() => void handleRunConflicts()}
           >
             {busy === "conflicts" ? "Сканирование…" : "Браузеры, порт 53 и VPN"}
+          </button>
+
+          <button
+            type="button"
+            className="btn"
+            disabled={busy !== null}
+            onClick={() => void handleCheckNrpt()}
+          >
+            {busy === "nrpt" ? "Проверка…" : "Проверить DNS (NRPT)"}
           </button>
         </div>
       </div>
@@ -325,6 +364,66 @@ export function DiagnosticsPage({
                       </div>
                     )}
                     <div>Заметки DoH браузеров: {conflicts.browser_doh_notes.length}</div>
+                  </div>
+                )}
+              </div>
+
+              <div className="card">
+                <div className="toolbar">
+                  <strong>Проверка системного DNS (NRPT)</strong>
+                  {nrptStatus ? (
+                    <span
+                      className={`pill ${
+                        nrptStatus.effective
+                          ? "pill-success"
+                          : nrptStatus.rules_present
+                            ? "pill-warn"
+                            : "pill-danger"
+                      }`}
+                    >
+                      {nrptStatus.effective
+                        ? "Применяется"
+                        : nrptStatus.rules_present
+                          ? "Не применяется"
+                          : "Нет правил"}
+                    </span>
+                  ) : (
+                    <span className="pill">Не запускалось</span>
+                  )}
+                </div>
+                {nrptStatus ? (
+                  <div style={{ fontSize: 12.5, color: "var(--text-secondary)", display: "flex", flexDirection: "column", gap: 4 }}>
+                    <div>
+                      Правила в реестре: <strong>{nrptStatus.rules_present ? "есть" : "не найдены"}</strong>
+                    </div>
+                    <div>
+                      Подсеть 198.18.0.0/15:{" "}
+                      <strong>{nrptStatus.effective ? "активна" : "не применяется"}</strong>
+                    </div>
+                    <div>
+                      IP для <span className="mono">{nrptStatus.test_domain}</span>:{" "}
+                      <span className="mono">
+                        {nrptStatus.resolved_ips.length > 0
+                          ? nrptStatus.resolved_ips.join(", ")
+                          : "нет ответа"}
+                      </span>
+                    </div>
+                    <div className={`inline-alert ${nrptStatus.effective ? "success" : "warn"}`}>
+                      {nrptStatus.summary_ru}
+                    </div>
+                    {nrptStatus.technical_detail && (
+                      <details className="tech-details">
+                        <summary>Технические детали</summary>
+                        <pre className="diag-pre mono" style={{ fontSize: 11.5, marginTop: 6 }}>
+                          {nrptStatus.technical_detail}
+                        </pre>
+                      </details>
+                    )}
+                  </div>
+                ) : (
+                  <div className="card-subtitle">
+                    Нажмите «Проверить DNS (NRPT)», чтобы убедиться, что правила в реестре реально
+                    работают и направляют ИИ-домены в 198.18.0.0/15.
                   </div>
                 )}
               </div>

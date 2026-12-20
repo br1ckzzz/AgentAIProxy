@@ -15,6 +15,8 @@ use windows_sys::Win32::System::Registry::{
 use crate::{DnsError, Result};
 
 const NRPT_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
+const NRPT_POLICIES_SUBKEY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig";
 const NRPT_COMMENT_OWNER: &str = "AgentAIProxy";
 const MAX_ENUM_SUBKEYS: u32 = 4096;
 
@@ -154,6 +156,58 @@ fn collect_owned_subkeys(parent: HKEY, owner_comment: &str) -> Result<Vec<Vec<u1
 /// NRPT rules currently exist in Windows `DnsPolicyConfig`.
 pub fn has_owned_nrpt_rules() -> Result<bool> {
     has_owned_nrpt_rules_at(HKEY_LOCAL_MACHINE, NRPT_SUBKEY, NRPT_COMMENT_OWNER)
+}
+
+/// Counts (read-only, no Administrator privileges required) NRPT rule subkeys under the group
+/// policy key `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig`.
+/// Returns `0` if the key does not exist or cannot be opened.
+pub fn count_policy_nrpt_rules() -> usize {
+    count_subkeys_at(HKEY_LOCAL_MACHINE, NRPT_POLICIES_SUBKEY).unwrap_or(0)
+}
+
+fn count_subkeys_at(root: HKEY, subkey: &str) -> Result<usize> {
+    let subkey_w = to_wide_null(subkey);
+    let mut parent: HKEY = null_mut();
+    // SAFETY: `subkey_w` is NUL-terminated UTF-16 under `root`.
+    let status = unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &raw mut parent) };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(0);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(DnsError::WindowsDns(format!(
+            "RegOpenKeyExW(Policies DnsPolicyConfig, READ) failed with error code {status}"
+        )));
+    }
+    let _guard = RegKeyGuard(parent);
+
+    let mut count = 0usize;
+    for idx in 0..MAX_ENUM_SUBKEYS {
+        let mut name_buf = [0u16; 260];
+        let mut name_len = u32::try_from(name_buf.len()).unwrap_or(260);
+        // SAFETY: `name_buf` is a writable UTF-16 buffer of length `name_len`.
+        let enum_status = unsafe {
+            RegEnumKeyExW(
+                parent,
+                idx,
+                name_buf.as_mut_ptr(),
+                &raw mut name_len,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if enum_status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if enum_status != ERROR_SUCCESS {
+            return Err(DnsError::WindowsDns(format!(
+                "RegEnumKeyExW(Policies DnsPolicyConfig) failed with error code {enum_status}"
+            )));
+        }
+        count += 1;
+    }
+    Ok(count)
 }
 
 fn has_owned_nrpt_rules_at(root: HKEY, subkey: &str, owner_comment: &str) -> Result<bool> {

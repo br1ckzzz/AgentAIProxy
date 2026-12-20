@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
-import type { TabId, ThemeMode, UpdateStatus } from "../types/backend";
+import type { TabId, ThemeMode, UiMode, UpdateStatus } from "../types/backend";
 
 interface SidebarProps {
+  uiMode?: UiMode;
   activeTab: TabId;
   onSelectTab: (tab: TabId) => void;
   theme: ThemeMode;
@@ -19,10 +20,20 @@ interface SidebarProps {
   onOpenGuide?: () => void;
 }
 
-const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
+const NAV_ITEMS: Array<{
+  id: TabId;
+  label: string;
+  railLabel: string;
+  simpleLabel?: string;
+  simpleVisible: boolean;
+  icon: React.ReactNode;
+}> = [
   {
     id: "apps",
     label: "Приложения",
+    railLabel: "Центр",
+    simpleLabel: "Старт",
+    simpleVisible: true,
     icon: (
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <rect x="3" y="3" width="7" height="7" rx="1.5" />
@@ -35,6 +46,8 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
   {
     id: "connection",
     label: "Подключение",
+    railLabel: "Узлы",
+    simpleVisible: false,
     icon: (
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
@@ -45,6 +58,9 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
   {
     id: "accounts",
     label: "Аккаунты",
+    railLabel: "Акк.",
+    simpleLabel: "Акк.",
+    simpleVisible: true,
     icon: (
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <circle cx="12" cy="8" r="4" />
@@ -55,6 +71,8 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
   {
     id: "dns",
     label: "DNS",
+    railLabel: "DNS",
+    simpleVisible: false,
     icon: (
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <circle cx="12" cy="12" r="9" />
@@ -66,6 +84,8 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
   {
     id: "logs",
     label: "Журнал",
+    railLabel: "Журнал",
+    simpleVisible: false,
     icon: (
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <path d="M4 6h16" />
@@ -77,6 +97,8 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
   {
     id: "diagnostics",
     label: "Диагностика",
+    railLabel: "Диагн.",
+    simpleVisible: false,
     icon: (
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <path d="M3 12h4l3-7 4 14 3-7h4" />
@@ -85,7 +107,41 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
   },
 ];
 
+function GuideIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <circle cx="12" cy="12" r="9" />
+      <path d="M9.4 9.2a2.7 2.7 0 0 1 5.2 1c0 1.8-2.6 2.2-2.6 3.8" />
+      <path d="M12 17.5h.01" />
+    </svg>
+  );
+}
+
+function ThemeToggleIcon({ theme }: { theme: ThemeMode }) {
+  if (theme === "light") {
+    return (
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <circle cx="12" cy="12" r="4" />
+        <path d="M12 2v2" />
+        <path d="M12 20v2" />
+        <path d="M4.93 4.93l1.41 1.41" />
+        <path d="M17.66 17.66l1.41 1.41" />
+        <path d="M2 12h2" />
+        <path d="M20 12h2" />
+        <path d="M4.93 19.07l1.41-1.41" />
+        <path d="M17.66 6.34l1.41-1.41" />
+      </svg>
+    );
+  }
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+    </svg>
+  );
+}
+
 export function Sidebar({
+  uiMode = "simple",
   activeTab,
   onSelectTab,
   theme,
@@ -108,6 +164,8 @@ export function Sidebar({
   const [savingPat, setSavingPat] = useState(false);
 
   const hasUpdate = Boolean(updateStatus?.update_available);
+  const isSimple = uiMode === "simple";
+  const visibleItems = isSimple ? NAV_ITEMS.filter((item) => item.simpleVisible) : NAV_ITEMS;
 
   useEffect(() => {
     if (!updateModalOpen) return;
@@ -130,151 +188,111 @@ export function Sidebar({
     }
   };
 
+  const handleCycleTheme = () => {
+    if (theme === "dark") {
+      onChangeTheme("light");
+    } else if (theme === "light") {
+      onChangeTheme("dark");
+    } else {
+      onChangeTheme("light");
+    }
+  };
+
   return (
-    <aside className="sidebar" aria-label="Навигация">
+    <aside className="sidebar rail" aria-label="Навигация">
       <div className="sidebar-brand">
-        <div className="brand-mark" aria-hidden="true">
+        <div className="brand-mark" aria-hidden="true" title="AgentAIProxy">
           <svg width="28" height="28" viewBox="0 0 32 32">
-            <rect x="0.75" y="0.75" width="30.5" height="30.5" rx="7" fill="#ffffff" stroke="#cbd5e1" strokeWidth="1.2" />
+            <rect
+              x="0.75"
+              y="0.75"
+              width="30.5"
+              height="30.5"
+              rx="7"
+              fill="#ffffff"
+              stroke="#cbd5e1"
+              strokeWidth="1.2"
+            />
             <path d="M7.5 20L11.6 9.2H20.4L24.5 20H20.1L18.2 14.2H13.8L11.9 20Z" fill="#2563eb" />
             <rect x="6.8" y="21.6" width="18.4" height="3.2" rx="1.6" fill="#1e293b" />
           </svg>
         </div>
-        <div className="brand-text">
-          <span className="brand-title">AgentAIProxy</span>
-          <span className="brand-subtitle">Split-tunnel ИИ-мост</span>
-        </div>
       </div>
 
       <nav className="sidebar-nav">
-        {NAV_ITEMS.map((item) => (
+        {visibleItems.map((item) => {
+          const shortLabel = isSimple ? item.simpleLabel ?? item.railLabel : item.railLabel;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              className={`nav-item rail-item${activeTab === item.id ? " active" : ""}`}
+              onClick={() => onSelectTab(item.id)}
+              title={item.label}
+              aria-label={item.label}
+              aria-current={activeTab === item.id ? "page" : undefined}
+            >
+              <span className="nav-icon" aria-hidden="true">
+                {item.icon}
+              </span>
+              <span className="rail-label">{shortLabel}</span>
+            </button>
+          );
+        })}
+
+        {isSimple && onOpenGuide && (
           <button
-            key={item.id}
             type="button"
-            className={`nav-item${activeTab === item.id ? " active" : ""}`}
-            onClick={() => onSelectTab(item.id)}
-            title={item.label}
-            aria-current={activeTab === item.id ? "page" : undefined}
+            className="nav-item rail-item"
+            onClick={onOpenGuide}
+            title="Открыть гид по запуску и выбору режима"
+            aria-label="Гид"
           >
             <span className="nav-icon" aria-hidden="true">
-              {item.icon}
+              <GuideIcon />
             </span>
-            <span className="nav-label">{item.label}</span>
+            <span className="rail-label">Гид</span>
           </button>
-        ))}
+        )}
       </nav>
 
-      <div className="sidebar-footer">
-        {onOpenGuide && (
+      <div className="sidebar-footer rail-footer">
+        {!isSimple && onOpenGuide && (
           <button
             type="button"
-            className="sidebar-guide-btn"
+            className="rail-icon-btn"
             onClick={onOpenGuide}
-            title="Открыть пошаговый гид по запуску"
+            title="Открыть гид по запуску"
+            aria-label="Открыть гид"
           >
-            <span className="sidebar-guide-q" aria-hidden="true">
-              ?
-            </span>
-            <span className="guide-label">Как начать (Гид)</span>
+            <GuideIcon />
           </button>
         )}
 
-        <div className="theme-switcher" role="group" aria-label="Тема оформления">
-          <button
-            type="button"
-            className={`theme-btn${theme === "dark" ? " active" : ""}`}
-            onClick={() => onChangeTheme("dark")}
-            title="Тёмная тема"
-          >
-            <span aria-hidden="true">☾</span>
-            <span className="theme-label">Тёмн.</span>
-          </button>
-          <button
-            type="button"
-            className={`theme-btn${theme === "light" ? " active" : ""}`}
-            onClick={() => onChangeTheme("light")}
-            title="Светлая тема"
-          >
-            <span aria-hidden="true">☀</span>
-            <span className="theme-label">Светл.</span>
-          </button>
-          <button
-            type="button"
-            className={`theme-btn${theme === "system" ? " active" : ""}`}
-            onClick={() => onChangeTheme("system")}
-            title="Как в системе"
-          >
-            <span aria-hidden="true">◐</span>
-            <span className="theme-label">Авто</span>
-          </button>
-        </div>
+        <button
+          type="button"
+          className="rail-icon-btn"
+          onClick={handleCycleTheme}
+          title={theme === "light" ? "Переключить на тёмную тему" : "Переключить на светлую тему"}
+          aria-label={theme === "light" ? "Переключить на тёмную тему" : "Переключить на светлую тему"}
+        >
+          <ThemeToggleIcon theme={theme} />
+        </button>
 
-        <div className="update-card">
-          <div className="update-card-row">
-            <span className="version-tag" title="Текущая версия">
-              v{version}
-            </span>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              aria-label="Настройки обновлений GitHub"
-              onClick={() => setUpdateModalOpen(true)}
-              title="Настройки обновлений GitHub (br1ckzzz/AgentAIProxy)"
-            >
-              ⚙
-            </button>
-          </div>
-
-          <div className="update-card-details">
-            <div style={{ fontSize: "11px", color: "var(--muted)", marginBottom: 6 }}>
-              br1ckzzz/AgentAIProxy
-            </div>
-            {hasUpdate ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <span className="pill pill-success">
-                  Доступна {updateStatus?.latest_version ?? "новая версия"}
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={applyingUpdate}
-                  onClick={onApplyUpdate}
-                >
-                  {applyingUpdate ? "Загрузка…" : "Скачать и обновить"}
-                </button>
-              </div>
-            ) : (
-              <div className="update-actions">
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  style={{ width: "100%" }}
-                  disabled={checkingUpdate}
-                  onClick={() => onCheckUpdates(includePrereleases)}
-                >
-                  {checkingUpdate ? "Проверка…" : "Проверить обновления"}
-                </button>
-              </div>
-            )}
-            {updateStatus && !hasUpdate && !updateStatus.error && (
-              <div style={{ fontSize: "11px", color: "var(--success)", marginTop: 5 }}>
-                Актуальная версия
-              </div>
-            )}
-            {updateStatus?.error && (
-              <div
-                style={{
-                  fontSize: "11px",
-                  color: "var(--warn)",
-                  marginTop: 5,
-                  wordBreak: "break-word",
-                }}
-              >
-                {updateStatus.error}
-              </div>
-            )}
-          </div>
-        </div>
+        <button
+          type="button"
+          className={`rail-version-btn${hasUpdate ? " has-update" : ""}`}
+          onClick={() => setUpdateModalOpen(true)}
+          title={
+            hasUpdate
+              ? `Доступно обновление ${updateStatus?.latest_version ?? ""}`
+              : `Версия v${version} — проверить обновления`
+          }
+          aria-label={`Настройки обновлений GitHub (v${version})`}
+        >
+          <span className="version-tag">v{version}</span>
+          {hasUpdate && <span className="update-dot" aria-hidden="true" />}
+        </button>
       </div>
 
       {updateModalOpen && (
@@ -297,7 +315,10 @@ export function Sidebar({
                 disabled={savingPat}
                 onClick={() => setUpdateModalOpen(false)}
               >
-                ✕
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                  <path d="M18 6L6 18" />
+                  <path d="M6 6l12 12" />
+                </svg>
               </button>
             </div>
 
@@ -311,6 +332,33 @@ export function Sidebar({
               {githubPatConfigured && (
                 <span className="pill pill-success">GitHub PAT сохранён (DPAPI)</span>
               )}
+            </div>
+
+            <div className="field">
+              <label>Тема оформления</label>
+              <div className="segmented" role="group" aria-label="Тема оформления">
+                <button
+                  type="button"
+                  className={`segmented-btn${theme === "dark" ? " active" : ""}`}
+                  onClick={() => onChangeTheme("dark")}
+                >
+                  Тёмная
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-btn${theme === "light" ? " active" : ""}`}
+                  onClick={() => onChangeTheme("light")}
+                >
+                  Светлая
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-btn${theme === "system" ? " active" : ""}`}
+                  onClick={() => onChangeTheme("system")}
+                >
+                  Авто
+                </button>
+              </div>
             </div>
 
             <label className="checkbox-row">
@@ -381,10 +429,14 @@ export function Sidebar({
               )}
             </div>
 
+            {updateStatus?.error && (
+              <div className="inline-alert warn">{updateStatus.error}</div>
+            )}
+
             {updateStatus?.release_notes && (
               <div className="field">
                 <label>Список изменений</label>
-                <div className="diag-output" style={{ maxHeight: 160 }}>
+                <div className="diag-output" style={{ maxHeight: 140 }}>
                   <pre className="diag-pre">{updateStatus.release_notes}</pre>
                 </div>
               </div>

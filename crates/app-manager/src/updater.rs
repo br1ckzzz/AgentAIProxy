@@ -569,6 +569,9 @@ fn is_checksums_asset_name(name: &str) -> bool {
 
 fn score_release_asset(name: &str) -> u8 {
     let lower = name.trim().to_ascii_lowercase();
+    if lower.contains("browser-extension") {
+        return 0;
+    }
     let is_windows = lower.contains("windows") || lower.contains("win64") || lower.contains("x64");
     if lower.ends_with(".zip") && is_windows {
         2
