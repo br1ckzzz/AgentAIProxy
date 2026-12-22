@@ -23,6 +23,7 @@ use crate::{HelperError, Result};
 const ERROR_PIPE_BUSY_CODE: i32 = 231;
 const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
 const LAUNCH_READY_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(windows)]
 const CONNECT_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 

@@ -14,6 +14,7 @@ use windows_sys::Win32::Storage::Packaging::Appx::{
 use crate::{AppEntry, AppFamily};
 
 const CODEX_MSIX_PACKAGE_FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
+#[cfg(windows)]
 const APPMODEL_ERROR_NO_PACKAGE: u32 = 15700;
 
 /// Environment roots used for discovering installed desktop and CLI applications.

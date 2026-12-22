@@ -102,10 +102,26 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy (Linux)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          set +e
+          cargo clippy --workspace --all-targets --message-format=short -- -D warnings > /tmp/clippy.log 2>&1
+          RC=$?
+          cat /tmp/clippy.log
+          if [ "$RC" -ne 0 ]; then
+            grep -E '(error|warning):' /tmp/clippy.log | head -n 30 | sed 's/^/::error::/'
+            exit "$RC"
+          fi
 
       - name: Run Rust workspace tests (Linux)
-        run: cargo test --workspace
+        run: |
+          set +e
+          cargo test --workspace > /tmp/test.log 2>&1
+          RC=$?
+          cat /tmp/test.log
+          if [ "$RC" -ne 0 ]; then
+            grep -E '(error(\[|:)|FAILED)' /tmp/test.log | head -n 30 | sed 's/^/::error::/'
+            exit "$RC"
+          fi
 
       - name: Package Linux archive & run offline CLI smoke check
         run: |
@@ -116,7 +132,8 @@ jobs:
         run: |
           TMP="$(mktemp -d)"
           curl -fsSL "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip" -o "$TMP/xray.zip"
-          echo "ARCHIVE_SHA256=$(sha256sum "$TMP/xray.zip" | awk '{print $1}')"
+          ARCH="$(sha256sum "$TMP/xray.zip" | awk '{print $1}')"
           unzip -q -j "$TMP/xray.zip" xray -d "$TMP"
-          echo "XRAY_BIN_SHA256=$(sha256sum "$TMP/xray" | awk '{print $1}')"
+          BIN="$(sha256sum "$TMP/xray" | awk '{print $1}')"
+          echo "::notice::ARCHIVE_SHA256=${ARCH} XRAY_BIN_SHA256=${BIN}"
           rm -rf "$TMP"

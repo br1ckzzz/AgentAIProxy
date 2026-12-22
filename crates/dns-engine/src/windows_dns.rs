@@ -12,8 +12,10 @@ use crate::{DnsError, Result};
 const PS_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
 const PS_UTF8_PRELUDE: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::InputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;";
 const NRPT_COMMENT_OWNER: &str = "AgentAIProxy";
+#[cfg(windows)]
 const NRPT_REG_KEY: &str =
     r"HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
 
@@ -381,6 +383,7 @@ pub async fn apply_session_nrpt(domains: &[String], local_dns_port: u16) -> Resu
 }
 
 /// Builds the PowerShell script that removes only `AgentAIProxy`-owned NRPT rules.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn build_remove_owned_nrpt_script() -> String {
     format!(
         "$ErrorActionPreference = 'Stop'\n\
@@ -613,6 +616,7 @@ pub async fn remove_owned_nrpt_and_flush() -> Result<()> {
 
 /// Builds a single PowerShell script with pre-flight adapter/family validation, batched DNS
 /// assignment, cache flush, and post-flight readback verification across all `adapters`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn build_manual_adapter_dns_batch_script(
     adapters: &[String],
     v4: &[Ipv4Addr],
@@ -754,6 +758,7 @@ pub async fn apply_manual_adapter_dns(
 }
 
 /// Builds the PowerShell script that resets adapter DNS settings to DHCP across IP-enabled adapters.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn build_full_reset_dns_script() -> String {
     r#"$ErrorActionPreference = 'Stop'
 $errs = @()
@@ -776,6 +781,7 @@ if ($errs.Count -gt 0) {
 
 /// Builds a single PowerShell script that removes owned NRPT rules, restores adapter DNS from
 /// `snapshot`, flushes the DNS cache once, and fails loudly if any adapter restore fails.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn build_restore_from_snapshot_script(snapshot: &NrptSnapshot) -> String {
     let mut script = String::from(
         "$ErrorActionPreference = 'Stop'\n\
@@ -1082,6 +1088,7 @@ fn restore_linux_resolv_conf_backup() {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn escape_ps_single_quoted(value: &str) -> String {
     value.replace('\'', "''")
 }

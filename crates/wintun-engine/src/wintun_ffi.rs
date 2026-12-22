@@ -621,7 +621,7 @@ mod imp {
             ifr.ifr_name[..bytes.len()].copy_from_slice(bytes);
 
             // SAFETY: `fd` is a valid `/dev/net/tun` descriptor and `ifr` matches Linux `struct ifreq`.
-            let rc = unsafe { libc::ioctl(fd, TUNSETIFF as _, &mut ifr) };
+            let rc = unsafe { libc::ioctl(fd, TUNSETIFF, &mut ifr) };
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
                 // SAFETY: Closing owned fd on ioctl error.

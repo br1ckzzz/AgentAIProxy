@@ -23,6 +23,7 @@ const ICACLS_TIMEOUT: Duration = Duration::from_secs(10);
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Resolves an executable strictly inside `%SystemRoot%\System32\` (never via relative `PATH`).
+#[cfg(windows)]
 pub fn system32_exe(exe_name: &str) -> Result<PathBuf> {
     if exe_name.is_empty()
         || exe_name.contains(['\\', '/', ':'])
@@ -142,12 +143,24 @@ fn find_elevated_artifact_by_kind(kind: SidecarKind) -> Result<&'static PinnedAr
 
 fn reject_reparse_point(path: &Path) -> Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        return Err(HelperError::Verification(format!(
-            "refusing symlink/junction reparse point at `{}`",
-            path.display()
-        )));
+    #[cfg(windows)]
+    {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(HelperError::Verification(format!(
+                "refusing symlink/junction reparse point at `{}`",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if meta.file_type().is_symlink() {
+            return Err(HelperError::Verification(format!(
+                "refusing symlink at `{}`",
+                path.display()
+            )));
+        }
     }
     Ok(())
 }
