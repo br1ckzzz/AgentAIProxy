@@ -625,7 +625,12 @@ pub(super) fn unwrap_single_root_dir(staging_dir: &Path) -> PathBuf {
         return staging_dir.to_path_buf();
     };
     let items: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    if items.len() == 1 && items[0].is_dir() && items[0].join("AgentAIProxy.exe").is_file() {
+    let gui_bin = if cfg!(windows) {
+        "AgentAIProxy.exe"
+    } else {
+        "AgentAIProxy"
+    };
+    if items.len() == 1 && items[0].is_dir() && items[0].join(gui_bin).is_file() {
         items[0].clone()
     } else {
         staging_dir.to_path_buf()

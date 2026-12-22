@@ -1362,37 +1362,44 @@ impl AppCoordinator {
     }
 
     pub(super) fn resolve_shim_exe(&self) -> Result<PathBuf> {
+        let bin_name = if cfg!(windows) {
+            "agent-ai-shim.exe"
+        } else {
+            "agent-ai-shim"
+        };
         let dir = self.resolve_install_dir()?;
-        let direct = dir.join("agent-ai-shim.exe");
+        let direct = dir.join(bin_name);
         if direct.is_file() {
             return Ok(direct);
         }
-        let local = self.paths.local_bin_dir().join("agent-ai-shim.exe");
+        let local = self.paths.local_bin_dir().join(bin_name);
         if local.is_file() {
             return Ok(local);
         }
         Err(DesktopError::NotFound(format!(
-            "agent-ai-shim.exe not found in `{}` or `{}`",
+            "{bin_name} not found in `{}` or `{}`",
             dir.display(),
             self.paths.local_bin_dir().display()
         )))
     }
 
     pub(super) fn resolve_elevated_helper_exe(&self) -> Result<PathBuf> {
+        let bin_name = if cfg!(windows) {
+            "agent-ai-elevated-helper.exe"
+        } else {
+            "agent-ai-elevated-helper"
+        };
         let dir = self.resolve_install_dir()?;
-        let direct = dir.join("agent-ai-elevated-helper.exe");
+        let direct = dir.join(bin_name);
         if direct.is_file() {
             return Ok(direct);
         }
-        let local = self
-            .paths
-            .local_bin_dir()
-            .join("agent-ai-elevated-helper.exe");
+        let local = self.paths.local_bin_dir().join(bin_name);
         if local.is_file() {
             return Ok(local);
         }
         Err(DesktopError::NotFound(format!(
-            "agent-ai-elevated-helper.exe not found in `{}`",
+            "{bin_name} not found in `{}`",
             dir.display()
         )))
     }
@@ -1562,7 +1569,10 @@ impl AppCoordinator {
                     }
                 };
 
-                let xray_bin = paths.local_bin_dir().join("xray.exe");
+                let xray_bin =
+                    paths
+                        .local_bin_dir()
+                        .join(if cfg!(windows) { "xray.exe" } else { "xray" });
                 let logger_clone = Arc::clone(logger);
                 let started = tokio::task::spawn_blocking(move || {
                     XraySupervisor::start(&xray_bin, &outbound, false, Some(logger_clone))
@@ -1647,7 +1657,11 @@ impl AppCoordinator {
                     return direct_fallback();
                 };
 
-                let wp_bin = paths.local_bin_dir().join("wireproxy.exe");
+                let wp_bin = paths.local_bin_dir().join(if cfg!(windows) {
+                    "wireproxy.exe"
+                } else {
+                    "wireproxy"
+                });
                 let logger_clone = Arc::clone(logger);
                 let started = tokio::task::spawn_blocking(move || {
                     XraySupervisor::start_wireproxy(

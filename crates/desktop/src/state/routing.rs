@@ -863,7 +863,10 @@ impl AppCoordinator {
                 }
             }
         } else {
-            let p = self.paths.local_bin_dir().join("xray.exe");
+            let p =
+                self.paths
+                    .local_bin_dir()
+                    .join(if cfg!(windows) { "xray.exe" } else { "xray" });
             p.is_file().then_some(p)
         };
         let wireproxy_bin = if has_enabled_awg {
@@ -881,7 +884,11 @@ impl AppCoordinator {
                 }
             }
         } else {
-            let p = self.paths.local_bin_dir().join("wireproxy.exe");
+            let p = self.paths.local_bin_dir().join(if cfg!(windows) {
+                "wireproxy.exe"
+            } else {
+                "wireproxy"
+            });
             p.is_file().then_some(p)
         };
         // Use a dedicated temporary slot so `AutoRouter` never drops an old `XraySupervisor`
