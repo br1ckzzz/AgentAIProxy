@@ -3,9 +3,13 @@ use std::path::Path;
 use crate::windows_pac::{reg_delete_value, reg_read_sz, reg_write_sz};
 use crate::{AppManagerError, Result};
 
+#[cfg(windows)]
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
 const RUN_VALUE_NAME: &str = "AgentAIProxy";
+#[cfg(windows)]
 const RUN_ONCE_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
+#[cfg(windows)]
 const BOOT_CLEANUP_VALUE_NAME: &str = "AgentAIProxyBootCleanup";
 
 /// Builds the Windows Run command line for `AgentAIProxy.exe`.
