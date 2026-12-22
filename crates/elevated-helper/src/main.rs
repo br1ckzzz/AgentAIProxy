@@ -53,7 +53,10 @@ impl HelperState {
             dns_router: None,
             dns_server: None,
             wintun_router: None,
+            #[cfg(windows)]
             winws: WinwsManager::default(),
+            #[cfg(not(windows))]
+            winws: WinwsManager,
             dns_snapshot: None,
             nrpt_active: false,
             manual_dns_active: false,
