@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::ptr::{null, null_mut};
 use std::sync::RwLock;
 

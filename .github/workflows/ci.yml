@@ -109,13 +109,11 @@ jobs:
           cat /tmp/clippy.log
           if [ "$RC" -ne 0 ]; then
             python3 - <<'PY'
-          import pathlib, re
-          text = pathlib.Path("/tmp/clippy.log").read_text(errors="replace")
-          lines = [l for l in text.splitlines() if re.search(r"(error(\[|:)|warning:|could not compile)", l)]
-          if not lines:
-              lines = text.splitlines()[-30:]
-          for i in range(0, min(len(lines), 60), 10):
-              chunk = "\n".join(lines[i:i+10])
+          import pathlib
+          lines = pathlib.Path("/tmp/clippy.log").read_text(errors="replace").splitlines()
+          tail = lines[-40:]
+          for i in range(0, len(tail), 10):
+              chunk = "\n".join(tail[i:i+10])
               esc = chunk.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
               print(f"::error title=clippy-{i//10+1}::{esc}")
           PY
