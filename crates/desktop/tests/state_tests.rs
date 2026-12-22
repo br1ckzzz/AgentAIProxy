@@ -769,14 +769,19 @@ async fn update_app_paths_persists_overrides_and_resets_cleanly() {
                 is_cli: false,
             })
             .unwrap();
+        let shim_name = if cfg!(windows) {
+            "agent-ai-shim.exe"
+        } else {
+            "agent-ai-shim"
+        };
         let shim_err = coord
             .setup_app_cmd(&custom_app.id)
             .await
-            .expect_err("missing agent-ai-shim.exe must fail cleanly instead of writing broken shims");
-        assert!(shim_err.to_string().contains("agent-ai-shim.exe"));
+            .expect_err("missing agent-ai-shim must fail cleanly instead of writing broken shims");
+        assert!(shim_err.to_string().contains(shim_name));
 
-        // Stage a test agent-ai-shim.exe in isolated local/bin so setup & rollback can proceed
-        let test_shim = tmp.path().join("local").join("bin").join("agent-ai-shim.exe");
+        // Stage a test agent-ai-shim in isolated local/bin so setup & rollback can proceed
+        let test_shim = tmp.path().join("local").join("bin").join(shim_name);
         std::fs::create_dir_all(test_shim.parent().unwrap()).unwrap();
         std::fs::write(&test_shim, b"MZ-test-shim").unwrap();
 
@@ -1375,11 +1380,11 @@ async fn route_pinning_blocks_autoroute_until_unpinned_and_custom_app_requires_r
         std::fs::create_dir_all(custom_exe.parent().unwrap()).unwrap();
         std::fs::write(&custom_exe, b"exe").unwrap();
         std::fs::write(&custom_cfg, b"{}").unwrap();
-        let test_shim = tmp
-            .path()
-            .join("local")
-            .join("bin")
-            .join("agent-ai-shim.exe");
+        let test_shim = tmp.path().join("local").join("bin").join(if cfg!(windows) {
+            "agent-ai-shim.exe"
+        } else {
+            "agent-ai-shim"
+        });
         std::fs::create_dir_all(test_shim.parent().unwrap()).unwrap();
         std::fs::write(&test_shim, b"MZ-test-shim").unwrap();
 

@@ -371,9 +371,19 @@ async fn spawn_mock_github_server(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn github_release_check_supports_pat_prereleases_and_verified_download() {
+    let stable_asset = if cfg!(target_os = "linux") {
+        "AgentAIProxy-v0.1.5-linux-x64.tar.gz"
+    } else {
+        "AgentAIProxy-v0.1.5-windows-x64.zip"
+    };
+    let rc_asset = if cfg!(target_os = "linux") {
+        "AgentAIProxy-v0.2.0-rc.1-linux-x64.tar.gz"
+    } else {
+        "AgentAIProxy-v0.2.0-rc.1-windows-x64.zip"
+    };
     let payload = b"fake-zip-release-payload-bytes".to_vec();
     let digest = hex_sha256(&payload);
-    let checksums_body = format!("{digest}  AgentAIProxy-v0.2.0-rc.1-windows-x64.zip\n");
+    let checksums_body = format!("{digest}  {rc_asset}\n");
 
     // We need the base URL inside the JSON response, so bind first or use a two-step placeholder:
     // Actually we can bind a listener, format base_url, and populate routes before spawning!
@@ -389,7 +399,7 @@ async fn github_release_check_supports_pat_prereleases_and_verified_download() {
         "body": "Stable release",
         "assets": [
             {
-                "name": "AgentAIProxy-v0.1.5-windows-x64.zip",
+                "name": stable_asset,
                 "browser_download_url": format!("{base_url}/dl/stable.zip"),
                 "url": format!("{base_url}/repos/br1ckzzz/AgentAIProxy/releases/assets/1001")
             },
@@ -411,7 +421,7 @@ async fn github_release_check_supports_pat_prereleases_and_verified_download() {
             "body": "Release candidate",
             "assets": [
                 {
-                    "name": "AgentAIProxy-v0.2.0-rc.1-windows-x64.zip",
+                    "name": rc_asset,
                     "browser_download_url": format!("{base_url}/dl/rc.zip")
                 },
                 {
@@ -529,10 +539,7 @@ async fn github_release_check_supports_pat_prereleases_and_verified_download() {
             stable_public.asset_url.as_deref(),
             Some(format!("{base_url}/dl/stable.zip").as_str())
         );
-        assert_eq!(
-            stable_public.asset_name.as_deref(),
-            Some("AgentAIProxy-v0.1.5-windows-x64.zip")
-        );
+        assert_eq!(stable_public.asset_name.as_deref(), Some(stable_asset));
 
         // 1b. Stable check with PAT (opaque GitHub API asset URL still preserves asset_name)
         let stable = updater::check_github_release_with_base(
@@ -554,10 +561,7 @@ async fn github_release_check_supports_pat_prereleases_and_verified_download() {
             stable.asset_url.as_deref(),
             Some(format!("{base_url}/repos/br1ckzzz/AgentAIProxy/releases/assets/1001").as_str())
         );
-        assert_eq!(
-            stable.asset_name.as_deref(),
-            Some("AgentAIProxy-v0.1.5-windows-x64.zip")
-        );
+        assert_eq!(stable.asset_name.as_deref(), Some(stable_asset));
 
         // 2. Prerelease check
         let pre = updater::check_github_release_with_base(
@@ -571,10 +575,7 @@ async fn github_release_check_supports_pat_prereleases_and_verified_download() {
         assert!(pre.error.is_none(), "unexpected error: {:?}", pre.error);
         assert!(pre.update_available);
         assert_eq!(pre.latest_version.as_deref(), Some("v0.2.0-rc.1"));
-        assert_eq!(
-            pre.asset_name.as_deref(),
-            Some("AgentAIProxy-v0.2.0-rc.1-windows-x64.zip")
-        );
+        assert_eq!(pre.asset_name.as_deref(), Some(rc_asset));
 
         // Verify Authorization header was sent
         let reqs = recorded.lock().unwrap().clone();
@@ -588,7 +589,7 @@ async fn github_release_check_supports_pat_prereleases_and_verified_download() {
         let downloaded = updater::download_and_verify_release(
             pre.asset_url.as_deref().unwrap(),
             pre.checksums_url.as_deref().unwrap(),
-            "AgentAIProxy-v0.2.0-rc.1-windows-x64.zip",
+            rc_asset,
             dir.path(),
             Some("ghp_test_token_value"),
         )

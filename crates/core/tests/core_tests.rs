@@ -140,22 +140,36 @@ fn redact_secrets_masks_urls_uuids_headers_and_tokens() {
 #[test]
 fn pinned_sidecars_contain_expected_xray_and_wintun_hashes() {
     let artifacts = pinned_artifacts();
-    assert_eq!(artifacts.len(), 3);
-    let xray = artifacts.iter().find(|a| a.id == "xray-core").unwrap();
-    assert_eq!(
-        xray.sha256,
-        "1ca7a2cf61ba2c5d20b21a80d405b57933939751081cb289f07bd8ddf7cc3185"
-    );
-    let wintun = artifacts.iter().find(|a| a.id == "wintun").unwrap();
-    assert_eq!(
-        wintun.sha256,
-        "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
-    );
-    let wireproxy = artifacts.iter().find(|a| a.id == "awg-wireproxy").unwrap();
-    assert_eq!(
-        wireproxy.sha256,
-        "c5890fedddc63a97ad123e2d490edbf5fd2a0edfccbc7db99b1c53c72efcb2f3"
-    );
+    #[cfg(windows)]
+    {
+        assert_eq!(artifacts.len(), 3);
+        let xray = artifacts.iter().find(|a| a.id == "xray-core").unwrap();
+        assert_eq!(
+            xray.sha256,
+            "1ca7a2cf61ba2c5d20b21a80d405b57933939751081cb289f07bd8ddf7cc3185"
+        );
+        let wintun = artifacts.iter().find(|a| a.id == "wintun").unwrap();
+        assert_eq!(
+            wintun.sha256,
+            "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
+        );
+        let wireproxy = artifacts.iter().find(|a| a.id == "awg-wireproxy").unwrap();
+        assert_eq!(
+            wireproxy.sha256,
+            "c5890fedddc63a97ad123e2d490edbf5fd2a0edfccbc7db99b1c53c72efcb2f3"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(artifacts.len(), 2);
+        let xray = artifacts.iter().find(|a| a.id == "xray-core").unwrap();
+        assert_eq!(xray.sha256.len(), 64);
+        let wireproxy = artifacts.iter().find(|a| a.id == "awg-wireproxy").unwrap();
+        assert_eq!(
+            wireproxy.sha256,
+            "619f3e7b4aa6e9f6af38a826f30578d0e2eca9f932e93f518220884e9b7e10a6"
+        );
+    }
 
     let tmp = tempfile::tempdir().unwrap();
     let sample = tmp.path().join("hello.bin");

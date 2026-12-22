@@ -447,10 +447,18 @@ fn cli_shim_setup_and_rollback_creates_and_removes_agent_git_shim() {
         &[],
     )
     .unwrap();
-    let expected_shim = shims_dir.join("agent-git.cmd");
+    let expected_shim = shims_dir.join(if cfg!(windows) {
+        "agent-git.cmd"
+    } else {
+        "agent-git"
+    });
     assert_eq!(report.created_shims, vec![expected_shim.clone()]);
     let content = std::fs::read_to_string(&expected_shim).unwrap();
-    assert!(content.contains("--launch agent-git -- %*"));
+    if cfg!(windows) {
+        assert!(content.contains("--launch agent-git -- %*"));
+    } else {
+        assert!(content.contains("--launch agent-git -- \"$@\""));
+    }
 
     rollback_app(&git_app, &backup_dir).unwrap();
     assert!(!expected_shim.exists());
@@ -1542,6 +1550,7 @@ fn setup_app_refuses_empty_manifest_for_msix_without_config_or_shortcuts() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn setup_app_creates_verifies_and_rolls_back_launcher_shortcut_for_msix_app() {
     let tmp = tempfile::tempdir().unwrap();

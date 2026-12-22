@@ -1192,7 +1192,13 @@ fn candidate_paths(roots: &ScanRoots, specs: &[(RootKind, &str)]) -> Vec<PathBuf
                 RootKind::ProgramFiles => roots.program_files.as_ref(),
                 RootKind::ProgramFilesX86 => roots.program_files_x86.as_ref(),
             }?;
-            Some(base.join(rel))
+            let mut path = base.clone();
+            for part in rel.split(['\\', '/']) {
+                if !part.is_empty() {
+                    path.push(part);
+                }
+            }
+            Some(path)
         })
         .collect()
 }
