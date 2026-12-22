@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   activateAndVerifyProfile,
+  checkModelResponseLive,
   checkUpdates,
   downloadAndApplyUpdate,
   getAppState,
@@ -25,6 +26,7 @@ import {
   setProxyAllForeign,
   setRoutePinned,
   setTheme,
+  setUiMode,
   toggleSplitWintun,
 } from "./api/tauri";
 import { ONBOARDING_STORAGE_KEY, OnboardingModal } from "./components/OnboardingModal";
@@ -35,6 +37,7 @@ import { ConnectionPage } from "./pages/ConnectionPage";
 import { DiagnosticsPage } from "./pages/DiagnosticsPage";
 import { DnsPage } from "./pages/DnsPage";
 import { LogsPage } from "./pages/LogsPage";
+import { SimpleHomePage } from "./pages/SimpleHomePage";
 import type {
   AiService,
   AppEntry,
@@ -43,13 +46,16 @@ import type {
   DnsBenchRow,
   DnsServerConfig,
   LogEntry,
+  ModelResponseCheckResult,
   ProxyProfileView,
   ScanProgress,
   TabId,
   ThemeMode,
   TrafficEvent,
+  UiMode,
   UpdateStatus,
 } from "./types/backend";
+import { humanizeMessage } from "./utils/humanizeError";
 
 const AUTO_APPLY_STORAGE_KEY = "agentaiproxy.auto_apply_launch";
 
@@ -66,6 +72,23 @@ interface ToastItem {
   id: number;
   kind: "info" | "success" | "warn" | "error";
   text: string;
+  expanded?: boolean;
+}
+
+function getHeaderTitle(uiMode: UiMode, activeTab: TabId): string {
+  if (uiMode === "simple" || activeTab === "apps") return "AgentAIProxy";
+  switch (activeTab) {
+    case "connection":
+      return "Подключение и узлы";
+    case "accounts":
+      return "Аккаунты";
+    case "dns":
+      return "DNS и NRPT";
+    case "logs":
+      return "Журнал и трафик";
+    case "diagnostics":
+      return "Диагностика";
+  }
 }
 
 const MAX_UI_LOGS = 2000;
@@ -105,6 +128,7 @@ function applyDocumentTheme(mode: ThemeMode) {
 
 export function App() {
   const [activeTab, setActiveTab] = useState<TabId>("apps");
+  const [uiMode, setUiModeState] = useState<UiMode>("simple");
   const [state, setState] = useState<AppStateSnapshot | null>(null);
   const [initError, setInitError] = useState<string | null>(null);
   const [apps, setApps] = useState<AppEntry[]>([]);
@@ -114,6 +138,8 @@ export function App() {
   const [trafficEvents, setTrafficEvents] = useState<TrafficEvent[]>([]);
   const [selectedService, setSelectedService] = useState<AiService>("antigravity");
   const [autoApplyLaunch, setAutoApplyLaunch] = useState<boolean>(readAutoApplyPreference);
+  const [modelCheckResult, setModelCheckResult] = useState<ModelResponseCheckResult | null>(null);
+  const [checkingModels, setCheckingModels] = useState(false);
 
   const [scanningApps, setScanningApps] = useState(false);
   const scanSeqRef = useRef(0);
@@ -141,18 +167,53 @@ export function App() {
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeq = useRef(1);
+  const toastTimersRef = useRef<Map<number, number>>(new Map());
 
-  const notify = useCallback((kind: ToastItem["kind"], text: string) => {
-    const id = toastSeq.current++;
-    setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
-    window.setTimeout(() => {
+  const clearToastTimer = useCallback((id: number) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+  }, []);
+
+  const dismissToast = useCallback(
+    (id: number) => {
+      clearToastTimer(id);
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 5200);
+    },
+    [clearToastTimer],
+  );
+
+  const notify = useCallback(
+    (kind: ToastItem["kind"], text: string) => {
+      const id = toastSeq.current++;
+      setToasts((prev) => [...prev.slice(-3), { id, kind, text, expanded: false }]);
+      const timer = window.setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        setToasts((prev) => prev.filter((t) => t.id !== id || t.expanded));
+      }, kind === "error" ? 7500 : 5200);
+      toastTimersRef.current.set(id, timer);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        window.clearTimeout(timer);
+      }
+      timers.clear();
+    };
   }, []);
 
   const refreshState = useCallback(async () => {
     const snap = await getAppState();
     setState(snap);
+    if (snap.ui_mode) {
+      setUiModeState(snap.ui_mode);
+    }
     setIncludePrereleases(snap.check_prereleases);
     if (snap.latest_update) {
       setUpdateStatus(snap.latest_update);
@@ -204,6 +265,9 @@ export function App() {
       ]);
       if (isCancelled()) return;
       setState(snap);
+      if (snap.ui_mode) {
+        setUiModeState(snap.ui_mode);
+      }
       setIncludePrereleases(snap.check_prereleases);
       if (snap.latest_update) setUpdateStatus(snap.latest_update);
       setProfiles(profs);
@@ -328,6 +392,44 @@ export function App() {
     }
   };
 
+  const handleChangeUiMode = async (mode: UiMode) => {
+    setUiModeState(mode);
+    setState((prev) => (prev ? { ...prev, ui_mode: mode } : prev));
+    if (mode === "simple" && activeTab !== "apps" && activeTab !== "accounts") {
+      setActiveTab("apps");
+    }
+    try {
+      const applied = await setUiMode(mode);
+      setUiModeState(applied);
+      setState((prev) => (prev ? { ...prev, ui_mode: applied } : prev));
+    } catch (err) {
+      notify("error", `Не удалось переключить режим: ${String(err)}`);
+    }
+  };
+
+  const handleCheckModelsLive = async () => {
+    setCheckingModels(true);
+    try {
+      const res = await checkModelResponseLive(null);
+      setModelCheckResult(res);
+      if (res.ok) {
+        notify("success", "Модели отвечают стабильно — разрыва подключения не было.");
+      } else {
+        const hasGeo = res.items.some((i) => i.geo_blocked);
+        notify(
+          "warn",
+          hasGeo
+            ? "Сервер попал под региональное ограничение ИИ-сервиса. Нажмите «Автоподбор», чтобы найти другой маршрут."
+            : "Некоторые ИИ-сервисы не ответили. Проверьте маршрут или выберите другой узел.",
+        );
+      }
+    } catch (err) {
+      notify("error", `Не удалось проверить ответ модели: ${String(err)}`);
+    } finally {
+      setCheckingModels(false);
+    }
+  };
+
   const handleCheckUpdates = async (prereleases: boolean) => {
     setCheckingUpdate(true);
     try {
@@ -386,6 +488,26 @@ export function App() {
     }
   }, []);
 
+  const maybeAutoEnableKillSwitch = useCallback(async (route: AppStateSnapshot["route"]) => {
+    const profileId = route.active_profile_id;
+    if (
+      !route.route_ready ||
+      route.bridge_paused ||
+      route.kill_switch_enabled ||
+      !profileId ||
+      profileId === "direct" ||
+      profileId === "smart-dns"
+    ) {
+      return false;
+    }
+    try {
+      await setKillSwitch(true);
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
   const handleRunAutoRoute = async () => {
     if (!state) return;
     setAutoRouting(true);
@@ -396,15 +518,67 @@ export function App() {
         state.route.public_pool_enabled,
         autoApplyLaunch,
       );
+      const killSwitchAutoEnabled =
+        uiMode === "simple" && res.probe.ok
+          ? await maybeAutoEnableKillSwitch(res.route)
+          : false;
       await refreshAll();
       if (res.launch_prep && res.launch_prep.configured_apps.length > 0) {
         await refreshApps();
       }
-      notify(res.probe.ok ? "success" : "warn", res.summary_message);
+      notify(
+        res.probe.ok ? "success" : "warn",
+        killSwitchAutoEnabled
+          ? `${res.summary_message} Защита Kill Switch включена автоматически.`
+          : res.summary_message,
+      );
     } catch (err) {
       notify("error", `Автоподбор маршрута не удался: ${String(err)}`);
     } finally {
       setAutoRouting(false);
+      setAutoRouteProgress(null);
+    }
+  };
+
+  const handleSimpleStart = async () => {
+    if (!state) return;
+    setTogglingConnection(true);
+    setAutoRouteProgress(null);
+    try {
+      const pinned = Boolean(state.route.route_pinned);
+      const activeProfileId = state.route.active_profile_id;
+      const res =
+        pinned && activeProfileId
+          ? await activateAndVerifyProfile(activeProfileId, selectedService, true)
+          : await runAutoRouteAndPrepare(
+              selectedService,
+              state.route.public_pool_enabled,
+              true,
+            );
+      const killSwitchAutoEnabled = res.probe.ok
+        ? await maybeAutoEnableKillSwitch(res.route)
+        : false;
+      await refreshAll();
+      if (res.launch_prep && res.launch_prep.configured_apps.length > 0) {
+        await refreshApps();
+      }
+      if (res.probe.ok) {
+        notify(
+          "success",
+          killSwitchAutoEnabled
+            ? `${res.summary_message} Защита Kill Switch включена автоматически.`
+            : res.summary_message,
+        );
+      } else {
+        notify(
+          "warn",
+          `${res.summary_message} Запуск программ заблокирован, пока не будет найден рабочий маршрут.`,
+        );
+      }
+    } catch (err) {
+      notify("error", `Не удалось включить обход: ${String(err)}`);
+    } finally {
+      setTogglingConnection(false);
       setAutoRouteProgress(null);
     }
   };
@@ -415,12 +589,19 @@ export function App() {
       const next = await setBridgeConnected(connected);
       await refreshAll();
       if (connected) {
-        notify(
-          "success",
-          next.split_wintun_enabled
-            ? "Обход подключён (PAC, Proxy ENV и Split-Tunnel Wintun активны)."
-            : "Обход подключён.",
-        );
+        if (next.route_ready) {
+          notify(
+            "success",
+            next.split_wintun_enabled
+              ? "Обход подключён и проверен (PAC, Proxy ENV и Split-Tunnel Wintun активны)."
+              : "Обход подключён и проверен (PAC и Proxy ENV активны).",
+          );
+        } else {
+          notify(
+            "warn",
+            "Сервер не прошёл проверку — запуск программ заблокирован. Выберите другой узел или нажмите «Автоподбор маршрута».",
+          );
+        }
       } else {
         notify("info", "Соединение с мостом остановлено — весь трафик идёт напрямую.");
       }
@@ -599,19 +780,54 @@ export function App() {
 
   const toastStack = (
     <div className="toast-stack" role="status" aria-live="polite">
-      {toasts.map((t) => (
-        <div key={t.id} className={`toast ${t.kind}`} role={t.kind === "error" ? "alert" : undefined}>
-          <span>{t.text}</span>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            aria-label="Закрыть уведомление"
-            onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
+      {toasts.map((t) => {
+        const h = humanizeMessage(t.text, t.kind);
+        const showTitle =
+          t.kind === "error" || t.kind === "warn" || Boolean(h.technical);
+        return (
+          <div
+            key={t.id}
+            className={`toast ${t.kind}`}
+            role={t.kind === "error" ? "alert" : undefined}
           >
-            ✕
-          </button>
-        </div>
-      ))}
+            <div className="toast-body">
+              {showTitle && <div className="toast-title">{h.title}</div>}
+              <div className="toast-explanation">{h.explanation}</div>
+              {h.technical && h.technical !== h.explanation && (
+                <details
+                  className="toast-details"
+                  open={Boolean(t.expanded)}
+                  onToggle={(e) => {
+                    const isOpen = e.currentTarget.open;
+                    if (isOpen) {
+                      clearToastTimer(t.id);
+                    }
+                    setToasts((prev) =>
+                      prev.map((item) =>
+                        item.id === t.id ? { ...item, expanded: isOpen } : item,
+                      ),
+                    );
+                  }}
+                >
+                  <summary>Технические детали</summary>
+                  <pre className="toast-tech">{h.technical}</pre>
+                </details>
+              )}
+            </div>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm toast-close"
+              aria-label="Закрыть уведомление"
+              onClick={() => dismissToast(t.id)}
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                <path d="M18 6L6 18" />
+                <path d="M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
+        );
+      })}
     </div>
   );
 
@@ -641,9 +857,28 @@ export function App() {
     );
   }
 
+  const bridgePaused = Boolean(state.route.bridge_paused);
+  const killTripped = Boolean(state.route.kill_switch_tripped);
+  const routeReady = Boolean(state.route.route_ready);
+  const bridgePillText = killTripped
+    ? "Kill Switch: блок"
+    : bridgePaused
+      ? "Мост на паузе"
+      : !routeReady
+        ? "Маршрут не проверен"
+        : state.route.kill_switch_enabled
+          ? "Защита активна · Kill Switch"
+          : "Подключено · .ru напрямую";
+  const bridgePillTone = killTripped
+    ? "danger"
+    : bridgePaused || !routeReady
+      ? "warn"
+      : "ok";
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell mode-${uiMode}`}>
       <Sidebar
+        uiMode={uiMode}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         theme={state.theme}
@@ -662,7 +897,87 @@ export function App() {
       />
 
       <main className="main-viewport">
-        {activeTab === "apps" && (
+        <header className="top-bar">
+          <div className="top-bar-left">
+            <h1 className="top-bar-title">{getHeaderTitle(uiMode, activeTab)}</h1>
+            <div className="mode-switch" role="group" aria-label="Режим интерфейса">
+              <button
+                type="button"
+                className={`mode-switch-btn${uiMode === "simple" ? " active" : ""}`}
+                aria-pressed={uiMode === "simple"}
+                onClick={() => void handleChangeUiMode("simple")}
+              >
+                Простой
+              </button>
+              <button
+                type="button"
+                className={`mode-switch-btn${uiMode === "extended" ? " active" : ""}`}
+                aria-pressed={uiMode === "extended"}
+                onClick={() => void handleChangeUiMode("extended")}
+              >
+                Расширенный
+              </button>
+            </div>
+          </div>
+
+          <div className="top-bar-right">
+            <span className={`bridge-status-pill tone-${bridgePillTone}`}>
+              <span className={`bridge-dot tone-${bridgePillTone}`} aria-hidden="true" />
+              <span>{bridgePillText}</span>
+            </span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm top-theme-btn"
+              title={
+                state.theme === "light"
+                  ? "Переключить на тёмную тему"
+                  : "Переключить на светлую тему"
+              }
+              aria-label={
+                state.theme === "light"
+                  ? "Переключить на тёмную тему"
+                  : "Переключить на светлую тему"
+              }
+              onClick={() =>
+                void handleChangeTheme(state.theme === "light" ? "dark" : "light")
+              }
+            >
+              {state.theme === "light" ? (
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+                </svg>
+              ) : (
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+                </svg>
+              )}
+            </button>
+          </div>
+        </header>
+
+        <div className="main-content">
+        {activeTab === "apps" && uiMode === "simple" && (
+          <SimpleHomePage
+            route={state.route}
+            apps={apps}
+            autoRouting={autoRouting}
+            togglingConnection={togglingConnection}
+            togglingMode={togglingMode}
+            modelCheckResult={modelCheckResult}
+            checkingModels={checkingModels}
+            onCheckModels={() => void handleCheckModelsLive()}
+            onRunAutoRoute={() => void handleRunAutoRoute()}
+            onSimpleStart={() => void handleSimpleStart()}
+            onToggleConnection={(connected) => void handleToggleConnection(connected)}
+            onTogglePin={(pinned) => void handleTogglePin(pinned)}
+            onScanApps={refreshApps}
+            onRefreshState={refreshState}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === "apps" && uiMode === "extended" && (
           <AppsPage
             route={state.route}
             blockUpdaters={state.routing.block_updater_domains}
@@ -674,6 +989,9 @@ export function App() {
             autoRouteProgress={autoRouteProgress}
             togglingConnection={togglingConnection}
             togglingMode={togglingMode}
+            modelCheckResult={modelCheckResult}
+            checkingModels={checkingModels}
+            onCheckModels={() => void handleCheckModelsLive()}
             onRunAutoRoute={() => void handleRunAutoRoute()}
             onVerifyPinnedRoute={() => void handleVerifyPinnedRoute()}
             onToggleConnection={(connected) => void handleToggleConnection(connected)}
@@ -746,10 +1064,21 @@ export function App() {
 
         <OnboardingModal
           open={guideOpen}
+          currentMode={uiMode}
+          onSelectMode={(mode) => void handleChangeUiMode(mode)}
           onClose={handleCloseGuide}
-          onOpenConnection={() => setActiveTab("connection")}
-          onSelectTab={(tab) => setActiveTab(tab)}
+          onOpenConnection={() => {
+            void handleChangeUiMode("extended");
+            setActiveTab("connection");
+          }}
+          onSelectTab={(tab) => {
+            if (tab !== "apps" && tab !== "accounts") {
+              void handleChangeUiMode("extended");
+            }
+            setActiveTab(tab);
+          }}
         />
+        </div>
         {toastStack}
       </main>
     </div>

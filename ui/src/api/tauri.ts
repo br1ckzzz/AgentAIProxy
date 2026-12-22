@@ -19,8 +19,11 @@ import type {
   DpiStrategy,
   EndpointProbeDetail,
   ExternalProxyScanResult,
+  ImportBundleReport,
   LogEntry,
   ManualDnsApplyResult,
+  ModelResponseCheckResult,
+  NrptHealthStatus,
   ProfilePingResult,
   ProxyProfileView,
   RecoveryReport,
@@ -38,6 +41,7 @@ import type {
   SystemConflictReport,
   ThemeMode,
   TrafficEvent,
+  UiMode,
   UpdateStatus,
   VerifiedTunnel,
   VerifyReport,
@@ -62,8 +66,9 @@ async function callBackend<T>(cmd: string, args?: Record<string, unknown>, fallb
 // =============================================================================
 
 const PREVIEW_STATE: AppStateSnapshot = {
-  version: "0.5.8",
+  version: "0.6.2",
   theme: "dark",
+  ui_mode: "simple",
   check_prereleases: false,
   github_pat_configured: false,
   route: {
@@ -295,6 +300,73 @@ export const getAppState = (): Promise<AppStateSnapshot> =>
 export const setTheme = (theme: ThemeMode): Promise<ThemeMode> =>
   callBackend("set_theme", { theme }, () => theme);
 
+export const setUiMode = (mode: UiMode): Promise<UiMode> =>
+  callBackend("set_ui_mode", { mode }, () => mode);
+
+export const checkModelResponseLive = (
+  service?: AiService | null,
+): Promise<ModelResponseCheckResult> =>
+  callBackend(
+    "check_model_response_live",
+    { service: service ?? null },
+    () => ({
+      ok: true,
+      exit_ip: "203.0.113.10",
+      exit_country: "NL",
+      checked_at_ms: Date.now(),
+      items: [
+        {
+          service: "antigravity",
+          label: "Antigravity / Gemini",
+          ok: true,
+          http_status: 200,
+          latency_ms: 142,
+          geo_blocked: false,
+          summary_ru: "Отвечает (предпросмотр)",
+          technical_detail: "Preview mode",
+        },
+        {
+          service: "codex",
+          label: "ChatGPT / Codex",
+          ok: true,
+          http_status: 200,
+          latency_ms: 168,
+          geo_blocked: false,
+          summary_ru: "Отвечает (предпросмотр)",
+          technical_detail: "Preview mode",
+        },
+      ],
+    }),
+  );
+
+export const exportSettingsBundle = (
+  includeSecrets: boolean,
+  destPath?: string | null,
+): Promise<string> =>
+  callBackend(
+    "export_settings_bundle",
+    { includeSecrets, destPath: destPath ?? null },
+    () => "preview-bundle.json",
+  );
+
+export const importSettingsBundle = (path: string): Promise<ImportBundleReport> =>
+  callBackend("import_settings_bundle", { path }, () => ({
+    imported_profiles: 0,
+    updated_profiles: 0,
+    imported_domains: 0,
+    included_secrets: false,
+  }));
+
+export const checkNrptEffective = (): Promise<NrptHealthStatus> =>
+  callBackend("check_nrpt_effective", undefined, () => ({
+    rules_present: false,
+    effective: false,
+    test_domain: "api.openai.com",
+    resolved_ips: [],
+    summary_ru: "Режим предпросмотра в браузере",
+    technical_detail: "Preview mode",
+  }));
+
 export const setAutostartSettings = (input: {
   enabled: boolean;
   bypassMode: AutostartBypassMode;
@@ -316,8 +388,8 @@ export const setAutostartSettings = (input: {
 
 export const checkUpdates = (includePrereleases?: boolean): Promise<UpdateStatus> =>
   callBackend("check_updates", { includePrereleases }, () => ({
-    current_version: "0.5.8",
-    latest_version: "0.5.8",
+    current_version: "0.6.2",
+    latest_version: "0.6.2",
     update_available: false,
     release_url: "https://github.com/br1ckzzz/AgentAIProxy/releases",
     asset_url: null,

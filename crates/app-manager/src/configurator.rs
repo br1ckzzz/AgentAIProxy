@@ -1152,6 +1152,144 @@ struct ShortcutInfo {
     icon_location: String,
 }
 
+/// Returns `true` if a Windows shortcut `IconLocation` string has no explicit icon path
+/// (e.g. `""`, `"   "`, `",0"`, `" ,0"`, or `","`).
+pub fn is_unset_shortcut_icon(icon: &str) -> bool {
+    let trimmed = icon.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    match trimmed.split_once(',') {
+        Some((path_part, _)) => path_part.trim().is_empty(),
+        None => false,
+    }
+}
+
+fn is_non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+fn find_first_exe_in_dir(dir: &Path) -> Option<PathBuf> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                && is_non_empty_file(p)
+        })
+        .collect();
+    entries.sort();
+    entries.into_iter().next()
+}
+
+fn resolve_msix_icon_exe_in_location(install_location: &Path, alias_name: &str) -> Option<PathBuf> {
+    if !install_location.is_dir() {
+        return None;
+    }
+    let manifest_path = install_location.join("AppxManifest.xml");
+    if let Ok(xml) = std::fs::read_to_string(&manifest_path) {
+        let meta = crate::scanner::parse_appx_manifest_metadata(&xml);
+        if let Some(rel_exe) = meta.executable {
+            let candidate = install_location.join(rel_exe.trim_start_matches(['/', '\\']));
+            if is_non_empty_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    let direct = install_location.join(alias_name);
+    if is_non_empty_file(&direct) {
+        return Some(direct);
+    }
+
+    let app_dir = install_location.join("app");
+    if app_dir.is_dir() {
+        let app_match = app_dir.join(alias_name);
+        if is_non_empty_file(&app_match) {
+            return Some(app_match);
+        }
+        if let Some(first_exe) = find_first_exe_in_dir(&app_dir) {
+            return Some(first_exe);
+        }
+    }
+
+    find_first_exe_in_dir(install_location)
+}
+
+fn resolve_msix_icon_exe(alias_exe: &Path) -> Option<PathBuf> {
+    let alias_name = alias_exe.file_name()?.to_str()?.trim();
+    if alias_name.is_empty() {
+        return None;
+    }
+    let alias_stem = alias_exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(alias_name)
+        .trim();
+    let parent_pfn = alias_exe
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.eq_ignore_ascii_case("WindowsApps") && n.contains('_'))
+        .unwrap_or("");
+
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$aliasName = $env:AGENT_AI_ALIAS_NAME
+$aliasStem = $env:AGENT_AI_ALIAS_STEM
+$pfn = $env:AGENT_AI_ALIAS_PFN
+$locations = @()
+if ($pfn) {
+    $pkg = Get-AppxPackage | Where-Object { $_.PackageFamilyName -ieq $pfn } | Select-Object -First 1
+    if ($pkg -and $pkg.InstallLocation) {
+        $locations += [string]$pkg.InstallLocation
+    }
+}
+if ($locations.Count -eq 0 -and $aliasName) {
+    $pkgs = Get-AppxPackage | Where-Object { $_.InstallLocation }
+    foreach ($pkg in $pkgs) {
+        $manifest = Join-Path $pkg.InstallLocation 'AppxManifest.xml'
+        if ((Test-Path -LiteralPath $manifest) -and (Select-String -LiteralPath $manifest -SimpleMatch $aliasName -Quiet)) {
+            $locations += [string]$pkg.InstallLocation
+        }
+    }
+}
+if ($locations.Count -eq 0 -and $aliasStem) {
+    $pkg = Get-AppxPackage | Where-Object { $_.InstallLocation -and $_.Name -like "*$aliasStem*" } | Select-Object -First 1
+    if ($pkg -and $pkg.InstallLocation) {
+        $locations += [string]$pkg.InstallLocation
+    }
+}
+$locations -join "`n"
+"#;
+
+    let stdout = run_powershell_with_env(
+        script,
+        &[
+            ("AGENT_AI_ALIAS_NAME", alias_name),
+            ("AGENT_AI_ALIAS_STEM", alias_stem),
+            ("AGENT_AI_ALIAS_PFN", parent_pfn),
+        ],
+    )
+    .ok()?;
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(real_exe) = resolve_msix_icon_exe_in_location(Path::new(trimmed), alias_name) {
+            return Some(real_exe);
+        }
+    }
+    None
+}
+
 fn apply_shortcut_setup(
     app_id: &str,
     target_exe: &Path,
@@ -1215,7 +1353,7 @@ fn apply_shortcut_setup(
         } else {
             record.original_workdir.clone()
         };
-        let icon = if record.original_icon.trim().is_empty() {
+        let icon = if is_unset_shortcut_icon(&record.original_icon) {
             format!("{},0", target_exe.display())
         } else {
             record.original_icon.clone()
@@ -1296,7 +1434,11 @@ fn create_launcher_shortcut(
             .map(|m| m.len() == 0)
             .unwrap_or(false);
         let icon = if is_zero_byte_alias {
-            format!("{},0", shim_exe.display())
+            if let Some(real_exe) = resolve_msix_icon_exe(target_exe) {
+                format!("{},0", real_exe.display())
+            } else {
+                format!("{},0", shim_exe.display())
+            }
         } else {
             format!("{},0", target_exe.display())
         };

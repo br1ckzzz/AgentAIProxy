@@ -15,8 +15,10 @@ const GEO_BLOCK_MARKERS: &[&str] = &[
     "unsupported_location",
     "unsupported_country",
     "not available in your country",
+    "not available in your region",
     "country_not_supported",
     "region is not supported",
+    "region not supported",
     "not supported in your region",
     "location_not_supported",
 ];

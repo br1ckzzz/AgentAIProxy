@@ -2142,3 +2142,64 @@ fn parse_user_proxy_input_supports_cabinet_shorthand_and_rejects_invalid() {
         );
     }
 }
+
+#[tokio::test]
+async fn finder_and_probe_reject_region_not_supported_geo_blocks() {
+    assert_eq!(
+        contains_geo_block_marker("HTTP 403: region not supported for this account"),
+        Some("region not supported")
+    );
+    assert_eq!(
+        classify_probe_failure("region not supported"),
+        ProbeFailureKind::GeoBlocked
+    );
+
+    let geo_socks_port = spawn_mock_socks5_relay("api.openai.com", 443).await;
+    let ok_socks_port = spawn_mock_socks5_relay("api.openai.com", 443).await;
+    let geo_uri = format!("socks5h://127.0.0.1:{geo_socks_port}");
+    let ok_uri = format!("socks5h://127.0.0.1:{ok_socks_port}");
+
+    let mut cache = TunnelCache::new();
+    let ok_uri_clone = ok_uri.clone();
+    let found = TunnelFinder::scan_uris_with_verifier(
+        vec![geo_uri, ok_uri.clone()],
+        AiService::Codex,
+        &mut cache,
+        &["RU".to_string()],
+        &|_| {},
+        move |_target, uri, _proto| {
+            let ok_uri = ok_uri_clone.clone();
+            async move {
+                if uri == ok_uri {
+                    ServiceProbeResult {
+                        ok: true,
+                        latency_ms: 50,
+                        exit_ip: Some("203.0.113.10".to_string()),
+                        exit_country: Some("NL".to_string()),
+                        details: vec![EndpointProbeDetail::ok("api.openai.com", 401, 50)],
+                        failure: None,
+                    }
+                } else {
+                    // Even if caller mistakenly marks ok=true, GeoBlocked detail must be rejected.
+                    ServiceProbeResult {
+                        ok: true,
+                        latency_ms: 20,
+                        exit_ip: Some("203.0.113.20".to_string()),
+                        exit_country: Some("DE".to_string()),
+                        details: vec![EndpointProbeDetail::failed(
+                            "api.openai.com",
+                            Some(403),
+                            20,
+                            "region not supported",
+                        )],
+                        failure: None,
+                    }
+                }
+            }
+        },
+    )
+    .await;
+
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].uri, ok_uri);
+}

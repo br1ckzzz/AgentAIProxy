@@ -9,8 +9,8 @@ use agent_ai_proxy_app_manager::{
     scan_installed_apps,
 };
 use agent_ai_proxy_core::{
-    AntigravityAccount, AppPaths, AutostartBypassMode, DpiStrategy, RoutingConfig, SidecarKind,
-    ThemeMode,
+    AiService, AntigravityAccount, AppPaths, AutostartBypassMode, DpiStrategy, RoutingConfig,
+    SidecarKind, ThemeMode, UiMode,
 };
 use agent_ai_proxy_net_engine::autoroute::AutoRouteAttempt;
 use agent_ai_proxy_net_engine::dpi_probe::{DpiProbeReport, DpiStrategyProbeResult};
@@ -197,6 +197,8 @@ pub struct AutostartSettingsView {
 pub struct AppStateSnapshot {
     pub version: String,
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub ui_mode: UiMode,
     pub check_prereleases: bool,
     pub github_pat_configured: bool,
     pub route: RouteStateSnapshot,
@@ -367,4 +369,47 @@ pub struct ActionRouteResult {
     pub dpi_report: Option<DpiProbeReportView>,
     pub launch_prep: Option<LaunchPrepSummary>,
     pub summary_message: String,
+}
+
+/// Result of checking a single AI service endpoint live through the local proxy bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelServiceCheckItem {
+    pub service: AiService,
+    pub label: String,
+    pub ok: bool,
+    pub http_status: Option<u16>,
+    pub latency_ms: u32,
+    pub geo_blocked: bool,
+    pub summary_ru: String,
+    pub technical_detail: String,
+}
+
+/// Result of checking live AI model responses without reconnecting or restarting Xray.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelResponseCheckResult {
+    pub ok: bool,
+    pub exit_ip: Option<String>,
+    pub exit_country: Option<String>,
+    pub checked_at_ms: u64,
+    pub items: Vec<ModelServiceCheckItem>,
+}
+
+/// Result of importing a settings/profiles JSON bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportBundleReport {
+    pub imported_profiles: usize,
+    pub updated_profiles: usize,
+    pub imported_domains: usize,
+    pub included_secrets: bool,
+}
+
+/// Health report for Windows NRPT effective DNS routing into Fake-IP `198.18.0.0/15`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NrptHealthStatus {
+    pub rules_present: bool,
+    pub effective: bool,
+    pub test_domain: String,
+    pub resolved_ips: Vec<String>,
+    pub summary_ru: String,
+    pub technical_detail: String,
 }

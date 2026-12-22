@@ -135,13 +135,88 @@ function formatCheckTime(ts) {
   });
 }
 
-async function getActiveTabUrl() {
+const UNLOCK_SITE_META = {
+  flow: {
+    id: "flow",
+    label: "Google Flow",
+    origins: ["https://flow.google.com"],
+    homeUrl: "https://flow.google.com/"
+  },
+  flowmusic: {
+    id: "flowmusic",
+    label: "Flow Music",
+    origins: ["https://www.flowmusic.app", "https://flowmusic.app"],
+    homeUrl: "https://www.flowmusic.app/"
+  },
+  aistudio: {
+    id: "aistudio",
+    label: "AI Studio",
+    origins: ["https://aistudio.google.com"],
+    homeUrl: "https://aistudio.google.com/"
+  }
+};
+
+function detectUnlockSite(urlStr) {
+  if (!urlStr) {
+    return null;
+  }
+  try {
+    const origin = new URL(urlStr).origin;
+    return Object.values(UNLOCK_SITE_META).find((site) => site.origins.includes(origin)) || null;
+  } catch (_err) {
+    return null;
+  }
+}
+
+function buildCleanUnlockRefreshUrl(site, rawUrl) {
+  const url = new URL(rawUrl);
+  if (site.id === "flow") {
+    if (url.pathname.endsWith("/unsupported-country")) {
+      url.pathname = url.pathname.replace(/unsupported-country$/, "");
+      return url.href;
+    }
+    return null;
+  }
+  if (site.id === "flowmusic") {
+    if (url.hostname === "flowmusic.app") {
+      url.hostname = "www.flowmusic.app";
+      if (url.pathname.endsWith("/unsupported-country")) {
+        url.pathname = "/";
+      }
+      return url.href;
+    }
+    if (url.pathname.endsWith("/unsupported-country")) {
+      url.pathname = "/";
+      return url.href;
+    }
+    return null;
+  }
+  if (site.id === "aistudio") {
+    if (
+      url.pathname === "/docs/available-regions" ||
+      url.pathname.startsWith("/docs/available-regions/") ||
+      url.pathname === "/available-regions" ||
+      url.pathname === "/403"
+    ) {
+      return "https://aistudio.google.com/prompts/new_chat";
+    }
+    return null;
+  }
+  return null;
+}
+
+async function getActiveTab() {
   try {
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    return tabs && tabs[0] && tabs[0].url ? tabs[0].url : "";
+    return tabs && tabs[0] ? tabs[0] : null;
   } catch (_err) {
-    return "";
+    return null;
   }
+}
+
+async function getActiveTabUrl() {
+  const tab = await getActiveTab();
+  return tab && tab.url ? tab.url : "";
 }
 
 function setFeedback(message, kind) {
@@ -429,17 +504,127 @@ document.getElementById("refreshBtn").addEventListener("click", async () => {
   }
 });
 
+async function renderUnlockSection(overrideSettings, activeTabOpt) {
+  let settings = overrideSettings;
+  let unlockError = null;
+  if (!settings) {
+    try {
+      const resp = await chrome.runtime.sendMessage({ type: "getUnlockState" });
+      if (resp && resp.ok && resp.unlockSettings) {
+        settings = resp.unlockSettings;
+        unlockError = resp.unlockError || null;
+      }
+    } catch (_err) {
+      // Fallback to storage directly if service worker is waking up.
+    }
+  }
+  if (!settings) {
+    const stored = await chrome.storage.local.get({
+      unlockSettings: { flow: true, flowmusic: true, aistudio: true },
+      unlockError: null
+    });
+    settings = stored.unlockSettings || { flow: true, flowmusic: true, aistudio: true };
+    unlockError = stored.unlockError || null;
+  }
+
+  const activeTab = activeTabOpt !== undefined ? activeTabOpt : await getActiveTab();
+  const activeSite = detectUnlockSite(activeTab && activeTab.url ? activeTab.url : "");
+
+  for (const btn of document.querySelectorAll(".unlock-switch")) {
+    const siteKey = btn.dataset.unlockSite;
+    const isOn = Boolean(settings[siteKey]);
+    btn.setAttribute("aria-checked", isOn ? "true" : "false");
+  }
+
+  for (const row of document.querySelectorAll("[data-unlock-row]")) {
+    const isCurrent = Boolean(activeSite && row.dataset.unlockRow === activeSite.id);
+    row.classList.toggle("is-current", isCurrent);
+  }
+
+  const tag = document.getElementById("unlockStatusTag");
+  const refreshBtn = document.getElementById("unlockRefreshBtn");
+  if (refreshBtn) {
+    refreshBtn.hidden = !activeSite;
+    if (activeSite) {
+      refreshBtn.textContent = `Обновить ${activeSite.label}`;
+    }
+  }
+
+  if (!tag) {
+    return { settings, activeSite, diagnostic: null, unlockError };
+  }
+
+  if (!activeSite) {
+    const anyOn = Boolean(settings.flow || settings.flowmusic || settings.aistudio);
+    tag.className = anyOn ? "route-tag bridge" : "route-tag direct";
+    tag.textContent = anyOn ? "Автономно" : "Выключено";
+    return { settings, activeSite: null, diagnostic: null, unlockError };
+  }
+
+  if (!settings[activeSite.id]) {
+    tag.className = "route-tag direct";
+    tag.textContent = "Выкл. на сайте";
+    return { settings, activeSite, diagnostic: null, unlockError };
+  }
+
+  let diagnostic = null;
+  try {
+    if (activeTab && typeof activeTab.id === "number") {
+      diagnostic = await chrome.tabs.sendMessage(activeTab.id, { type: "unlockStatus" });
+    }
+  } catch (_err) {
+    diagnostic = null;
+  }
+
+  const stateMap = {
+    applied: { cls: "bridge", text: "Разблокировано" },
+    "already-enabled": { cls: "bridge", text: "Доступ открыт" },
+    armed: { cls: "direct", text: "Ожидание..." },
+    "no-config-entry": { cls: "direct", text: "Обновите вкладку" },
+    "schema-mismatch": { cls: "conflict", text: "Схема изменена" },
+    "frame-length-mismatch": { cls: "conflict", text: "Ошибка фрейма" },
+    "server-geo-blocked": { cls: "conflict", text: "403 на сервере" },
+    "not-loaded": { cls: "direct", text: "Обновите вкладку" }
+  };
+
+  const stateKey = diagnostic && diagnostic.state ? diagnostic.state : "not-loaded";
+  const mapped = stateMap[stateKey] || stateMap["not-loaded"];
+  tag.className = `route-tag ${mapped.cls}`;
+  tag.textContent = mapped.text;
+
+  return { settings, activeSite, diagnostic, unlockError };
+}
+
 async function initPopup() {
   setBusy("toggle", true);
   let cached = null;
   try {
+    const activeTab = await getActiveTab();
     cached = await renderState();
+    const unlockInfo = await renderUnlockSection(null, activeTab);
+    let unlockWarning = null;
+    if (
+      unlockInfo &&
+      unlockInfo.diagnostic &&
+      unlockInfo.diagnostic.state === "server-geo-blocked"
+    ) {
+      unlockWarning =
+        "AI Studio: редирект снят, но сервер Google вернул 403 — включите мост AgentAIProxy или смените сервер VPN.";
+      setFeedback(unlockWarning, "warn");
+    } else if (unlockInfo && unlockInfo.unlockError) {
+      setFeedback(`Анлокер: ${unlockInfo.unlockError}`, "err");
+    }
+
     if (cached && cached.enabled !== false) {
       setBusy("refresh", true);
       try {
         const resp = await chrome.runtime.sendMessage({ type: "refresh" });
         if (resp && resp.ok && resp.state) {
-          await renderState(resp.state);
+          if (unlockWarning && !resp.state.error) {
+            await renderState(resp.state, unlockWarning, "warn");
+          } else {
+            await renderState(resp.state);
+          }
         } else {
           await renderState(
             cached,
@@ -456,6 +641,83 @@ async function initPopup() {
   } finally {
     setBusy("toggle", false);
   }
+}
+
+for (const btn of document.querySelectorAll(".unlock-switch")) {
+  btn.addEventListener("click", async () => {
+    const siteKey = btn.dataset.unlockSite;
+    const siteMeta = UNLOCK_SITE_META[siteKey];
+    btn.disabled = true;
+    try {
+      const resp = await chrome.runtime.sendMessage({ type: "setUnlockSite", site: siteKey });
+      if (!resp || !resp.ok || !resp.unlockSettings) {
+        setFeedback((resp && resp.error) || "Не удалось переключить разблокировку", "err");
+        await renderUnlockSection();
+        return;
+      }
+      const isOn = Boolean(resp.unlockSettings[siteKey]);
+      await renderUnlockSection(resp.unlockSettings);
+      const label = siteMeta ? siteMeta.label : siteKey;
+      setFeedback(
+        isOn
+          ? `${label}: разблокировка включена — обновите вкладку`
+          : `${label}: разблокировка выключена — обновите вкладку`,
+        isOn ? "ok" : "neutral"
+      );
+    } catch (err) {
+      setFeedback(String(err), "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+for (const linkBtn of document.querySelectorAll("[data-open-site]")) {
+  linkBtn.addEventListener("click", () => {
+    const site = UNLOCK_SITE_META[linkBtn.dataset.openSite];
+    if (site) {
+      chrome.tabs.create({ url: site.homeUrl });
+    }
+  });
+}
+
+const unlockRefreshBtn = document.getElementById("unlockRefreshBtn");
+if (unlockRefreshBtn) {
+  unlockRefreshBtn.addEventListener("click", async () => {
+    try {
+      const activeTab = await getActiveTab();
+      const site = detectUnlockSite(activeTab && activeTab.url ? activeTab.url : "");
+      if (!site || typeof activeTab.id !== "number") {
+        setFeedback("Откройте вкладку Flow, Flow Music или AI Studio", "warn");
+        return;
+      }
+      const cleanUrl = buildCleanUnlockRefreshUrl(site, activeTab.url);
+      if (cleanUrl) {
+        await chrome.tabs.update(activeTab.id, { url: cleanUrl });
+      } else {
+        await chrome.tabs.reload(activeTab.id);
+      }
+      window.close();
+    } catch (err) {
+      setFeedback(String(err), "err");
+    }
+  });
+}
+
+const unlockHelpBtn = document.getElementById("unlockHelpBtn");
+const unlockHint = document.getElementById("unlockHint");
+if (unlockHelpBtn && unlockHint) {
+  unlockHelpBtn.addEventListener("click", () => {
+    const nextOpen = !unlockHint.classList.contains("visible");
+    unlockHint.classList.toggle("visible", nextOpen);
+    unlockHelpBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && unlockHint.classList.contains("visible")) {
+      unlockHint.classList.remove("visible");
+      unlockHelpBtn.setAttribute("aria-expanded", "false");
+    }
+  });
 }
 
 const fullModeHelpBtn = document.getElementById("fullModeHelpBtn");

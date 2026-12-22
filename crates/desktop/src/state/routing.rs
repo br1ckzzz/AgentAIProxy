@@ -22,7 +22,8 @@ use agent_ai_proxy_net_engine::finder::{
 };
 use agent_ai_proxy_net_engine::pac::generate_pac;
 use agent_ai_proxy_net_engine::probe::{
-    ServiceProbeResult, primary_target_host, probe_tcp_endpoint,
+    ProbeFailureKind, ServiceProbeResult, contains_geo_block_marker, primary_target_host,
+    probe_tcp_endpoint, verify_service_via_proxy,
 };
 use agent_ai_proxy_net_engine::upstream::UpstreamTarget;
 use agent_ai_proxy_net_engine::xray_supervisor::XraySupervisor;
@@ -219,6 +220,7 @@ impl AppCoordinator {
         {
             let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
             flags.bridge_paused = false;
+            flags.route_verified = false;
             flags.effective_active_profile_id = Some(profile.id.clone());
             flags.target_label = target_label;
             flags.last_latency_ms = profile.last_latency_ms;
@@ -467,6 +469,7 @@ impl AppCoordinator {
 
             {
                 let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+                flags.route_verified = true;
                 flags.exit_ip = probe.exit_ip.clone();
                 flags.exit_country = probe.exit_country.clone();
                 flags.last_latency_ms = Some(probe.latency_ms);
@@ -988,6 +991,7 @@ impl AppCoordinator {
                 if let Some(sel_id) = &res.selected_profile_id {
                     flags.effective_active_profile_id = Some(sel_id.clone());
                 }
+                flags.route_verified = true;
                 flags.target_label = res.target_label.clone();
                 flags.exit_ip = res.probe.exit_ip.clone();
                 flags.exit_country = res.probe.exit_country.clone();
@@ -1002,6 +1006,10 @@ impl AppCoordinator {
                 .take();
             if let Some(mut sup) = stale_xray {
                 let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
+            }
+            {
+                let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+                flags.route_verified = false;
             }
             if self.bridge.kill_switch_enabled() {
                 self.bridge.set_kill_switch_tripped(true);
@@ -1466,6 +1474,7 @@ impl AppCoordinator {
                 {
                     let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
                     flags.bridge_paused = true;
+                    flags.route_verified = false;
                     flags.target_label = "Kill Switch (блок без утечки)".to_string();
                     flags.exit_ip = None;
                     flags.exit_country = None;
@@ -1513,6 +1522,7 @@ impl AppCoordinator {
                 flags.system_nrpt_enabled = false;
                 flags.winws_active = false;
                 flags.bridge_paused = true;
+                flags.route_verified = false;
                 flags.target_label = "отключён (напрямую)".to_string();
                 flags.exit_ip = None;
                 flags.exit_country = None;
@@ -1539,16 +1549,83 @@ impl AppCoordinator {
         if let Some(mut sup) = old_xray {
             let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
         }
-        let prep = self.prepare_route_for_launch().await;
-        self.sync_kill_switch_trip_from_state();
-        self.logger.push(
-            LogLevel::Info,
-            "Routing",
-            format!(
-                "Bridge connection resumed (profile={active_id}, PAC={}, ProxyENV={}, Wintun={})",
-                prep.pac_enabled, prep.proxy_env_enabled, prep.wintun_enabled
-            ),
-        );
+
+        let verified_ok = if self.is_test {
+            let has_prior_latency = self
+                .flags
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .last_latency_ms
+                .is_some();
+            if has_prior_latency {
+                self.flags
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .route_verified = true;
+            }
+            has_prior_latency
+        } else {
+            match self
+                .run_service_diagnostics_unlocked(AiService::Antigravity)
+                .await
+            {
+                Ok(probe) if probe.ok => {
+                    let updated_cfg = {
+                        let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
+                        if let Some(p) = c.profiles.iter_mut().find(|p| p.id == active_id) {
+                            p.last_latency_ms = Some(probe.latency_ms);
+                            p.last_country = probe.exit_country.clone();
+                        }
+                        c.clone()
+                    };
+                    let _ = self.persist_config(&updated_cfg);
+                    true
+                }
+                Ok(probe) => {
+                    let reason = probe
+                        .failure
+                        .unwrap_or_else(|| "проверка не пройдена".to_string());
+                    self.logger.push(
+                        LogLevel::Warn,
+                        "Routing",
+                        format!(
+                            "Bridge resumed on `{active_id}`, but live verification failed (launch remains blocked): {}",
+                            redact_secrets(&reason)
+                        ),
+                    );
+                    false
+                }
+                Err(err) => {
+                    self.logger.push(
+                        LogLevel::Warn,
+                        "Routing",
+                        format!(
+                            "Bridge resumed on `{active_id}`, but verification errored (launch remains blocked): {}",
+                            redact_secrets(&err.to_string())
+                        ),
+                    );
+                    false
+                }
+            }
+        };
+
+        if verified_ok || self.is_test {
+            let prep = self.prepare_route_for_launch().await;
+            self.sync_kill_switch_trip_from_state();
+            self.logger.push(
+                LogLevel::Info,
+                "Routing",
+                format!(
+                    "Bridge connection resumed (profile={active_id}, verified={verified_ok}, PAC={}, ProxyENV={}, Wintun={})",
+                    prep.pac_enabled, prep.proxy_env_enabled, prep.wintun_enabled
+                ),
+            );
+        } else {
+            self.sync_kill_switch_trip_from_state();
+            if self.bridge.kill_switch_enabled() {
+                self.bridge.set_kill_switch_tripped(true);
+            }
+        }
         self.emit_route_state();
         Ok(self.route_state_snapshot())
     }
@@ -1600,7 +1677,231 @@ impl AppCoordinator {
         Ok(self.route_state_snapshot())
     }
 
+    /// Checks live AI endpoint responses through the already-running local bridge
+    /// WITHOUT reconnecting, restarting Xray, or modifying `self.flags`.
+    ///
+    /// When `service` is `None`, checks both `Antigravity / Gemini` and `ChatGPT / Codex`.
+    pub async fn check_model_response_live(
+        &self,
+        service: Option<AiService>,
+    ) -> Result<ModelResponseCheckResult> {
+        let targets: Vec<AiService> = match service {
+            Some(svc) => vec![svc],
+            None => vec![AiService::Antigravity, AiService::Codex],
+        };
+        let checked_at_ms = unix_millis_u64();
+
+        if self.is_test {
+            let items = targets
+                .into_iter()
+                .map(|svc| {
+                    let label = model_service_label(svc).to_string();
+                    ModelServiceCheckItem {
+                        service: svc,
+                        label: label.clone(),
+                        ok: true,
+                        http_status: Some(401),
+                        latency_ms: 1,
+                        geo_blocked: false,
+                        summary_ru: format!("{label} отвечает (test mode)"),
+                        technical_detail: "test mode: live proxy probe skipped".to_string(),
+                    }
+                })
+                .collect();
+            return Ok(ModelResponseCheckResult {
+                ok: true,
+                exit_ip: None,
+                exit_country: None,
+                checked_at_ms,
+                items,
+            });
+        }
+
+        let port = self.bridge.bound_port();
+        if port == 0 {
+            let items = targets
+                .into_iter()
+                .map(|svc| ModelServiceCheckItem {
+                    service: svc,
+                    label: model_service_label(svc).to_string(),
+                    ok: false,
+                    http_status: None,
+                    latency_ms: 0,
+                    geo_blocked: false,
+                    summary_ru: "Локальный прокси-мост не запущен.".to_string(),
+                    technical_detail: "bridge_port=0".to_string(),
+                })
+                .collect();
+            return Ok(ModelResponseCheckResult {
+                ok: false,
+                exit_ip: None,
+                exit_country: None,
+                checked_at_ms,
+                items,
+            });
+        }
+
+        let blocked = self.snapshot_config().blocked_countries;
+        let probe_timeout = Duration::from_secs(6);
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, svc) in targets.into_iter().enumerate() {
+            let blocked_ref = blocked.clone();
+            set.spawn(async move {
+                let probe = verify_service_via_proxy(port, svc, &blocked_ref, probe_timeout).await;
+                (idx, svc, probe)
+            });
+        }
+
+        let mut results: Vec<(usize, AiService, ServiceProbeResult)> = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(entry) = joined {
+                results.push(entry);
+            }
+        }
+        results.sort_by_key(|(idx, _, _)| *idx);
+
+        let mut exit_ip: Option<String> = None;
+        let mut exit_country: Option<String> = None;
+        let mut items = Vec::with_capacity(results.len());
+
+        for (_, svc, probe) in results {
+            if exit_ip.is_none() {
+                exit_ip = probe.exit_ip.clone();
+            }
+            if exit_country.is_none() {
+                exit_country = probe.exit_country.clone();
+            }
+            items.push(build_model_check_item(svc, &probe, &blocked));
+        }
+
+        let ok = !items.is_empty() && items.iter().all(|item| item.ok);
+        Ok(ModelResponseCheckResult {
+            ok,
+            exit_ip,
+            exit_country,
+            checked_at_ms,
+            items,
+        })
+    }
+
     // -------------------------------------------------------------------------
     // DNS (Tab 3)
     // -------------------------------------------------------------------------
+}
+
+fn model_service_label(service: AiService) -> &'static str {
+    match service {
+        AiService::Antigravity => "Antigravity / Gemini",
+        AiService::Gemini => "Gemini",
+        AiService::Codex => "ChatGPT / Codex",
+        AiService::Claude => "Claude",
+        AiService::Cursor => "Cursor",
+    }
+}
+
+fn build_model_check_item(
+    service: AiService,
+    probe: &ServiceProbeResult,
+    blocked_countries: &[String],
+) -> ModelServiceCheckItem {
+    let label = model_service_label(service).to_string();
+    let primary_host = primary_target_host(service);
+
+    let failed_req = probe.details.iter().find(|d| !d.ok && d.required);
+    let http_status = failed_req
+        .and_then(|d| d.status)
+        .or_else(|| {
+            probe
+                .details
+                .iter()
+                .find(|d| d.host.eq_ignore_ascii_case(primary_host))
+                .and_then(|d| d.status)
+        })
+        .or_else(|| probe.details.iter().find_map(|d| d.status));
+
+    let country_blocked = probe.exit_country.as_deref().is_some_and(|c| {
+        blocked_countries
+            .iter()
+            .any(|b| b.trim().eq_ignore_ascii_case(c))
+    });
+    let geo_blocked = country_blocked
+        || probe.classify_failure() == Some(ProbeFailureKind::GeoBlocked)
+        || probe
+            .details
+            .iter()
+            .any(|d| d.failure_kind == Some(ProbeFailureKind::GeoBlocked))
+        || probe
+            .failure
+            .as_deref()
+            .is_some_and(|f| contains_geo_block_marker(f).is_some());
+
+    let detail_parts: Vec<String> = probe
+        .details
+        .iter()
+        .map(|d| match d.status {
+            Some(code) => format!(
+                "{} -> HTTP {code} ({} ms): {}",
+                d.host, d.latency_ms, d.detail
+            ),
+            None => format!("{} ({} ms): {}", d.host, d.latency_ms, d.detail),
+        })
+        .collect();
+    let raw_tech = if let Some(failure) = &probe.failure {
+        if detail_parts.is_empty() {
+            failure.clone()
+        } else {
+            format!("{failure} | {}", detail_parts.join("; "))
+        }
+    } else {
+        detail_parts.join("; ")
+    };
+    let technical_detail = redact_secrets(&raw_tech);
+
+    let ok = probe.ok && !geo_blocked;
+    let summary_ru = if geo_blocked {
+        if country_blocked && let Some(country) = &probe.exit_country {
+            format!(
+                "Гео-блок: выходной регион {country} не поддерживается для {label}. Выберите другой сервер или запустите автоподбор."
+            )
+        } else {
+            format!(
+                "Гео-блок: {label} отклонил запрос по региону. Выберите другой сервер или запустите автоподбор."
+            )
+        }
+    } else if ok {
+        match http_status {
+            Some(code) => format!("{label} отвечает (HTTP {code}, {} мс)", probe.latency_ms),
+            None => format!("{label} отвечает ({} мс)", probe.latency_ms),
+        }
+    } else {
+        match probe.classify_failure() {
+            Some(ProbeFailureKind::Timeout) => {
+                format!("Таймаут ответа от {label} — узел перегружен или недоступен.")
+            }
+            Some(ProbeFailureKind::Dns) => {
+                format!("Ошибка DNS при обращении к {label}.")
+            }
+            Some(ProbeFailureKind::Tls) => {
+                format!("Ошибка TLS-соединения с {label} — возможна блокировка провайдером.")
+            }
+            Some(ProbeFailureKind::ProxyTunnel) => {
+                format!("Сбой туннеля при подключении к {label} — проверьте выбранный сервер.")
+            }
+            Some(ProbeFailureKind::BotChallenge) => {
+                format!("{label} вернул проверку от ботов (CAPTCHA/Cloudflare) для этого узла.")
+            }
+            _ => format!("Не удалось получить корректный ответ от {label}."),
+        }
+    };
+
+    ModelServiceCheckItem {
+        service,
+        label,
+        ok,
+        http_status,
+        latency_ms: probe.latency_ms,
+        geo_blocked,
+        summary_ru,
+        technical_detail,
+    }
 }

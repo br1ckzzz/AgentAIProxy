@@ -32,8 +32,9 @@ Telegram-канал проекта и DNS: [https://t.me/lunemi_dns](https://t.m
 | `crates/shim` | Легковесный лаунчер (`agent-ai-shim.exe`) для запуска IDE/CLI через локальный прокси и атомарного применения обновлений (`--apply-update`). |
 | `crates/app-manager` | Обратимая настройка приложений с SHA-256 бэкапами, автозапуск Windows, экспорт PAC и браузерного расширения, аудит и диагностика, офлайн-восстановление и клиент GitHub Releases. |
 | `crates/desktop` | Tauri v2 бэкенд (`AgentAIProxy.exe`), системный трей, перехватчик завершения сеанса ОС (`WM_QUERYENDSESSION`/`RunOnce`), координатор состояния и CLI-режим восстановления (`--recover`). |
-| `ui/` | 6-вкладочный интерфейс на React 19 + TypeScript + Vite (**Приложения**, **Подключение**, **Аккаунты**, **DNS**, **Журнал**, **Диагностика**). |
-| `browser-extension/` | Расширение Manifest V3 для выборочного проксирования доменов в Chromium-браузерах (включая режим «Весь браузер (вход)» и индикатор состояния моста). |
+| `ui/` | Интерфейс на React 19 + TypeScript + Vite с переключением режимов **«Простой»** (`780×560`) и **«Расширенный»** (`960×640`), понятными уведомлениями со спойлером технических деталей и 6 разделами (**Приложения**, **Подключение**, **Аккаунты**, **DNS**, **Журнал**, **Диагностика**). |
+| `browser-extension/` | Расширение Manifest V3 для выборочного проксирования доменов в Chromium-браузерах (режим «Весь браузер (вход)», индикатор состояния моста) и **автономного снятия гео-блоков** для Google Flow, Flow Music и Google AI Studio с раздельными переключателями. |
+| `Восстановить интернет.cmd` | Аварийный скрипт рядом с `AgentAIProxy.exe` (в портативном архиве): быстрый откат (`--recover`), удаление оставшихся правил NRPT `AgentAIProxy` (с UAC) и глубокий сброс стека Windows (`WinHTTP`, `Winsock`, `IP`). |
 
 ## Основные возможности
 
@@ -109,9 +110,10 @@ powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1
 Результат в `dist/`:
 
 - `dist/AgentAIProxy-v0.5.16-windows-x64.zip` (`AgentAIProxy.exe`, `agent-ai-shim.exe`, `agent-ai-elevated-helper.exe`, `bin/xray.exe`, `bin/wintun.dll`, `bin/wireproxy.exe`, `browser-extension/`)
+- `dist/AgentAIProxy-v0.5.16-browser-extension.zip` — отдельный архив браузерного расширения (можно распаковать и установить через `chrome://extensions` автономно без установки десктопного приложения)
 - `dist/SHA256SUMS.txt`
 
-Для ускорения повторной перепаковки доступны флаги `-SkipUiBuild`, `-SkipRustBuild` и `-OutDir <path>`.
+Для ускорения повторной перепаковки доступны флаги `-SkipUiBuild`, `-SkipRustBuild`, `-ExtensionOnly` и `-OutDir <path>`.
 
 ## Офлайн-восстановление (`--recover`)
 

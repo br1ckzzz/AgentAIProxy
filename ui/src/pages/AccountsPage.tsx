@@ -366,6 +366,19 @@ function formatUpdatedAgo(fetchedAtMs: number | undefined, nowMs = Date.now()): 
   return `обновлено ${days} дн назад`;
 }
 
+function formatCacheDate(fetchedAtMs: number | undefined): string {
+  if (!fetchedAtMs || fetchedAtMs <= 0) return "ранее";
+  try {
+    return new Date(fetchedAtMs).toLocaleDateString("ru-RU", {
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+    });
+  } catch {
+    return "ранее";
+  }
+}
+
 function quotaToneColor(pct: number): string {
   if (pct >= 50) return "var(--success)";
   if (pct >= 20) return "var(--warn)";
@@ -727,6 +740,11 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                       {acc.name && <span className="card-subtitle">({acc.name})</span>}
                       {isActive && <span className="pill pill-success">Активный</span>}
                       {plan.label && <span className="pill pill-accent">Подписка: {plan.label}</span>}
+                      {info?.token_expired === true && (
+                        <span className="pill pill-warn" role="status">
+                          Квоты из кэша ({formatCacheDate(info.fetched_at_ms)}) — токен истёк
+                        </span>
+                      )}
                       <span className="pill">{sourceLabel(acc.source)}</span>
                     </div>
                     {(acc.project_id || updatedLabel) && (
@@ -797,6 +815,12 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                     </button>
                   </div>
                 </div>
+
+                {info?.token_expired === true && (
+                  <div className="inline-alert warn" style={{ fontSize: 12, marginTop: 8 }}>
+                    Откройте Antigravity для обновления активной сессии или настройте OAuth-клиент
+                  </div>
+                )}
 
                 {visibleError && (
                   <p className="card-subtitle" style={{ color: "var(--warn)", marginTop: "8px" }}>

@@ -67,7 +67,7 @@
 
     body {
       font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
-      width: 300px;
+      width: 316px;
       margin: 0;
       padding: 13px;
       background: var(--bg);
@@ -76,7 +76,7 @@
       line-height: 1.4;
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 9px;
       -webkit-font-smoothing: antialiased;
     }
 
@@ -364,6 +364,100 @@
       display: block;
     }
 
+    .unlock-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 11px;
+      box-shadow: var(--shadow-card);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .unlock-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .unlock-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+
+    .unlock-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .unlock-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 4px 6px;
+      border-radius: 7px;
+      background: var(--card-subtle);
+      border: 1px solid transparent;
+      transition: border-color 140ms var(--ease), background-color 140ms var(--ease);
+    }
+
+    .unlock-item.is-current {
+      border-color: rgba(59, 130, 246, 0.42);
+      background: var(--accent-soft);
+    }
+
+    .unlock-item-info {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      gap: 1px;
+    }
+
+    .unlock-link {
+      padding: 0;
+      border: 0;
+      background: none;
+      color: var(--text);
+      font: inherit;
+      font-size: 11.5px;
+      font-weight: 600;
+      text-align: left;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .unlock-link:hover {
+      color: var(--accent-text);
+      text-decoration: underline;
+    }
+
+    .unlock-host {
+      font-size: 10px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .unlock-refresh {
+      padding: 5px 8px;
+      font-size: 11px;
+      border-radius: 7px;
+    }
+
+    .unlock-refresh[hidden] {
+      display: none;
+    }
+
     .feedback {
       display: none;
       padding: 8px 10px;
@@ -525,6 +619,77 @@
 
   <div id="fullModeHint" class="hint-box">
     <strong>Подсказка:</strong> включите «Весь браузер», если при входе или смене аккаунта сайт проверяет страну (российские домены и локальная сеть всегда идут напрямую).
+  </div>
+
+  <div class="unlock-card" aria-label="Снятие гео-блоков">
+    <div class="unlock-head">
+      <div class="unlock-title">
+        <span>Снятие гео-блоков</span>
+        <button
+          id="unlockHelpBtn"
+          class="help-q"
+          type="button"
+          aria-label="Как работает автономное снятие гео-блоков"
+          aria-expanded="false"
+        >?</button>
+      </div>
+      <span id="unlockStatusTag" class="route-tag direct">Автономно</span>
+    </div>
+
+    <div id="unlockHint" class="hint-box">
+      <strong>Автономный режим:</strong> работает даже без запущенного AgentAIProxy или на паузе. Снимает клиентские региональные экраны в браузере.
+    </div>
+
+    <div class="unlock-list">
+      <div class="unlock-item" data-unlock-row="flow">
+        <div class="unlock-item-info">
+          <button type="button" class="unlock-link" data-open-site="flow">Google Flow ↗</button>
+          <span class="unlock-host mono">flow.google.com</span>
+        </div>
+        <button
+          type="button"
+          class="switch-btn unlock-switch"
+          role="switch"
+          aria-checked="true"
+          aria-label="Снятие гео-блока для Google Flow"
+          data-unlock-site="flow"
+        ></button>
+      </div>
+
+      <div class="unlock-item" data-unlock-row="flowmusic">
+        <div class="unlock-item-info">
+          <button type="button" class="unlock-link" data-open-site="flowmusic">Flow Music ↗</button>
+          <span class="unlock-host mono">www.flowmusic.app</span>
+        </div>
+        <button
+          type="button"
+          class="switch-btn unlock-switch"
+          role="switch"
+          aria-checked="true"
+          aria-label="Снятие гео-блока для Flow Music"
+          data-unlock-site="flowmusic"
+        ></button>
+      </div>
+
+      <div class="unlock-item" data-unlock-row="aistudio">
+        <div class="unlock-item-info">
+          <button type="button" class="unlock-link" data-open-site="aistudio">AI Studio ↗</button>
+          <span class="unlock-host mono">aistudio.google.com</span>
+        </div>
+        <button
+          type="button"
+          class="switch-btn unlock-switch"
+          role="switch"
+          aria-checked="true"
+          aria-label="Снятие гео-блока для Google AI Studio"
+          data-unlock-site="aistudio"
+        ></button>
+      </div>
+    </div>
+
+    <button id="unlockRefreshBtn" class="btn unlock-refresh" type="button" hidden>
+      Обновить вкладку с анлоком
+    </button>
   </div>
 
   <div id="feedback" class="feedback" role="status"></div>

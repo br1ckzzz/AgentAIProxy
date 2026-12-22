@@ -17,12 +17,16 @@
 
 .PARAMETER SkipRustBuild
     Skip running `cargo build --release --workspace` (assumes target/release binaries exist).
+
+.PARAMETER ExtensionOnly
+    Package only AgentAIProxy-v<version>-browser-extension.zip (skips UI/Rust builds and desktop binaries).
 #>
 [CmdletBinding()]
 param(
     [string]$OutDir = "",
     [switch]$SkipUiBuild,
-    [switch]$SkipRustBuild
+    [switch]$SkipRustBuild,
+    [switch]$ExtensionOnly
 )
 
 Set-StrictMode -Version Latest
@@ -51,6 +55,11 @@ if ($Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$') {
 Write-Host "Packaging AgentAIProxy v$Version (windows-x64)"
 Write-Host "Repository root: $RepoRoot"
 Write-Host "Output directory: $OutDir"
+
+if ($ExtensionOnly) {
+    $SkipUiBuild = $true
+    $SkipRustBuild = $true
+}
 
 if (-not $SkipUiBuild) {
     $UiDir = Join-Path $RepoRoot "ui"
@@ -120,6 +129,8 @@ $RequiredExtensionFiles = @(
     "background.js",
     "popup.html",
     "popup.js",
+    "unlock-hook.js",
+    "unlock-status.js",
     "icons\icon16.png",
     "icons\icon32.png",
     "icons\icon48.png",
@@ -225,10 +236,12 @@ function Resolve-VerifiedSidecar {
 }
 
 $ReleaseDir = Join-Path $RepoRoot "target\release"
-foreach ($bin in $RequiredBinaries) {
-    $binPath = Join-Path $ReleaseDir $bin
-    if (-not (Test-Path -LiteralPath $binPath -PathType Leaf)) {
-        throw "Required release binary missing: '$binPath'."
+if (-not $ExtensionOnly) {
+    foreach ($bin in $RequiredBinaries) {
+        $binPath = Join-Path $ReleaseDir $bin
+        if (-not (Test-Path -LiteralPath $binPath -PathType Leaf)) {
+            throw "Required release binary missing: '$binPath'."
+        }
     }
 }
 
@@ -241,8 +254,10 @@ foreach ($extFile in $RequiredExtensionFiles) {
 }
 
 $ResolvedSidecars = @{}
-foreach ($spec in $PinnedSidecars) {
-    $ResolvedSidecars[$spec.Name] = Resolve-VerifiedSidecar -Spec $spec -RepoRoot $RepoRoot
+if (-not $ExtensionOnly) {
+    foreach ($spec in $PinnedSidecars) {
+        $ResolvedSidecars[$spec.Name] = Resolve-VerifiedSidecar -Spec $spec -RepoRoot $RepoRoot
+    }
 }
 
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
@@ -250,6 +265,9 @@ New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 $ZipName = "AgentAIProxy-v$Version-windows-x64.zip"
 $ZipPath = Join-Path $OutDir $ZipName
 $ZipPartPath = Join-Path $OutDir (".{0}.part.{1}.{2}" -f $ZipName, $PID, ([Guid]::NewGuid().ToString("N")))
+$ExtZipName = "AgentAIProxy-v$Version-browser-extension.zip"
+$ExtZipPath = Join-Path $OutDir $ExtZipName
+$ExtZipPartPath = Join-Path $OutDir (".{0}.part.{1}.{2}" -f $ExtZipName, $PID, ([Guid]::NewGuid().ToString("N")))
 $SumsPath = Join-Path $OutDir "SHA256SUMS.txt"
 $StagingDir = Join-Path $OutDir "staging"
 
@@ -261,12 +279,31 @@ Write-Host "[4/5] Staging flat update layout and running privacy hygiene checks.
 try {
     New-Item -ItemType Directory -Path $StagingDir -Force | Out-Null
     $StagedExtDir = Join-Path $StagingDir "browser-extension"
-    $StagedBinDir = Join-Path $StagingDir "bin"
     New-Item -ItemType Directory -Path $StagedExtDir -Force | Out-Null
-    New-Item -ItemType Directory -Path $StagedBinDir -Force | Out-Null
 
-    foreach ($bin in $RequiredBinaries) {
-        Copy-Item -LiteralPath (Join-Path $ReleaseDir $bin) -Destination (Join-Path $StagingDir $bin) -Force
+    if (-not $ExtensionOnly) {
+        $StagedBinDir = Join-Path $StagingDir "bin"
+        New-Item -ItemType Directory -Path $StagedBinDir -Force | Out-Null
+
+        foreach ($bin in $RequiredBinaries) {
+            Copy-Item -LiteralPath (Join-Path $ReleaseDir $bin) -Destination (Join-Path $StagingDir $bin) -Force
+        }
+
+        foreach ($spec in $PinnedSidecars) {
+            $srcPath = $ResolvedSidecars[$spec.Name]
+            $destPath = Join-Path $StagedBinDir $spec.Name
+            Copy-Item -LiteralPath $srcPath -Destination $destPath -Force
+            if (-not (Test-Sha256Match -Path $destPath -ExpectedSha256 $spec.BinarySha256)) {
+                throw ("Staged sidecar '{0}' failed post-copy SHA-256 verification." -f $destPath)
+            }
+        }
+
+        # Emergency recovery launcher next to AgentAIProxy.exe (UTF-8 without BOM; ASCII-safe Base64 literals).
+        $Utf8NoBomRecovery = [System.Text.UTF8Encoding]::new($false)
+        $RecoveryCmdName = $Utf8NoBomRecovery.GetString([System.Convert]::FromBase64String('0JLQvtGB0YHRgtCw0L3QvtCy0LjRgtGMINC40L3RgtC10YDQvdC10YIuY21k'))
+        $RecoveryCmdBody = $Utf8NoBomRecovery.GetString([System.Convert]::FromBase64String('QGVjaG8gb2ZmDQpjaGNwIDY1MDAxID5udWwNCnRpdGxlIEFnZW50QUlQcm94eSDigJQg0JLQvtGB0YHRgtCw0L3QvtCy0LvQtdC90LjQtSDQuNC90YLQtdGA0L3QtdGC0LANCmlmIC9pICIlfjEiPT0ibnJwdCIgZ290byBucnB0DQppZiAvaSAiJX4xIj09ImRlZXAiIGdvdG8gZGVlcA0KOm1lbnUNCmNscw0KZWNobyA9PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09DQplY2hvICAgQWdlbnRBSVByb3h5IOKAlCDQkNCy0LDRgNC40LnQvdC+0LUg0LLQvtGB0YHRgtCw0L3QvtCy0LvQtdC90LjQtSDQuNC90YLQtdGA0L3QtdGC0LAg0LggRE5TDQplY2hvID09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0NCmVjaG8uDQplY2hvICBbMV0g0JHRi9GB0YLRgNC+0LUg0LLQvtGB0YHRgtCw0L3QvtCy0LvQtdC90LjQtSDQvdCw0YHRgtGA0L7QtdC6IEFnZW50QUlQcm94eSAo0LHQtdC3INC/0YDQsNCyINCw0LTQvNC40L3QsCkNCmVjaG8gICAgICDQodC90LjQvNCw0LXRgiBQQUMsIFByb3h5IEVOViDQuCDQvtGC0LrQsNGC0YvQstCw0LXRgiDRj9GA0LvRi9C60Lgv0YjQuNC80YsuDQplY2hvLg0KZWNobyAgWzJdINCj0LTQsNC70LjRgtGMINC+0YHRgtCw0LLRiNC40LXRgdGPINC/0YDQsNCy0LjQu9CwIE5SUFQgQWdlbnRBSVByb3h5INC4INGB0LHRgNC+0YHQuNGC0Ywg0LrRjdGIIEROUw0KZWNobyAgICAgINCf0L7RgtGA0LXQsdGD0Y7RgtGB0Y8g0L/RgNCw0LLQsCDQsNC00LzQuNC90LjRgdGC0YDQsNGC0L7RgNCwIChVQUMpLiDQp9GD0LbQuNC1INC/0YDQsNCy0LjQu9CwINC4IGhvc3RzINC90LUg0YLRgNC+0LPQsNC10LwuDQplY2hvLg0KZWNobyAgWzNdINCT0LvRg9Cx0L7QutC40Lkg0YHQsdGA0L7RgSDRgdC10YLQtdCy0L7Qs9C+INGB0YLQtdC60LAgV2luZG93cyAoV2luSFRUUCwgV2luc29jaywgSVApDQplY2hvICAgICAg0J/QvtGC0YDQtdCx0YPRjtGC0YHRjyDQv9GA0LDQstCwINCw0LTQvNC40L3QuNGB0YLRgNCw0YLQvtGA0LAgKFVBQykg0Lgg0L/QtdGA0LXQt9Cw0LPRgNGD0LfQutCwINCf0JouDQplY2hvLg0KZWNobyAgWzBdINCS0YvRhdC+0LQNCmVjaG8uDQpzZXQgL3AgIkNIT0lDRT3QktGL0LHQtdGA0LjRgtC1INC00LXQudGB0YLQstC40LUgKDEtMywgMCk6ICINCmlmICIlQ0hPSUNFJSI9PSIxIiBnb3RvIHF1aWNrDQppZiAiJUNIT0lDRSUiPT0iMiIgZ290byBucnB0DQppZiAiJUNIT0lDRSUiPT0iMyIgZ290byBkZWVwDQppZiAiJUNIT0lDRSUiPT0iMCIgZXhpdCAvYiAwDQpnb3RvIG1lbnUNCg0KOnF1aWNrDQplY2hvLg0KZWNobyDQktGL0L/QvtC70L3Rj9C10Lwg0LHRi9GB0YLRgNC+0LUg0LLQvtGB0YHRgtCw0L3QvtCy0LvQtdC90LjQtSBBZ2VudEFJUHJveHkuLi4NCiIlfmRwMEFnZW50QUlQcm94eS5leGUiIC0tcmVjb3Zlcg0KZWNoby4NCmVjaG8g0JPQvtGC0L7QstC+LiDQldGB0LvQuCDQuNC90YLQtdGA0L3QtdGCINC90LUg0LLQtdGA0L3Rg9C70YHRjywg0L/QvtC/0YDQvtCx0YPQudGC0LUg0L/Rg9C90LrRgiBbMl0uDQpwYXVzZQ0KZ290byBtZW51DQoNCjpucnB0DQpuZXQgc2Vzc2lvbiA+bnVsIDI+JjENCmlmICVlcnJvckxldmVsJSBuZXEgMCAoDQogICAgZWNobyDQl9Cw0L/RgNCw0YjQuNCy0LDQtdC8INC/0YDQsNCy0LAg0LDQtNC80LjQvdC40YHRgtGA0LDRgtC+0YDQsCDQtNC70Y8g0L7Rh9C40YHRgtC60LggTlJQVC4uLg0KICAgIHBvd2Vyc2hlbGwuZXhlIC1Ob1Byb2ZpbGUgLUNvbW1hbmQgIlN0YXJ0LVByb2Nlc3MgLUZpbGVQYXRoICclfmYwJyAtQXJndW1lbnRMaXN0ICducnB0JyAtVmVyYiBSdW5BcyINCiAgICBleGl0IC9iIDANCikNCmVjaG8uDQplY2hvINCj0LTQsNC70Y/QtdC8INC+0YHRgtCw0LLRiNC40LXRgdGPINC/0YDQsNCy0LjQu9CwIE5SUFQgQWdlbnRBSVByb3h5INC4INGB0LHRgNCw0YHRi9Cy0LDQtdC8INC60Y3RiCBETlMuLi4NCiIlfmRwMEFnZW50QUlQcm94eS5leGUiIC0tcmVjb3Zlcg0KaXBjb25maWcgL2ZsdXNoZG5zDQplY2hvLg0KZWNobyDQk9C+0YLQvtCy0L4uINCf0YDQvtCy0LXRgNGM0YLQtSDQv9C+0LTQutC70Y7Rh9C10L3QuNC1Lg0KcGF1c2UNCmlmIC9pICIlfjEiPT0ibnJwdCIgZXhpdCAvYiAwDQpnb3RvIG1lbnUNCg0KOmRlZXANCmVjaG8uDQplY2hvINCS0J3QmNCc0JDQndCY0JU6INCx0YPQtNC10YIg0LLRi9C/0L7Qu9C90LXQvSDRgdCx0YDQvtGBIFdpbkhUVFAt0L/RgNC+0LrRgdC4LCBXaW5zb2NrINC4IElQLdGB0YLQtdC60LAgV2luZG93cy4NCmVjaG8g0J/QvtGB0LvQtSDRjdGC0L7Qs9C+INC80L7QttC10YIg0L/QvtGC0YDQtdCx0L7QstCw0YLRjNGB0Y8g0L/QtdGA0LXQt9Cw0LPRgNGD0LfQutCwINC60L7QvNC/0YzRjtGC0LXRgNCwLg0KbmV0IHNlc3Npb24gPm51bCAyPiYxDQppZiAlZXJyb3JMZXZlbCUgZXF1IDAgaWYgL2kgIiV+MSI9PSJkZWVwIiBnb3RvIGRlZXBfcnVuDQpzZXQgL3AgIkNPTkZJUk090J/RgNC+0LTQvtC70LbQuNGC0Yw/IChZL04pOiAiDQppZiAvaSBub3QgIiVDT05GSVJNJSI9PSJZIiBnb3RvIG1lbnUNCm5ldCBzZXNzaW9uID5udWwgMj4mMQ0KaWYgJWVycm9yTGV2ZWwlIG5lcSAwICgNCiAgICBlY2hvINCX0LDQv9GA0LDRiNC40LLQsNC10Lwg0L/RgNCw0LLQsCDQsNC00LzQuNC90LjRgdGC0YDQsNGC0L7RgNCwLi4uDQogICAgcG93ZXJzaGVsbC5leGUgLU5vUHJvZmlsZSAtQ29tbWFuZCAiU3RhcnQtUHJvY2VzcyAtRmlsZVBhdGggJyV+ZjAnIC1Bcmd1bWVudExpc3QgJ2RlZXAnIC1WZXJiIFJ1bkFzIg0KICAgIGV4aXQgL2IgMA0KKQ0KZWNoby4NCjpkZWVwX3J1bg0KZWNobyDQktGL0L/QvtC70L3Rj9C10Lwg0LPQu9GD0LHQvtC60LjQuSDRgdCx0YDQvtGBINGB0LXRgtC10LLQvtCz0L4g0YHRgtC10LrQsCBXaW5kb3dzLi4uDQppcGNvbmZpZyAvZmx1c2hkbnMNCm5ldHNoIHdpbmh0dHAgcmVzZXQgcHJveHkNCm5ldHNoIHdpbnNvY2sgcmVzZXQNCm5ldHNoIGludCBpcCByZXNldA0KZWNoby4NCmVjaG8g0JPQvtGC0L7QstC+LiDQldGB0LvQuCDQuNC90YLQtdGA0L3QtdGCINC90LUg0L/QvtGP0LLQuNC70YHRjyDRgdGA0LDQt9GDIOKAlCDQv9C10YDQtdC30LDQs9GA0YPQt9C40YLQtSDQutC+0LzQv9GM0Y7RgtC10YAuDQpwYXVzZQ0KaWYgL2kgIiV+MSI9PSJkZWVwIiBleGl0IC9iIDANCmdvdG8gbWVudQ0K'))
+        $RecoveryCmdPath = Join-Path $StagingDir $RecoveryCmdName
+        [System.IO.File]::WriteAllText($RecoveryCmdPath, $RecoveryCmdBody, $Utf8NoBomRecovery)
     }
 
     foreach ($extFile in $RequiredExtensionFiles) {
@@ -278,17 +315,10 @@ try {
         Copy-Item -LiteralPath (Join-Path $ExtSourceDir $extFile) -Destination $dstExtPath -Force
     }
 
-    foreach ($spec in $PinnedSidecars) {
-        $srcPath = $ResolvedSidecars[$spec.Name]
-        $destPath = Join-Path $StagedBinDir $spec.Name
-        Copy-Item -LiteralPath $srcPath -Destination $destPath -Force
-        if (-not (Test-Sha256Match -Path $destPath -ExpectedSha256 $spec.BinarySha256)) {
-            throw ("Staged sidecar '{0}' failed post-copy SHA-256 verification." -f $destPath)
-        }
-    }
-
     $StagingRootFull = (Resolve-Path -LiteralPath $StagingDir).Path
+    $StagedExtRootFull = (Resolve-Path -LiteralPath $StagedExtDir).Path
     $StagedFiles = Get-ChildItem -LiteralPath $StagingRootFull -Recurse -File | Sort-Object FullName
+    $StagedExtFiles = Get-ChildItem -LiteralPath $StagedExtRootFull -Recurse -File | Sort-Object FullName
 
     # Privacy & distribution hygiene gate: reject user configs, logs, keys, or personal paths.
     $ForbiddenFilePatterns = @(
@@ -320,14 +350,41 @@ try {
         }
     }
 
-    Write-Host "[5/5] Creating archive '$ZipName'..."
-    $zip = [System.IO.Compression.ZipFile]::Open($ZipPartPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    if (-not $ExtensionOnly) {
+        Write-Host "[5/5] Creating archive '$ZipName'..."
+        $zip = [System.IO.Compression.ZipFile]::Open($ZipPartPath, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($file in $StagedFiles) {
+                $relPath = $file.FullName.Substring($StagingRootFull.Length).TrimStart('\', '/')
+                $entryName = $relPath.Replace('\', '/')
+                [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $zip,
+                    $file.FullName,
+                    $entryName,
+                    [System.IO.Compression.CompressionLevel]::Optimal
+                ) | Out-Null
+            }
+        }
+        finally {
+            $zip.Dispose()
+        }
+
+        if (Test-Path -LiteralPath $ZipPath) {
+            [System.IO.File]::Replace($ZipPartPath, $ZipPath, [NullString]::Value)
+        }
+        else {
+            [System.IO.File]::Move($ZipPartPath, $ZipPath)
+        }
+    }
+
+    Write-Host "[5/5] Creating standalone extension archive '$ExtZipName'..."
+    $extZip = [System.IO.Compression.ZipFile]::Open($ExtZipPartPath, [System.IO.Compression.ZipArchiveMode]::Create)
     try {
-        foreach ($file in $StagedFiles) {
-            $relPath = $file.FullName.Substring($StagingRootFull.Length).TrimStart('\', '/')
+        foreach ($file in $StagedExtFiles) {
+            $relPath = $file.FullName.Substring($StagedExtRootFull.Length).TrimStart('\', '/')
             $entryName = $relPath.Replace('\', '/')
             [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                $zip,
+                $extZip,
                 $file.FullName,
                 $entryName,
                 [System.IO.Compression.CompressionLevel]::Optimal
@@ -335,33 +392,56 @@ try {
         }
     }
     finally {
-        $zip.Dispose()
+        $extZip.Dispose()
     }
 
-    if (Test-Path -LiteralPath $ZipPath) {
-        [System.IO.File]::Replace($ZipPartPath, $ZipPath, [NullString]::Value)
+    if (Test-Path -LiteralPath $ExtZipPath) {
+        [System.IO.File]::Replace($ExtZipPartPath, $ExtZipPath, [NullString]::Value)
     }
     else {
-        [System.IO.File]::Move($ZipPartPath, $ZipPath)
+        [System.IO.File]::Move($ExtZipPartPath, $ExtZipPath)
     }
 }
 finally {
     if (Test-Path -LiteralPath $ZipPartPath) {
         Remove-Item -LiteralPath $ZipPartPath -Force -ErrorAction SilentlyContinue
     }
+    if (Test-Path -LiteralPath $ExtZipPartPath) {
+        Remove-Item -LiteralPath $ExtZipPartPath -Force -ErrorAction SilentlyContinue
+    }
     if (Test-Path -LiteralPath $StagingDir) {
         Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
-$ZipHash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-$SumsContent = "{0}  {1}`n" -f $ZipHash, $ZipName
+$ExtZipHash = (Get-FileHash -LiteralPath $ExtZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$ExtZipInfo = Get-Item -LiteralPath $ExtZipPath
 $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-[System.IO.File]::WriteAllText($SumsPath, $SumsContent, $Utf8NoBom)
 
-$ZipInfo = Get-Item -LiteralPath $ZipPath
-Write-Host ""
-Write-Host "Portable package created successfully:"
-Write-Host ("  Archive : {0} ({1:N0} bytes)" -f $ZipPath, $ZipInfo.Length)
-Write-Host ("  Sums    : {0}" -f $SumsPath)
-Write-Host ("  SHA-256 : {0}" -f $ZipHash)
+if ($ExtensionOnly) {
+    $SumsContent = "{0}  {1}`n" -f $ExtZipHash, $ExtZipName
+    if (Test-Path -LiteralPath $ZipPath -PathType Leaf) {
+        $ZipHash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $SumsContent = ("{0}  {1}`n{2}  {3}`n" -f $ZipHash, $ZipName, $ExtZipHash, $ExtZipName)
+    }
+    [System.IO.File]::WriteAllText($SumsPath, $SumsContent, $Utf8NoBom)
+    Write-Host ""
+    Write-Host "Standalone browser extension package created successfully:"
+    Write-Host ("  Extension: {0} ({1:N0} bytes)" -f $ExtZipPath, $ExtZipInfo.Length)
+    Write-Host ("  Sums     : {0}" -f $SumsPath)
+    Write-Host ("  SHA-256  : {0}" -f $ExtZipHash)
+}
+else {
+    $ZipHash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $SumsContent = ("{0}  {1}`n{2}  {3}`n" -f $ZipHash, $ZipName, $ExtZipHash, $ExtZipName)
+    [System.IO.File]::WriteAllText($SumsPath, $SumsContent, $Utf8NoBom)
+
+    $ZipInfo = Get-Item -LiteralPath $ZipPath
+    Write-Host ""
+    Write-Host "Portable package created successfully:"
+    Write-Host ("  Archive  : {0} ({1:N0} bytes)" -f $ZipPath, $ZipInfo.Length)
+    Write-Host ("  SHA-256  : {0}" -f $ZipHash)
+    Write-Host ("  Extension: {0} ({1:N0} bytes)" -f $ExtZipPath, $ExtZipInfo.Length)
+    Write-Host ("  SHA-256  : {0}" -f $ExtZipHash)
+    Write-Host ("  Sums     : {0}" -f $SumsPath)
+}

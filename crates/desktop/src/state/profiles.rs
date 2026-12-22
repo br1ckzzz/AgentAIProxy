@@ -1,9 +1,12 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use agent_ai_proxy_app_manager::external_proxies::discover_external_proxies;
 use agent_ai_proxy_core::{
-    LogLevel, ProfileKind, ProfileSubscription, ProxyProfile, SocksVersion, redact_secrets,
+    AmneziaWgSummary, DnsServerConfig, DomainRule, DpiStrategy, LogLevel, ProfileKind,
+    ProfileSubscription, ProxyProfile, RoutingConfig, SocksVersion, UiMode, WindowSize,
+    XrayProtocol, XraySummary, ensure_builtin_dns_servers, redact_secrets,
 };
 use agent_ai_proxy_net_engine::amnezia::{
     ImportedAmneziaPayload, ParsedAmneziaWg, parse_amnezia_or_wireguard,
@@ -12,6 +15,7 @@ use agent_ai_proxy_net_engine::finder::parse_user_proxy_input;
 use agent_ai_proxy_net_engine::probe::probe_tcp_endpoint;
 use agent_ai_proxy_net_engine::upstream::UpstreamTarget;
 use agent_ai_proxy_net_engine::xray_uri::parse_share_uri;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -20,6 +24,85 @@ use crate::{DesktopError, Result};
 use super::helpers::*;
 use super::types::*;
 use super::*;
+
+const BUNDLE_SCHEMA_V1: &str = "agentaiproxy.bundle.v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SettingsBundleV1 {
+    schema: String,
+    exported_at_ms: u64,
+    contains_secrets: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ui_mode: Option<UiMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    simple_window_size: Option<WindowSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extended_window_size: Option<WindowSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dpi_strategy: Option<DpiStrategy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    routing: Option<RoutingConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dns_servers: Option<Vec<DnsServerConfig>>,
+    #[serde(default)]
+    profiles: Vec<BundleProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BundleProfile {
+    id: String,
+    name: String,
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tls: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<SocksVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<XrayProtocol>,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    secret: Option<String>,
+}
+
+fn is_builtin_profile_id(id: &str) -> bool {
+    matches!(id, "public-pool" | "smart-dns-only" | "direct")
+}
+
+fn merge_domain_rules(target: &mut Vec<DomainRule>, incoming: &[DomainRule]) -> usize {
+    let mut added = 0usize;
+    for rule in incoming {
+        let norm = rule
+            .pattern
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        let exists = target.iter().any(|existing| {
+            existing.kind == rule.kind
+                && existing
+                    .pattern
+                    .trim()
+                    .trim_start_matches('.')
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(&norm)
+        });
+        if !exists {
+            target.push(rule.clone());
+            added += 1;
+        }
+    }
+    added
+}
 
 impl AppCoordinator {
     pub fn list_profiles(&self) -> Vec<ProxyProfileView> {
@@ -645,6 +728,7 @@ impl AppCoordinator {
                 let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
                 flags.effective_active_profile_id = fallback_direct_id(&updated_cfg);
                 flags.target_label = "direct".to_string();
+                flags.route_verified = false;
                 flags.exit_ip = None;
                 flags.exit_country = None;
                 flags.last_latency_ms = None;
@@ -861,6 +945,7 @@ impl AppCoordinator {
                 let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
                 flags.effective_active_profile_id = fallback_direct_id(&updated_cfg);
                 flags.target_label = "direct".to_string();
+                flags.route_verified = false;
                 flags.exit_ip = None;
                 flags.exit_country = None;
                 flags.last_latency_ms = None;
@@ -943,6 +1028,7 @@ impl AppCoordinator {
                 let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
                 flags.effective_active_profile_id = fallback_direct_id(&updated_cfg);
                 flags.target_label = "direct".to_string();
+                flags.route_verified = false;
                 flags.exit_ip = None;
                 flags.exit_country = None;
                 flags.last_latency_ms = None;
@@ -1091,6 +1177,469 @@ impl AppCoordinator {
     // -------------------------------------------------------------------------
     // Antigravity Accounts & Quotas
     // -------------------------------------------------------------------------
+
+    pub fn export_settings_bundle(
+        &self,
+        include_secrets: bool,
+        dest_path: Option<PathBuf>,
+    ) -> Result<String> {
+        let target_path = match dest_path {
+            Some(path) => {
+                let raw = path.to_string_lossy().into_owned();
+                validate_user_path_input(Some(raw), "export path", false)?.ok_or_else(|| {
+                    DesktopError::InvalidInput("export path must not be empty".to_string())
+                })?
+            }
+            None => {
+                let ts = unix_millis_u64();
+                self.paths
+                    .config_dir
+                    .join(format!("agentaiproxy-export-{ts}.json"))
+            }
+        };
+
+        let cfg = self.snapshot_config();
+        let mut profiles = Vec::new();
+        for p in &cfg.profiles {
+            if is_builtin_profile_id(&p.id) {
+                continue;
+            }
+            let bp = match &p.kind {
+                ProfileKind::Direct | ProfileKind::PublicPool | ProfileKind::SmartDnsOnly => {
+                    continue;
+                }
+                ProfileKind::Http {
+                    host,
+                    port,
+                    tls,
+                    secret_ref,
+                } => BundleProfile {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    kind: "http".to_string(),
+                    host: Some(host.clone()),
+                    port: Some(*port),
+                    tls: Some(*tls),
+                    version: None,
+                    protocol: None,
+                    enabled: p.enabled,
+                    summary: None,
+                    secret: if include_secrets {
+                        secret_ref
+                            .as_deref()
+                            .and_then(|k| self.secrets.get(k).ok().flatten())
+                    } else {
+                        None
+                    },
+                },
+                ProfileKind::Socks {
+                    version,
+                    host,
+                    port,
+                    secret_ref,
+                } => BundleProfile {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    kind: "socks".to_string(),
+                    host: Some(host.clone()),
+                    port: Some(*port),
+                    tls: None,
+                    version: Some(*version),
+                    protocol: None,
+                    enabled: p.enabled,
+                    summary: None,
+                    secret: if include_secrets {
+                        secret_ref
+                            .as_deref()
+                            .and_then(|k| self.secrets.get(k).ok().flatten())
+                    } else {
+                        None
+                    },
+                },
+                ProfileKind::Xray {
+                    protocol,
+                    raw_uri_secret_ref,
+                    summary,
+                } => BundleProfile {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    kind: "xray".to_string(),
+                    host: Some(summary.host.clone()),
+                    port: Some(summary.port),
+                    tls: None,
+                    version: None,
+                    protocol: Some(*protocol),
+                    enabled: p.enabled,
+                    summary: serde_json::to_value(summary).ok(),
+                    secret: if include_secrets {
+                        self.secrets.get(raw_uri_secret_ref).ok().flatten()
+                    } else {
+                        None
+                    },
+                },
+                ProfileKind::AmneziaWg {
+                    raw_config_secret_ref,
+                    summary,
+                } => BundleProfile {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    kind: "amneziawg".to_string(),
+                    host: Some(summary.host.clone()),
+                    port: Some(summary.port),
+                    tls: None,
+                    version: None,
+                    protocol: None,
+                    enabled: p.enabled,
+                    summary: serde_json::to_value(summary).ok(),
+                    secret: if include_secrets {
+                        self.secrets.get(raw_config_secret_ref).ok().flatten()
+                    } else {
+                        None
+                    },
+                },
+            };
+            profiles.push(bp);
+        }
+
+        let bundle = SettingsBundleV1 {
+            schema: BUNDLE_SCHEMA_V1.to_string(),
+            exported_at_ms: unix_millis_u64(),
+            contains_secrets: include_secrets,
+            ui_mode: Some(cfg.ui_mode),
+            simple_window_size: cfg.simple_window_size,
+            extended_window_size: cfg.extended_window_size,
+            dpi_strategy: Some(cfg.dpi_strategy),
+            routing: Some(cfg.routing),
+            dns_servers: Some(cfg.dns_servers),
+            profiles,
+        };
+
+        let bytes = serde_json::to_vec_pretty(&bundle)?;
+        write_atomic_bytes(&target_path, &bytes)?;
+        let out_path = target_path.to_string_lossy().into_owned();
+        self.logger.push(
+            LogLevel::Info,
+            "Profiles",
+            format!(
+                "Exported settings bundle ({} profiles, include_secrets={include_secrets}) to {}",
+                bundle.profiles.len(),
+                out_path
+            ),
+        );
+        Ok(out_path)
+    }
+
+    pub fn import_settings_bundle(&self, path: &str) -> Result<ImportBundleReport> {
+        let validated = validate_user_path_input(Some(path.to_string()), "import path", true)?
+            .ok_or_else(|| {
+                DesktopError::InvalidInput("import path must not be empty".to_string())
+            })?;
+        let raw = std::fs::read_to_string(&validated)?;
+        let bundle: SettingsBundleV1 = serde_json::from_str(&raw)?;
+        if bundle.schema != BUNDLE_SCHEMA_V1 {
+            return Err(DesktopError::InvalidInput(format!(
+                "unsupported bundle schema `{}` (expected `{BUNDLE_SCHEMA_V1}`)",
+                bundle.schema
+            )));
+        }
+
+        let existing_snapshot = self.snapshot_config();
+        let mut prepared_profiles: Vec<ProxyProfile> = Vec::new();
+        let mut included_secrets = false;
+
+        for bp in bundle.profiles {
+            let id = bp.id.trim();
+            let name = bp.name.trim();
+            if id.is_empty() || name.is_empty() || is_builtin_profile_id(id) {
+                continue;
+            }
+            let existing = existing_snapshot.profiles.iter().find(|p| p.id == id);
+            let raw_secret = bp
+                .secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if raw_secret.is_some() {
+                included_secrets = true;
+            }
+
+            let kind_norm = bp.kind.trim().to_ascii_lowercase();
+            let kind = match kind_norm.as_str() {
+                "http" | "https" => {
+                    let host = require_non_empty_host(bp.host.as_deref())?;
+                    let port = require_port(bp.port)?;
+                    let tls = bp.tls.unwrap_or(kind_norm == "https");
+                    let secret_ref = if let Some(sec) = raw_secret {
+                        let key = format!("profile:{id}:creds");
+                        self.secrets.put(&key, sec)?;
+                        Some(key)
+                    } else if let Some(ProfileKind::Http { secret_ref, .. }) =
+                        existing.map(|p| &p.kind)
+                    {
+                        secret_ref.clone()
+                    } else {
+                        None
+                    };
+                    ProfileKind::Http {
+                        host,
+                        port,
+                        tls,
+                        secret_ref,
+                    }
+                }
+                "socks" | "socks4" | "socks4a" | "socks5" | "socks5h" | "socks5s" => {
+                    let host = require_non_empty_host(bp.host.as_deref())?;
+                    let port = require_port(bp.port)?;
+                    let version = bp.version.unwrap_or(match kind_norm.as_str() {
+                        "socks4" => SocksVersion::V4,
+                        "socks4a" => SocksVersion::V4a,
+                        "socks5" => SocksVersion::V5,
+                        "socks5s" => SocksVersion::V5s,
+                        _ => SocksVersion::V5h,
+                    });
+                    let secret_ref = if let Some(sec) = raw_secret {
+                        let key = format!("profile:{id}:creds");
+                        self.secrets.put(&key, sec)?;
+                        Some(key)
+                    } else if let Some(ProfileKind::Socks { secret_ref, .. }) =
+                        existing.map(|p| &p.kind)
+                    {
+                        secret_ref.clone()
+                    } else {
+                        None
+                    };
+                    ProfileKind::Socks {
+                        version,
+                        host,
+                        port,
+                        secret_ref,
+                    }
+                }
+                "xray" | "vless" | "vmess" | "trojan" | "ss" | "shadowsocks" => {
+                    if let Some(sec) = raw_secret {
+                        let parsed = parse_share_uri(sec)?;
+                        let secret_key = format!("profile:{id}:uri");
+                        self.secrets.put(&secret_key, sec)?;
+                        ProfileKind::Xray {
+                            protocol: parsed.protocol,
+                            raw_uri_secret_ref: secret_key,
+                            summary: parsed.summary(),
+                        }
+                    } else {
+                        let mut summary = bp
+                            .summary
+                            .clone()
+                            .and_then(|v| serde_json::from_value::<XraySummary>(v).ok())
+                            .or_else(|| match existing.map(|p| &p.kind) {
+                                Some(ProfileKind::Xray { summary, .. }) => Some(summary.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        if summary.host.trim().is_empty()
+                            && let Some(h) = bp.host.as_deref()
+                        {
+                            summary.host = h.trim().to_string();
+                        }
+                        if summary.port == 0
+                            && let Some(p) = bp.port
+                        {
+                            summary.port = p;
+                        }
+                        let protocol = bp
+                            .protocol
+                            .or_else(|| match existing.map(|p| &p.kind) {
+                                Some(ProfileKind::Xray { protocol, .. }) => Some(*protocol),
+                                _ => None,
+                            })
+                            .unwrap_or(XrayProtocol::Vless);
+                        let raw_uri_secret_ref = match existing.map(|p| &p.kind) {
+                            Some(ProfileKind::Xray {
+                                raw_uri_secret_ref, ..
+                            }) => raw_uri_secret_ref.clone(),
+                            _ => format!("profile:{id}:uri"),
+                        };
+                        ProfileKind::Xray {
+                            protocol,
+                            raw_uri_secret_ref,
+                            summary,
+                        }
+                    }
+                }
+                "amneziawg" | "awg" | "wireguard" | "wg" => {
+                    if let Some(sec) = raw_secret {
+                        match parse_amnezia_or_wireguard(sec)? {
+                            ImportedAmneziaPayload::AmneziaWg(parsed) => {
+                                let secret_key = format!("profile:{id}:awg");
+                                self.secrets.put(&secret_key, &parsed.to_normalized_ini())?;
+                                ProfileKind::AmneziaWg {
+                                    raw_config_secret_ref: secret_key,
+                                    summary: parsed.summary(),
+                                }
+                            }
+                            ImportedAmneziaPayload::XrayUri(uri) => {
+                                let parsed = parse_share_uri(&uri)?;
+                                let secret_key = format!("profile:{id}:uri");
+                                self.secrets.put(&secret_key, &uri)?;
+                                ProfileKind::Xray {
+                                    protocol: parsed.protocol,
+                                    raw_uri_secret_ref: secret_key,
+                                    summary: parsed.summary(),
+                                }
+                            }
+                        }
+                    } else {
+                        let mut summary = bp
+                            .summary
+                            .clone()
+                            .and_then(|v| serde_json::from_value::<AmneziaWgSummary>(v).ok())
+                            .or_else(|| match existing.map(|p| &p.kind) {
+                                Some(ProfileKind::AmneziaWg { summary, .. }) => {
+                                    Some(summary.clone())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        if summary.host.trim().is_empty()
+                            && let Some(h) = bp.host.as_deref()
+                        {
+                            summary.host = h.trim().to_string();
+                        }
+                        if summary.port == 0
+                            && let Some(p) = bp.port
+                        {
+                            summary.port = p;
+                        }
+                        let raw_config_secret_ref = match existing.map(|p| &p.kind) {
+                            Some(ProfileKind::AmneziaWg {
+                                raw_config_secret_ref,
+                                ..
+                            }) => raw_config_secret_ref.clone(),
+                            _ => format!("profile:{id}:awg"),
+                        };
+                        ProfileKind::AmneziaWg {
+                            raw_config_secret_ref,
+                            summary,
+                        }
+                    }
+                }
+                _ => continue,
+            };
+
+            prepared_profiles.push(ProxyProfile {
+                id: id.to_string(),
+                name: name.to_string(),
+                kind,
+                enabled: bp.enabled,
+                last_latency_ms: existing.and_then(|p| p.last_latency_ms),
+                last_country: existing.and_then(|p| p.last_country.clone()),
+                subscription_id: existing.and_then(|p| p.subscription_id.clone()),
+            });
+        }
+
+        let mut imported_profiles = 0usize;
+        let mut updated_profiles = 0usize;
+        let mut imported_domains = 0usize;
+        let dns_updated = bundle.dns_servers.is_some();
+        let routing_updated = bundle.routing.is_some();
+        let dpi_updated = bundle.dpi_strategy.clone();
+
+        let updated_cfg = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            for profile in prepared_profiles {
+                if let Some(slot) = cfg.profiles.iter_mut().find(|p| p.id == profile.id) {
+                    *slot = profile;
+                    updated_profiles += 1;
+                } else {
+                    cfg.profiles.push(profile);
+                    imported_profiles += 1;
+                }
+            }
+
+            if let Some(incoming_routing) = &bundle.routing {
+                imported_domains +=
+                    merge_domain_rules(&mut cfg.routing.ai_domains, &incoming_routing.ai_domains);
+                imported_domains += merge_domain_rules(
+                    &mut cfg.routing.custom_proxy_domains,
+                    &incoming_routing.custom_proxy_domains,
+                );
+                imported_domains += merge_domain_rules(
+                    &mut cfg.routing.direct_bypass_domains,
+                    &incoming_routing.direct_bypass_domains,
+                );
+                imported_domains += merge_domain_rules(
+                    &mut cfg.routing.smart_dns_domains,
+                    &incoming_routing.smart_dns_domains,
+                );
+                imported_domains += merge_domain_rules(
+                    &mut cfg.routing.updater_domains,
+                    &incoming_routing.updater_domains,
+                );
+            }
+
+            if let Some(incoming_dns) = &bundle.dns_servers {
+                for srv in incoming_dns {
+                    if srv.built_in || srv.id.trim().is_empty() || srv.endpoint.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(slot) = cfg.dns_servers.iter_mut().find(|s| s.id == srv.id) {
+                        if !slot.built_in {
+                            *slot = srv.clone();
+                        }
+                    } else {
+                        cfg.dns_servers.push(srv.clone());
+                    }
+                }
+                ensure_builtin_dns_servers(&mut cfg.dns_servers);
+            }
+
+            if let Some(ui_mode) = bundle.ui_mode {
+                cfg.ui_mode = ui_mode;
+            }
+            if let Some(sz) = bundle.simple_window_size {
+                cfg.simple_window_size = Some(sz.clamped());
+            }
+            if let Some(sz) = bundle.extended_window_size {
+                cfg.extended_window_size = Some(sz.clamped());
+            }
+            if let Some(ref dpi) = bundle.dpi_strategy {
+                cfg.dpi_strategy = dpi.clone();
+            }
+
+            cfg.clone()
+        };
+
+        if routing_updated {
+            *self.routing.write().unwrap_or_else(|p| p.into_inner()) = updated_cfg.routing.clone();
+            self.dns_router.clear_cache();
+        }
+        if dns_updated {
+            self.dns_router.update_servers(
+                updated_cfg.dns_servers.clone(),
+                updated_cfg.active_dns_id.clone(),
+            );
+        }
+        if let Some(dpi) = dpi_updated {
+            self.bridge.swap_dpi(dpi.clone());
+            self.dns_router.update_dpi(dpi);
+        }
+
+        self.persist_config(&updated_cfg)?;
+        self.emit_route_state();
+        self.logger.push(
+            LogLevel::Info,
+            "Profiles",
+            format!(
+                "Imported settings bundle (+{imported_profiles} added, {updated_profiles} updated, +{imported_domains} domains, included_secrets={included_secrets})"
+            ),
+        );
+
+        Ok(ImportBundleReport {
+            imported_profiles,
+            updated_profiles,
+            imported_domains,
+            included_secrets,
+        })
+    }
 
     pub(super) fn update_profile_credentials(
         &self,

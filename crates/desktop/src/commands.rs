@@ -9,7 +9,7 @@ use agent_ai_proxy_app_manager::updater::UpdateStatus;
 use agent_ai_proxy_app_manager::{AppEntry, RollbackReport, SetupReport, VerifyReport};
 use agent_ai_proxy_core::{
     AiService, AntigravityAccount, AutostartBypassMode, DnsServerConfig, DpiStrategy, LogEntry,
-    RoutingConfig, SidecarKind, ThemeMode, redact_secrets,
+    RoutingConfig, SidecarKind, ThemeMode, UiMode, redact_secrets,
 };
 use agent_ai_proxy_dns_engine::DnsBenchRow;
 use agent_ai_proxy_net_engine::TrafficEvent;
@@ -21,8 +21,9 @@ use tauri::State;
 use crate::state::{
     ActionRouteResult, AntigravitySwitchResult, AppCoordinator, AppStateSnapshot,
     AutostartSettingsView, CustomAppInput, DpiProbeReportView, ExternalProxyScanResult,
-    ManualDnsApplyResult, ProfilePingResult, ProxyProfileView, RouteStateSnapshot,
-    SaveProfileInput, SidecarStatus, SubscriptionRefreshResult, SubscriptionView,
+    ImportBundleReport, ManualDnsApplyResult, ModelResponseCheckResult, NrptHealthStatus,
+    ProfilePingResult, ProxyProfileView, RouteStateSnapshot, SaveProfileInput, SidecarStatus,
+    SubscriptionRefreshResult, SubscriptionView,
 };
 
 type CmdResult<T> = std::result::Result<T, String>;
@@ -46,6 +47,64 @@ pub async fn set_theme(
     theme: ThemeMode,
 ) -> CmdResult<ThemeMode> {
     state.set_theme(theme).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn set_ui_mode(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppCoordinator>>,
+    mode: UiMode,
+) -> CmdResult<UiMode> {
+    state.suppress_window_resize_tracking(std::time::Duration::from_millis(450));
+    let saved = state.set_ui_mode(mode).map_err(map_err)?;
+    let sz = state.window_size_for_mode(saved);
+    let _ = window.set_size(tauri::LogicalSize::new(
+        f64::from(sz.width),
+        f64::from(sz.height),
+    ));
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn check_model_response_live(
+    state: State<'_, Arc<AppCoordinator>>,
+    service: Option<AiService>,
+) -> CmdResult<ModelResponseCheckResult> {
+    state
+        .check_model_response_live(service)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn export_settings_bundle(
+    state: State<'_, Arc<AppCoordinator>>,
+    include_secrets: bool,
+    dest_path: Option<String>,
+) -> CmdResult<String> {
+    let dest = dest_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    state
+        .export_settings_bundle(include_secrets, dest)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn import_settings_bundle(
+    state: State<'_, Arc<AppCoordinator>>,
+    path: String,
+) -> CmdResult<ImportBundleReport> {
+    state.import_settings_bundle(&path).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn check_nrpt_effective(
+    state: State<'_, Arc<AppCoordinator>>,
+) -> CmdResult<NrptHealthStatus> {
+    state.check_nrpt_effective().await.map_err(map_err)
 }
 
 #[tauri::command]

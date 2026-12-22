@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
-import type { TabId } from "../types/backend";
+import type { TabId, UiMode } from "../types/backend";
 
 export const ONBOARDING_STORAGE_KEY = "agentaiproxy.onboarding_done_v1";
 
 interface OnboardingModalProps {
   open: boolean;
+  currentMode?: UiMode;
+  onSelectMode?: (mode: UiMode) => void;
   onClose: (dontShowAgain: boolean) => void;
   onOpenConnection: () => void;
   onSelectTab?: (tab: TabId) => void;
@@ -14,32 +16,32 @@ const GUIDE_SECTIONS: ReadonlyArray<{ id: TabId; title: string; desc: string }> 
   {
     id: "apps",
     title: "Приложения",
-    desc: "Список ваших ИИ-программ (Antigravity, Cursor, VS Code, Claude, Codex, CLI). Настройка запуска без изменения .exe, запуск через прокси, проверка/откат и кнопка «Восстановить интернет».",
+    desc: "ИИ-программы (Antigravity, Codex, Claude, Cursor, CLI), проверка ответа моделей и запуск.",
   },
   {
     id: "connection",
     title: "Подключение",
-    desc: "Добавление ключей, подписок и покупных прокси (vless://, vpn://, ip:port:user:pass), автоподбор маршрута, DPI-обход, Kill Switch / PAC / Wintun, расширение браузера и автозапуск Windows.",
+    desc: "Узлы, подписки, DPI-обход, Kill Switch, Wintun и экспорт/импорт настроек.",
   },
   {
     id: "accounts",
     title: "Аккаунты",
-    desc: "Управление несколькими Google-аккаунтами Antigravity (Classic и IDE): поиск на ПК, переключение на лету и просмотр моделей/квот. Токены шифруются через DPAPI.",
+    desc: "Переключение Google-аккаунтов Antigravity (Classic/IDE) и просмотр квот.",
   },
   {
     id: "dns",
     title: "DNS",
-    desc: "Выбор и замер быстрых зашифрованных DNS (Lunemi DoH/DoT/DoQ, Comss и др.), добавление своего DNS или .mobileconfig, системный DNS только для ИИ-доменов (NRPT).",
+    desc: "Выбор зашифрованных DNS (DoH/DoT/DoQ) и системный NRPT для ИИ-доменов.",
   },
   {
     id: "logs",
     title: "Журнал",
-    desc: "Живые события программы и монитор трафика: видно, какие домены идут напрямую, а какие через мост. Безопасное копирование и экспорт логов без секретов.",
+    desc: "События программы и живой трафик через мост (экспорт без секретов).",
   },
   {
     id: "diagnostics",
     title: "Диагностика",
-    desc: "Проверка доступности ИИ-сервисов и страны выхода, аудит настроек клиентов после обновлений и поиск сетевых конфликтов Windows (чужие VPN, порт 53, DoH).",
+    desc: "Проверка доступности ИИ-сервисов, аудит клиентов и проверка NRPT / конфликтов.",
   },
 ];
 
@@ -56,37 +58,69 @@ const GOOGLE_REGION_LINKS = [
   },
 ] as const;
 
-const STEPS = [
+const SIMPLE_FEATURES = [
+  "Небольшое окно 780×560, удобно помещается на экране ноутбука",
+  "Проверка реального ответа модели и тумблер «Закрепить сервер»",
+  "Одновременный запуск Antigravity и ChatGPT / Codex",
+  "Обычные сайты и банки идут напрямую без VPN",
+];
+
+const EXTENDED_FEATURES = [
+  "Kill Switch, Split-Tunnel TUN, DPI Desync, публичный пул",
+  "Опции для отдельных программ, свои домены и DNS",
+  "Импорт и экспорт настроек (с секретами или без)",
+  "Живой журнал трафика и понятная диагностика ошибок",
+];
+
+const QUICK_HINTS = [
   {
-    num: 1,
-    title: "Откуда брать маршрут",
-    desc: "Во вкладке «Подключение» вставьте свой ключ, подписку (vless://, vpn://) или строку покупного прокси (ip:port:user:pass), либо оставьте встроенные «Публичные туннели».",
+    title: "1. Всё готово сразу",
+    desc: "Мост, PAC и окружение включаются автоматически.",
   },
   {
-    num: 2,
-    title: "Включите маршрут",
-    desc: "Нажмите «Автоподбор маршрута» и дождитесь зелёного статуса — программа сама подберёт обход и активирует локальный мост и PAC.",
+    title: "2. Запустите программу",
+    desc: "Ярлыки сохраняют родные иконки программ.",
   },
   {
-    num: 3,
-    title: "Запустите нужную программу",
-    desc: "Выберите IDE или CLI → «Настроить запуск» → «Запустить через прокси». Для CLI/MSIX-инструментов можно включить «Split-Tunnel TUN».",
-  },
-  {
-    num: 4,
-    title: "Аварийный сброс сети",
-    desc: "Если что-то перестало открываться, нажмите «Восстановить интернет» — это вернёт обычные сетевые настройки Windows.",
+    title: "3. Аварийный откат",
+    desc: "Кнопка «Восстановить интернет» вернёт всё обратно.",
   },
 ];
 
+function CheckOutlineIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="var(--success)"
+      strokeWidth="2.4"
+      aria-hidden="true"
+      style={{ flex: "0 0 auto", marginTop: 2 }}
+    >
+      <path d="M5 13l4 4L19 7" />
+    </svg>
+  );
+}
+
 export function OnboardingModal({
   open,
+  currentMode = "simple",
+  onSelectMode,
   onClose,
   onOpenConnection,
   onSelectTab,
 }: OnboardingModalProps) {
   const [dontShowAgain, setDontShowAgain] = useState(true);
+  const [selectedMode, setSelectedMode] = useState<UiMode>(currentMode);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setSelectedMode(currentMode);
+    }
+  }, [open, currentMode]);
 
   const handleCopyLink = async (id: string, url: string) => {
     try {
@@ -113,6 +147,13 @@ export function OnboardingModal({
 
   if (!open) return null;
 
+  const confirmMode = (mode: UiMode) => {
+    onSelectMode?.(mode);
+    onClose(dontShowAgain);
+  };
+
+  const altMode: UiMode = selectedMode === "simple" ? "extended" : "simple";
+
   return (
     <div
       className="modal-backdrop"
@@ -127,13 +168,31 @@ export function OnboardingModal({
     >
       <div className="modal onboarding-modal">
         <div className="modal-header">
-          <div>
-            <h2 id="onboarding-modal-title" className="modal-title">
-              Как начать работу с AgentAIProxy
-            </h2>
-            <p className="card-subtitle" style={{ marginTop: 3 }}>
-              4 простых шага — обычный интернет и сайты .ru продолжат работать напрямую.
-            </p>
+          <div className="onboarding-head-brand">
+            <div className="brand-mark" aria-hidden="true">
+              <svg width="28" height="28" viewBox="0 0 32 32">
+                <rect
+                  x="0.75"
+                  y="0.75"
+                  width="30.5"
+                  height="30.5"
+                  rx="7"
+                  fill="#ffffff"
+                  stroke="#cbd5e1"
+                  strokeWidth="1.2"
+                />
+                <path d="M7.5 20L11.6 9.2H20.4L24.5 20H20.1L18.2 14.2H13.8L11.9 20Z" fill="#2563eb" />
+                <rect x="6.8" y="21.6" width="18.4" height="3.2" rx="1.6" fill="#1e293b" />
+              </svg>
+            </div>
+            <div>
+              <h2 id="onboarding-modal-title" className="modal-title">
+                Добро пожаловать в AgentAIProxy
+              </h2>
+              <p className="card-subtitle" style={{ marginTop: 2 }}>
+                Выберите удобный режим — переключиться можно в любой момент
+              </p>
+            </div>
           </div>
           <button
             type="button"
@@ -141,101 +200,156 @@ export function OnboardingModal({
             aria-label="Закрыть гид"
             onClick={() => onClose(dontShowAgain)}
           >
-            ✕
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+              <path d="M18 6L6 18" />
+              <path d="M6 6l12 12" />
+            </svg>
           </button>
         </div>
 
-        <div className="onboarding-steps">
-          {STEPS.map((step) => (
-            <div key={step.num} className="onboarding-step">
-              <span className="onboarding-step-num" aria-hidden="true">
-                {step.num}
-              </span>
-              <div className="onboarding-step-body">
-                <div className="onboarding-step-title">{step.title}</div>
-                <div className="onboarding-step-desc">{step.desc}</div>
-              </div>
+        {/* Mode selection cards */}
+        <div className="onboarding-mode-grid" role="radiogroup" aria-label="Выбор режима интерфейса">
+          <button
+            type="button"
+            role="radio"
+            aria-checked={selectedMode === "simple"}
+            className={`onboarding-mode-card${selectedMode === "simple" ? " selected" : ""}`}
+            onClick={() => setSelectedMode("simple")}
+          >
+            <div className="onboarding-mode-head">
+              <span className="onboarding-mode-title">Простой</span>
+              <span className="pill pill-accent">Рекомендуется</span>
+            </div>
+            <p className="onboarding-mode-desc">
+              Компактное окно без лишних кнопок — основные функции включаются сразу сами.
+            </p>
+            <ul className="onboarding-mode-list">
+              {SIMPLE_FEATURES.map((text) => (
+                <li key={text}>
+                  <CheckOutlineIcon />
+                  <span>{text}</span>
+                </li>
+              ))}
+            </ul>
+          </button>
+
+          <button
+            type="button"
+            role="radio"
+            aria-checked={selectedMode === "extended"}
+            className={`onboarding-mode-card${selectedMode === "extended" ? " selected" : ""}`}
+            onClick={() => setSelectedMode("extended")}
+          >
+            <div className="onboarding-mode-head">
+              <span className="onboarding-mode-title">Расширенный</span>
+              <span className="pill">Полный контроль</span>
+            </div>
+            <p className="onboarding-mode-desc">
+              Компактный командный центр (960×640) с тонкими настройками сети и журналом.
+            </p>
+            <ul className="onboarding-mode-list">
+              {EXTENDED_FEATURES.map((text) => (
+                <li key={text}>
+                  <CheckOutlineIcon />
+                  <span>{text}</span>
+                </li>
+              ))}
+            </ul>
+          </button>
+        </div>
+
+        {/* 3 short hints */}
+        <div className="onboarding-hints-row">
+          {QUICK_HINTS.map((hint) => (
+            <div key={hint.title} className="onboarding-hint-card">
+              <div className="onboarding-step-title">{hint.title}</div>
+              <div className="onboarding-step-desc">{hint.desc}</div>
             </div>
           ))}
         </div>
 
-        <div className="onboarding-sections-block">
-          <div className="onboarding-step-title">Что находится в разделах программы</div>
-          <div className="onboarding-sections-grid">
-            {GUIDE_SECTIONS.map((sec) => (
-              <button
-                key={sec.id}
-                type="button"
-                className="onboarding-section-card"
-                onClick={() => {
-                  onClose(dontShowAgain);
-                  if (onSelectTab) {
-                    onSelectTab(sec.id);
-                  } else if (sec.id === "connection") {
-                    onOpenConnection();
-                  }
-                }}
-              >
-                <span className="onboarding-section-title">{sec.title}</span>
-                <span className="onboarding-section-desc">{sec.desc}</span>
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="onboarding-region-box">
-          <div className="onboarding-step-title">
-            Google / Antigravity пишет «страна не поддерживается»?
-          </div>
-          <div className="onboarding-step-desc">
-            Google проверяет не только IP, но и страну самого аккаунта (возраст 18+). Откройте
-            ссылки в браузере с включённым расширением AgentAIProxy и маршрутом нужной страны:
-          </div>
-          <div className="onboarding-links">
-            {GOOGLE_REGION_LINKS.map((item) => (
-              <div key={item.id} className="onboarding-link-row">
-                <div className="onboarding-link-meta">
-                  <span className="onboarding-link-label">{item.label}</span>
-                  <code className="mono onboarding-link-url">{item.url}</code>
-                </div>
+        {/* Collapsible reference details: sections & Google region links */}
+        <details className="onboarding-more">
+          <summary>Разделы программы и проверка региона Google-аккаунта</summary>
+          <div className="onboarding-more-body">
+            <div className="onboarding-sections-grid">
+              {GUIDE_SECTIONS.map((sec) => (
                 <button
+                  key={sec.id}
                   type="button"
-                  className="btn btn-sm"
-                  onClick={() => void handleCopyLink(item.id, item.url)}
+                  className="onboarding-section-card"
+                  onClick={() => {
+                    onSelectMode?.("extended");
+                    onClose(dontShowAgain);
+                    if (onSelectTab) {
+                      onSelectTab(sec.id);
+                    } else if (sec.id === "connection") {
+                      onOpenConnection();
+                    }
+                  }}
                 >
-                  {copiedId === item.id ? "Скопировано" : "Копировать"}
+                  <span className="onboarding-section-title">{sec.title}</span>
+                  <span className="onboarding-section-desc">{sec.desc}</span>
                 </button>
-              </div>
-            ))}
-          </div>
-        </div>
+              ))}
+            </div>
 
-        <div className="modal-footer" style={{ justifyContent: "space-between", alignItems: "center" }}>
+            <div className="onboarding-region-box">
+              <div className="onboarding-step-title">
+                Google / Antigravity пишет «страна не поддерживается»?
+              </div>
+              <div className="onboarding-step-desc">
+                Google проверяет не только IP, но и страну самого аккаунта (возраст 18+):
+              </div>
+              <div className="onboarding-links">
+                {GOOGLE_REGION_LINKS.map((item) => (
+                  <div key={item.id} className="onboarding-link-row">
+                    <div className="onboarding-link-meta">
+                      <span className="onboarding-link-label">{item.label}</span>
+                      <code className="mono onboarding-link-url">{item.url}</code>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void handleCopyLink(item.id, item.url)}
+                    >
+                      {copiedId === item.id ? "Скопировано" : "Копировать"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <div
+          className="modal-footer"
+          style={{ justifyContent: "space-between", alignItems: "center" }}
+        >
           <label className="checkbox-row">
             <input
               type="checkbox"
               checked={dontShowAgain}
               onChange={(e) => setDontShowAgain(e.target.checked)}
             />
-            <span>Не показывать при запуске</span>
+            <span>Не показывать этот гид при запуске</span>
           </label>
           <div className="toolbar-group">
             <button
               type="button"
-              className="btn"
-              onClick={() => {
-                onClose(dontShowAgain);
-                onOpenConnection();
-              }}
+              className="btn btn-sm"
+              onClick={() => confirmMode(altMode)}
             >
-              Открыть «Подключение»
+              {altMode === "extended" ? "Открыть «Расширенный»" : "Открыть «Простой»"}
             </button>
             <button
               type="button"
-              className="btn btn-primary"
-              onClick={() => onClose(dontShowAgain)}
+              className="btn btn-primary btn-sm"
+              onClick={() => confirmMode(selectedMode)}
             >
-              Понятно, начать
+              {selectedMode === "simple"
+                ? "Начать в «Простом» режиме"
+                : "Начать в «Расширенном» режиме"}
             </button>
           </div>
         </div>

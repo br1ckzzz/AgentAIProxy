@@ -22,6 +22,11 @@ const mockApi = vi.hoisted(() => ({
   switchAntigravityAccount: vi.fn(),
   addCustomApp: vi.fn(),
   checkAntigravityPreflight: vi.fn(),
+  checkModelResponseLive: vi.fn(),
+  checkNrptEffective: vi.fn(),
+  exportSettingsBundle: vi.fn(),
+  importSettingsBundle: vi.fn(),
+  setUiMode: vi.fn(),
   launchApp: vi.fn(),
   pickFile: vi.fn(),
   recoverInternet: vi.fn(),
@@ -188,7 +193,8 @@ describe("AppsPage component", () => {
       (screen.getByRole("button", { name: "Проверить и восстановить" }) as HTMLButtonElement)
         .disabled,
     ).toBe(true);
-    const flagToggle = screen.getByLabelText(/Передавать прокси только Chromium-флагом/i);
+    const flagToggle = screen.getByLabelText(/Только флаг Chromium/i);
+    expect(screen.getByText(/Отключает HTTP_PROXY\/HTTPS_PROXY\/NODE_USE_ENV_PROXY/i)).toBeTruthy();
     fireEvent.click(flagToggle);
 
     await waitFor(() => {
@@ -1068,18 +1074,28 @@ describe("Minimalist UI redesign, HelpTip, OnboardingModal, quick modes & profil
     expect(screen.queryByRole("tooltip")).toBeNull();
   });
 
-  it("renders 4 steps in OnboardingModal and invokes onClose(true) when confirmed", () => {
+  it("renders mode cards and 3 hints in OnboardingModal and invokes onSelectMode & onClose(true)", () => {
     const onClose = vi.fn();
     const onOpenConnection = vi.fn();
+    const onSelectMode = vi.fn();
 
-    render(<OnboardingModal open={true} onClose={onClose} onOpenConnection={onOpenConnection} />);
+    render(
+      <OnboardingModal
+        open={true}
+        currentMode="simple"
+        onSelectMode={onSelectMode}
+        onClose={onClose}
+        onOpenConnection={onOpenConnection}
+      />,
+    );
 
-    expect(screen.getByText("Откуда брать маршрут")).toBeTruthy();
-    expect(screen.getByText("Включите маршрут")).toBeTruthy();
-    expect(screen.getByText("Запустите нужную программу")).toBeTruthy();
-    expect(screen.getByText("Аварийный сброс сети")).toBeTruthy();
+    expect(screen.getByText("1. Всё готово сразу")).toBeTruthy();
+    expect(screen.getByText("2. Запустите программу")).toBeTruthy();
+    expect(screen.getByText("3. Аварийный откат")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Понятно, начать" }));
+    fireEvent.click(screen.getByRole("radio", { name: /Расширенный/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Начать в «Расширенном» режиме" }));
+    expect(onSelectMode).toHaveBeenCalledWith("extended");
     expect(onClose).toHaveBeenCalledWith(true);
   });
 

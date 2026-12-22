@@ -99,6 +99,32 @@ pub fn netsh_set_route_command(adapter_name: &str) -> Vec<String> {
     ]
 }
 
+/// Builds the `netsh` argument list used to inspect IPv4 addresses on `adapter_name`.
+pub fn netsh_show_addresses_command(adapter_name: &str) -> Vec<String> {
+    vec![
+        "interface".into(),
+        "ipv4".into(),
+        "show".into(),
+        "addresses".into(),
+        format!("name={adapter_name}"),
+    ]
+}
+
+/// Returns `true` if a `netsh` error message indicates an IPv4 address / object conflict
+/// (`already exists` or Russian `Этот объект уже существует`, case-insensitive).
+pub fn is_address_already_exists_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_lowercase();
+    lower.contains("already exists") || lower.contains("этот объект уже существует")
+}
+
+/// Returns `true` if `netsh interface ipv4 show addresses` output contains `ip` as a whole token
+/// (preventing prefix matches like `198.18.0.10` when looking for `198.18.0.1`).
+pub fn show_addresses_contains_ip(output: &str, ip: &str) -> bool {
+    output
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .any(|tok| tok == ip)
+}
+
 /// Builds the `netsh` argument list used to remove the `198.18.0.0/15` route on shutdown.
 pub fn netsh_cleanup_commands(adapter_name: &str) -> Vec<Vec<String>> {
     vec![vec![
@@ -328,8 +354,23 @@ fn configure_interface_and_routes(adapter_name: &str) -> Result<()> {
             ));
         }
 
+        let is_set_address =
+            idx == 0 && args.iter().any(|a| a == "set") && args.iter().any(|a| a == "address");
         let is_add_route = idx + 1 == commands.len() && args.iter().any(|a| a == "add");
         if let Err(err) = run_netsh(args) {
+            if is_set_address && is_address_already_exists_error(&err.to_string()) {
+                let show_args = netsh_show_addresses_command(adapter_name);
+                let already_on_adapter = run_netsh_capture(&show_args)
+                    .map(|out| show_addresses_contains_ip(&out, WINTUN_ADAPTER_IP))
+                    .unwrap_or(false);
+                if already_on_adapter {
+                    continue;
+                }
+                cleanup_routes_best_effort();
+                return Err(WintunError::Route(format!(
+                    "ADDRESS_CONFLICT_198_18_0_1: {err}"
+                )));
+            }
             if is_add_route {
                 if set_route_fallback.iter().any(|a| a.contains("0.0.0.0/0")) {
                     cleanup_routes_best_effort();
@@ -364,6 +405,10 @@ fn system32_netsh() -> PathBuf {
 }
 
 fn run_netsh(args: &[String]) -> Result<()> {
+    run_netsh_capture(args).map(|_| ())
+}
+
+fn run_netsh_capture(args: &[String]) -> Result<String> {
     let mut child = Command::new(system32_netsh())
         .args(args)
         .stdin(Stdio::null())
@@ -411,8 +456,8 @@ fn run_netsh(args: &[String]) -> Result<()> {
 
     let stdout_bytes = stdout_handle.join().unwrap_or_default();
     let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
     if !status.success() {
-        let stdout = String::from_utf8_lossy(&stdout_bytes);
         let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(WintunError::Route(format!(
             "netsh {} failed ({}): {} {}",
@@ -422,5 +467,5 @@ fn run_netsh(args: &[String]) -> Result<()> {
             stderr.trim()
         )));
     }
-    Ok(())
+    Ok(stdout)
 }

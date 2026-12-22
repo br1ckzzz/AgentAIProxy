@@ -92,6 +92,7 @@ fn main() -> ExitCode {
 
     let coord_for_setup = Arc::clone(&coordinator);
     let coord_for_events = Arc::clone(&coordinator);
+    let coord_for_window = Arc::clone(&coordinator);
     let coord_for_os_shutdown = Arc::clone(&coordinator);
 
     let _shutdown_hook = ShutdownHookGuard::install(move || {
@@ -128,23 +129,52 @@ fn main() -> ExitCode {
                             .build(),
                     );
                 }
+                let startup_mode = coord_for_setup.current_ui_mode();
+                let startup_sz = coord_for_setup.window_size_for_mode(startup_mode);
+                coord_for_setup
+                    .suppress_window_resize_tracking(std::time::Duration::from_millis(500));
+                let _ = window.set_size(tauri::LogicalSize::new(
+                    f64::from(startup_sz.width),
+                    f64::from(startup_sz.height),
+                ));
                 if !minimized {
                     let _ = window.show();
                 }
             }
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                // Hide to system tray on window close; full shutdown occurs via tray "Выход".
+        .on_window_event(move |window, event| match event {
+            WindowEvent::Resized(phys) => {
+                if !window.is_minimized().unwrap_or(false)
+                    && !window.is_maximized().unwrap_or(false)
+                    && phys.width > 0
+                    && phys.height > 0
+                {
+                    let scale = window.scale_factor().unwrap_or(1.0);
+                    let logical = phys.to_logical::<f64>(scale);
+                    coord_for_window.on_user_window_resized(
+                        logical.width.round() as u32,
+                        logical.height.round() as u32,
+                    );
+                }
+            }
+            WindowEvent::CloseRequested { api, .. } => {
+                // Flush any pending window resize, then hide to tray.
+                coord_for_window.flush_window_size_if_needed();
                 api.prevent_close();
                 let _ = window.hide();
             }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             // General & Updates
             commands::get_app_state,
             commands::set_theme,
+            commands::set_ui_mode,
+            commands::check_model_response_live,
+            commands::export_settings_bundle,
+            commands::import_settings_bundle,
+            commands::check_nrpt_effective,
             commands::set_autostart_settings,
             commands::check_updates,
             commands::download_and_apply_update,

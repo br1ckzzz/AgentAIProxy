@@ -42,6 +42,63 @@ const VPN_ADAPTER_KEYWORDS: &[&str] = &[
     "hiddify",
 ];
 
+/// Read-only inspection result for Windows `System32\drivers\etc\hosts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostsStatus {
+    Clean,
+    ExtraEntries(usize),
+    Unreadable(String),
+}
+
+/// Inspects a `hosts` file read-only, counting non-comment entries other than standard
+/// `127.0.0.1 localhost` / `::1 localhost` (including `localhost.localdomain`).
+pub fn inspect_hosts_file(path: &Path) -> HostsStatus {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return HostsStatus::Clean,
+        Err(err) => return HostsStatus::Unreadable(err.to_string()),
+    };
+    let mut extra = 0usize;
+    for raw in text.lines() {
+        let stripped = raw.split('#').next().unwrap_or("").trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        let mut tokens = stripped.split_whitespace();
+        let Some(ip) = tokens.next() else {
+            continue;
+        };
+        let hosts: Vec<&str> = tokens.collect();
+        let is_loopback = ip == "127.0.0.1" || ip == "::1";
+        let is_only_localhost = !hosts.is_empty()
+            && hosts.iter().all(|h| {
+                h.eq_ignore_ascii_case("localhost")
+                    || h.eq_ignore_ascii_case("localhost.localdomain")
+            });
+        if is_loopback && is_only_localhost {
+            continue;
+        }
+        extra += 1;
+    }
+    if extra == 0 {
+        HostsStatus::Clean
+    } else {
+        HostsStatus::ExtraEntries(extra)
+    }
+}
+
+fn default_windows_hosts_path() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32")
+        .join("drivers")
+        .join("etc")
+        .join("hosts")
+}
+
 /// Host-level network, adapter, DNS, proxy, and browser conflict diagnostics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -229,6 +286,20 @@ pub fn run_system_conflict_scan(bridge_port: u16) -> SystemConflictReport {
     }
 
     let browser_doh_notes = scan_browser_doh_notes();
+    match inspect_hosts_file(&default_windows_hosts_path()) {
+        HostsStatus::Clean => {}
+        HostsStatus::ExtraEntries(n) => {
+            scan_warnings.push(format!(
+                "В файле hosts найдено {n} сторонних записей (могут перехватывать ИИ-домены мимо AgentAIProxy)"
+            ));
+        }
+        HostsStatus::Unreadable(_) => {
+            scan_warnings.push(
+                "Файл hosts заблокирован на чтение (возможно, сторонним анлокером или антивирусом)"
+                    .to_string(),
+            );
+        }
+    }
     let summary = build_conflict_summary(
         port_53_in_use_by.as_deref(),
         &active_vpn_adapters,

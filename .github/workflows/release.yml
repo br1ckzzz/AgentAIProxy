@@ -61,4 +61,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist/AgentAIProxy-v*-windows-x64.zip
+            dist/AgentAIProxy-v*-browser-extension.zip
             dist/SHA256SUMS.txt

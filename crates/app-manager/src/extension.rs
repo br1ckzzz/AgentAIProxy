@@ -6,6 +6,8 @@ const MANIFEST_JSON: &str = include_str!("../../../browser-extension/manifest.js
 const BACKGROUND_JS: &str = include_str!("../../../browser-extension/background.js");
 const POPUP_HTML: &str = include_str!("../../../browser-extension/popup.html");
 const POPUP_JS: &str = include_str!("../../../browser-extension/popup.js");
+const UNLOCK_HOOK_JS: &str = include_str!("../../../browser-extension/unlock-hook.js");
+const UNLOCK_STATUS_JS: &str = include_str!("../../../browser-extension/unlock-status.js");
 const ICON_16_PNG: &[u8] = include_bytes!("../../../browser-extension/icons/icon16.png");
 const ICON_32_PNG: &[u8] = include_bytes!("../../../browser-extension/icons/icon32.png");
 const ICON_48_PNG: &[u8] = include_bytes!("../../../browser-extension/icons/icon48.png");
@@ -42,6 +44,11 @@ pub fn export_browser_extension(dest_dir: &Path, bridge_port: u16, pac_script: &
     write_atomic_bytes(&dest_dir.join("background.js"), BACKGROUND_JS.as_bytes())?;
     write_atomic_bytes(&dest_dir.join("popup.html"), POPUP_HTML.as_bytes())?;
     write_atomic_bytes(&dest_dir.join("popup.js"), POPUP_JS.as_bytes())?;
+    write_atomic_bytes(&dest_dir.join("unlock-hook.js"), UNLOCK_HOOK_JS.as_bytes())?;
+    write_atomic_bytes(
+        &dest_dir.join("unlock-status.js"),
+        UNLOCK_STATUS_JS.as_bytes(),
+    )?;
     write_atomic_bytes(&dest_dir.join("config.js"), config_js.as_bytes())?;
     write_atomic_bytes(&icons_dir.join("icon16.png"), ICON_16_PNG)?;
     write_atomic_bytes(&icons_dir.join("icon32.png"), ICON_32_PNG)?;

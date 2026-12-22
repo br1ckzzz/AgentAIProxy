@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   addCustomApp,
   checkAntigravityPreflight,
+  checkModelResponseLive,
   launchApp,
   pickFile,
   recoverInternet,
@@ -15,6 +16,7 @@ import {
   verifyRepairApp,
 } from "../api/tauri";
 import { HelpTip } from "../components/HelpTip";
+import { ModelResponseCard } from "../components/ModelResponseCard";
 import { RouteBanner } from "../components/RouteBanner";
 import { SplitPane } from "../components/SplitPane";
 import type {
@@ -22,6 +24,7 @@ import type {
   AppEntry,
   AppFamily,
   AutoRouteProgress,
+  ModelResponseCheckResult,
   RecoveryReport,
   RouteStateSnapshot,
   ServiceProbeResult,
@@ -46,6 +49,9 @@ interface AppsPageProps {
   autoRouteProgress: AutoRouteProgress | null;
   togglingConnection?: boolean;
   togglingMode?: string | null;
+  modelCheckResult?: ModelResponseCheckResult | null;
+  checkingModels?: boolean;
+  onCheckModels?: () => void;
   onRunAutoRoute: () => void;
   onVerifyPinnedRoute?: () => void;
   onToggleConnection?: (connected: boolean) => void;
@@ -117,6 +123,9 @@ export function AppsPage({
   autoRouteProgress,
   togglingConnection = false,
   togglingMode = null,
+  modelCheckResult: externalModelCheckResult,
+  checkingModels: externalCheckingModels,
+  onCheckModels: externalOnCheckModels,
   onRunAutoRoute,
   onVerifyPinnedRoute,
   onToggleConnection,
@@ -138,6 +147,33 @@ export function AppsPage({
     null,
   );
   const [lastProbe, setLastProbe] = useState<ServiceProbeResult | null>(null);
+  const [localModelResult, setLocalModelResult] = useState<ModelResponseCheckResult | null>(null);
+  const [localCheckingModels, setLocalCheckingModels] = useState(false);
+
+  const modelCheckResult = externalModelCheckResult !== undefined ? externalModelCheckResult : localModelResult;
+  const checkingModels = externalCheckingModels !== undefined ? externalCheckingModels : localCheckingModels;
+
+  const handleCheckModelsLocal = async () => {
+    if (externalOnCheckModels) {
+      externalOnCheckModels();
+      return;
+    }
+    setLocalCheckingModels(true);
+    try {
+      const res = await checkModelResponseLive(null);
+      setLocalModelResult(res);
+      onNotify(
+        res.ok ? "success" : "warn",
+        res.ok
+          ? "Модели отвечают без разрыва моста."
+          : "Некоторые ИИ-сервисы не ответили или ограничены по региону.",
+      );
+    } catch (err) {
+      onNotify("error", `Не удалось проверить ответ модели: ${String(err)}`);
+    } finally {
+      setLocalCheckingModels(false);
+    }
+  };
 
   // Add custom app modal state
   const [addModalOpen, setAddModalOpen] = useState(false);
@@ -400,25 +436,33 @@ export function AppsPage({
   }, [addModalOpen, busyAction, recoveryPreview, recoveryBusy]);
 
   return (
-    <div className="page-fixed">
-      <RouteBanner
-        route={route}
-        selectedService={selectedService}
-        onSelectService={onSelectService}
-        autoRouting={autoRouting}
-        autoRouteProgress={autoRouteProgress}
-        togglingConnection={togglingConnection}
-        togglingMode={togglingMode}
-        onRunAutoRoute={onRunAutoRoute}
-        onVerifyPinnedRoute={onVerifyPinnedRoute}
-        onToggleConnection={onToggleConnection}
-        onTogglePin={onTogglePin}
-        onToggleKillSwitch={onToggleKillSwitch}
-        onToggleProxyAllForeign={onToggleProxyAllForeign}
-        onToggleSplitWintun={onToggleSplitWintun}
-        onTogglePublicPool={onTogglePublicPool}
-        onOpenSettings={onOpenSettings}
-      />
+    <div className="page-fixed apps-page-compact">
+      <div className="extended-top-bento">
+        <RouteBanner
+          route={route}
+          selectedService={selectedService}
+          onSelectService={onSelectService}
+          autoRouting={autoRouting}
+          autoRouteProgress={autoRouteProgress}
+          togglingConnection={togglingConnection}
+          togglingMode={togglingMode}
+          onRunAutoRoute={onRunAutoRoute}
+          onVerifyPinnedRoute={onVerifyPinnedRoute}
+          onToggleConnection={onToggleConnection}
+          onTogglePin={onTogglePin}
+          onToggleKillSwitch={onToggleKillSwitch}
+          onToggleProxyAllForeign={onToggleProxyAllForeign}
+          onToggleSplitWintun={onToggleSplitWintun}
+          onTogglePublicPool={onTogglePublicPool}
+          onOpenSettings={onOpenSettings}
+        />
+        <ModelResponseCard
+          result={modelCheckResult}
+          checking={checkingModels}
+          onCheck={() => void handleCheckModelsLocal()}
+          variant="compact"
+        />
+      </div>
 
       <div className="toolbar">
         <div className="toolbar-group">
@@ -770,37 +814,43 @@ export function AppsPage({
                 </div>
 
                 {isChromiumDesktopApp(selectedApp) && (
-                  <div className="field-label-inline">
-                    <label className="checkbox-row">
-                      <input
-                        type="checkbox"
-                        checked={selectedApp.chromium_flag_only}
-                        disabled={busyAction !== null}
-                        onChange={async (e) => {
-                          const next = e.target.checked;
-                          try {
-                            await setAppLaunchOptions(selectedApp.id, next);
-                            await onScanApps();
-                            onNotify(
-                              "info",
-                              next
-                                ? `Для «${selectedApp.display_name}» включён запуск только с --proxy-server (без HTTP_PROXY в терминале/песочнице).`
-                                : `Для «${selectedApp.display_name}» восстановлена передача как --proxy-server, так и HTTP_PROXY.`,
-                            );
-                          } catch (err) {
-                            onNotify("error", String(err));
-                          }
-                        }}
+                  <div className="chromium-flag-block">
+                    <div className="field-label-inline">
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={selectedApp.chromium_flag_only}
+                          disabled={busyAction !== null}
+                          onChange={async (e) => {
+                            const next = e.target.checked;
+                            try {
+                              await setAppLaunchOptions(selectedApp.id, next);
+                              await onScanApps();
+                              onNotify(
+                                "info",
+                                next
+                                  ? `Для «${selectedApp.display_name}» включён запуск только с --proxy-server (без HTTP_PROXY в терминале/песочнице).`
+                                  : `Для «${selectedApp.display_name}» восстановлена передача как --proxy-server, так и HTTP_PROXY.`,
+                              );
+                            } catch (err) {
+                              onNotify("error", String(err));
+                            }
+                          }}
+                        />
+                        <span>
+                          Только флаг Chromium (<span className="mono">--proxy-server</span>, без{" "}
+                          <span className="mono">HTTP_PROXY</span> для дочернего git / песочницы)
+                        </span>
+                      </label>
+                      <HelpTip
+                        label="Когда включать только --proxy-server"
+                        text="Передаёт прокси только в интерфейс программы и не задаёт HTTP_PROXY/HTTPS_PROXY для встроенного терминала — полезно, если команды в терминале должны ходить напрямую."
                       />
-                      <span>
-                        Передавать прокси только Chromium-флагом <span className="mono">--proxy-server</span>{" "}
-                        (без <span className="mono">HTTP_PROXY</span> для дочернего git / песочницы)
-                      </span>
-                    </label>
-                    <HelpTip
-                      label="Когда включать только --proxy-server"
-                      text="Передаёт прокси только в интерфейс программы и не задаёт HTTP_PROXY/HTTPS_PROXY для встроенного терминала — полезно, если команды в терминале должны ходить напрямую."
-                    />
+                    </div>
+                    <div className="inline-alert warn" role="note" style={{ fontSize: 11.5 }}>
+                      <strong>Внимание:</strong> Отключает HTTP_PROXY/HTTPS_PROXY/NODE_USE_ENV_PROXY —
+                      ломает дочерние процессы (например, codex.exe и список проектов в Codex Desktop).
+                    </div>
                   </div>
                 )}
 

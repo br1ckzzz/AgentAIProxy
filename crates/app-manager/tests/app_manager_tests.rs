@@ -146,8 +146,23 @@ fn browser_extension_export_writes_manifest_and_config_js_atomically() {
     let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
     assert_eq!(
         manifest["host_permissions"],
-        serde_json::json!(["http://127.0.0.1/*"])
+        serde_json::json!([
+            "http://127.0.0.1/*",
+            "https://flow.google.com/*",
+            "https://flowmusic.app/*",
+            "https://www.flowmusic.app/*",
+            "https://aistudio.google.com/*"
+        ])
     );
+    assert!(
+        manifest["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "scripting")
+    );
+    assert!(tmp.path().join("unlock-hook.js").is_file());
+    assert!(tmp.path().join("unlock-status.js").is_file());
     assert!(
         std::fs::read_to_string(tmp.path().join("config.js"))
             .unwrap()
@@ -459,11 +474,61 @@ fn windows_pac_ownership_preserves_third_party_entries() {
         None
     );
 
-    // 2. Owned proxy env roundtrip
+    // 2. Owned proxy env roundtrip (includes NODE_USE_ENV_PROXY=1 ownership)
     windows_pac::set_user_proxy_env_at(&env_key, &state_key, 18080, false).unwrap();
     assert!(windows_pac::has_owned_proxy_env_at(&env_key, &state_key).unwrap());
+    let query_env = |name: &str| -> Option<String> {
+        let out = std::process::Command::new("reg")
+            .args(["query", &format!(r"HKCU\{env_key}"), "/v", name])
+            .output()
+            .unwrap();
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines()
+            .find(|l| l.contains(name) && l.contains("REG_SZ"))
+            .and_then(|l| l.split("REG_SZ").nth(1))
+            .map(|v| v.trim().to_string())
+    };
+    assert_eq!(query_env("NODE_USE_ENV_PROXY").as_deref(), Some("1"));
     assert!(windows_pac::clear_owned_proxy_env_at(&env_key, &state_key, false).unwrap());
     assert!(!windows_pac::has_owned_proxy_env_at(&env_key, &state_key).unwrap());
+    assert_eq!(query_env("NODE_USE_ENV_PROXY"), None);
+
+    // 2b. Pre-existing user NODE_USE_ENV_PROXY is never overwritten or removed on clear
+    let seed_node_env = std::process::Command::new("reg")
+        .args([
+            "add",
+            &format!(r"HKCU\{env_key}"),
+            "/v",
+            "NODE_USE_ENV_PROXY",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "0",
+            "/f",
+        ])
+        .output()
+        .unwrap();
+    assert!(seed_node_env.status.success());
+    windows_pac::set_user_proxy_env_at(&env_key, &state_key, 18080, false).unwrap();
+    assert_eq!(query_env("NODE_USE_ENV_PROXY").as_deref(), Some("0"));
+    assert!(windows_pac::clear_owned_proxy_env_at(&env_key, &state_key, false).unwrap());
+    assert_eq!(
+        query_env("NODE_USE_ENV_PROXY").as_deref(),
+        Some("0"),
+        "user-defined NODE_USE_ENV_PROXY must survive clear_owned_proxy_env_at"
+    );
+    let _ = std::process::Command::new("reg")
+        .args([
+            "delete",
+            &format!(r"HKCU\{env_key}"),
+            "/v",
+            "NODE_USE_ENV_PROXY",
+            "/f",
+        ])
+        .output();
 
     // 3. Clearing when nothing is owned returns false cleanly
     assert!(!windows_pac::disable_owned_pac_at(&internet_key, &state_key, false).unwrap());
@@ -1858,6 +1923,7 @@ fn antigravity_merge_quota_snapshots_preserves_weekly_buckets_and_ignores_degrad
         ],
         fetched_at_ms: 1_797_455_587_032,
         error: None,
+        token_expired: false,
     };
 
     // 1. Degraded fallback (e.g. GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT returning vertex models with no resetTime)
@@ -1873,6 +1939,7 @@ fn antigravity_merge_quota_snapshots_preserves_weekly_buckets_and_ignores_degrad
         groups: Vec::new(),
         fetched_at_ms: 1_797_456_000_000,
         error: None,
+        token_expired: false,
     };
     let after_degraded = merge_quota_snapshots(Some(&existing), degraded);
     assert_eq!(after_degraded.tier.as_deref(), Some("pro"));
@@ -1910,6 +1977,7 @@ fn antigravity_merge_quota_snapshots_preserves_weekly_buckets_and_ignores_degrad
         ],
         fetched_at_ms: 1_797_457_000_000,
         error: None,
+        token_expired: false,
     };
     let merged = merge_quota_snapshots(Some(&existing), live_5h);
     assert_eq!(merged.tier.as_deref(), Some("g1-pro-tier"));
@@ -1938,4 +2006,19 @@ fn antigravity_merge_quota_snapshots_preserves_weekly_buckets_and_ignores_degrad
         .find(|m| m.model_id == "claude-opus-5-5-high")
         .unwrap();
     assert_eq!(claude.remaining_percent, 72);
+}
+
+#[test]
+fn is_unset_shortcut_icon_handles_empty_and_comma_prefixed_values() {
+    use agent_ai_proxy_app_manager::configurator::is_unset_shortcut_icon;
+
+    assert!(is_unset_shortcut_icon(""));
+    assert!(is_unset_shortcut_icon("   "));
+    assert!(is_unset_shortcut_icon(",0"));
+    assert!(is_unset_shortcut_icon(" ,0"));
+    assert!(is_unset_shortcut_icon(","));
+    assert!(is_unset_shortcut_icon("  ,  12"));
+    assert!(!is_unset_shortcut_icon(r"C:\Apps\Cursor\Cursor.exe,0"));
+    assert!(!is_unset_shortcut_icon(r"C:\Apps\Cursor\Cursor.exe"));
+    assert!(!is_unset_shortcut_icon(r" C:\Apps\Cursor\Cursor.exe , 1"));
 }
