@@ -66,8 +66,7 @@ const PINNED_ARTIFACTS: &[PinnedArtifact] = &[
         kind: SidecarKind::Xray,
         version: "v26.11.9",
         file_name: "xray",
-        // Archive SHA-256 verified via GitHub API; binary SHA-256 to be updated from verified archive on CI.
-        sha256: "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
+        sha256: "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d",
         archive_url: "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip",
         archive_sha256: "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
     },

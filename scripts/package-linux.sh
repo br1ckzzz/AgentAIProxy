@@ -54,6 +54,7 @@ if [[ "$SKIP_SIDECARS" -eq 0 ]]; then
 
   XRAY_URL="https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip"
   XRAY_ARCHIVE_SHA256="b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
+  XRAY_BIN_SHA256="e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d"
   curl -fsSL "$XRAY_URL" -o "$TMP_DL/xray.zip"
   ACTUAL_XRAY_ARCHIVE="$(sha256sum "$TMP_DL/xray.zip" | awk '{print $1}')"
   if [[ "$ACTUAL_XRAY_ARCHIVE" != "$XRAY_ARCHIVE_SHA256" ]]; then
@@ -61,8 +62,12 @@ if [[ "$SKIP_SIDECARS" -eq 0 ]]; then
     exit 1
   fi
   unzip -q -j "$TMP_DL/xray.zip" xray -d "$STAGE_DIR/bin"
+  ACTUAL_XRAY_BIN="$(sha256sum "$STAGE_DIR/bin/xray" | awk '{print $1}')"
+  if [[ "$ACTUAL_XRAY_BIN" != "$XRAY_BIN_SHA256" ]]; then
+    echo "Xray binary SHA-256 mismatch: expected $XRAY_BIN_SHA256 got $ACTUAL_XRAY_BIN" >&2
+    exit 1
+  fi
   chmod 755 "$STAGE_DIR/bin/xray"
-  echo "XRAY_BIN_SHA256=$(sha256sum "$STAGE_DIR/bin/xray" | awk '{print $1}')"
 
   WP_URL="https://github.com/bropines/awg-wireproxy/releases/download/v2.1.0/awg-wireproxy_2.1.0_linux_amd64.tar.gz"
   WP_ARCHIVE_SHA256="aa05dbc67198b56417334e4aa8bfca73cd23ba946eb70e1c7205b2319d618311"

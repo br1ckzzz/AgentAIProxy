@@ -163,7 +163,10 @@ fn pinned_sidecars_contain_expected_xray_and_wintun_hashes() {
     {
         assert_eq!(artifacts.len(), 2);
         let xray = artifacts.iter().find(|a| a.id == "xray-core").unwrap();
-        assert_eq!(xray.sha256.len(), 64);
+        assert_eq!(
+            xray.sha256,
+            "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d"
+        );
         let wireproxy = artifacts.iter().find(|a| a.id == "awg-wireproxy").unwrap();
         assert_eq!(
             wireproxy.sha256,

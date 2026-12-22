@@ -154,13 +154,3 @@ jobs:
         run: |
           bash scripts/package-linux.sh --skip-ui-build --skip-sidecars
           ./target/release/AgentAIProxy --recover --dry-run
-
-      - name: Verify Xray-linux-64 binary hash
-        run: |
-          TMP="$(mktemp -d)"
-          curl -fsSL "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip" -o "$TMP/xray.zip"
-          ARCH="$(sha256sum "$TMP/xray.zip" | awk '{print $1}')"
-          unzip -q -j "$TMP/xray.zip" xray -d "$TMP"
-          BIN="$(sha256sum "$TMP/xray" | awk '{print $1}')"
-          echo "::notice::ARCHIVE_SHA256=${ARCH} XRAY_BIN_SHA256=${BIN}"
-          rm -rf "$TMP"
