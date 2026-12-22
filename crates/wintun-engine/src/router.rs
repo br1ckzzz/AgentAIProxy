@@ -1,7 +1,6 @@
 use std::io::Read;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-#[cfg(windows)]
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
