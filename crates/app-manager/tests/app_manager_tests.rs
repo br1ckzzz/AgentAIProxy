@@ -4,10 +4,11 @@ use agent_ai_proxy_app_manager::configurator::setup_app_with_paths;
 use agent_ai_proxy_app_manager::scanner::{
     ScanRoots, parse_appx_manifest_metadata, parse_jetbrains_product_info, scan_installed_apps_in,
 };
+#[cfg(windows)]
+use agent_ai_proxy_app_manager::windows_pac;
 use agent_ai_proxy_app_manager::{
     AppEntry, AppFamily, RecoveryOptions, build_launch_spec, export_browser_extension,
     recover_internet, rollback_app, setup_app, uses_chromium_proxy_flag, verify_and_repair_app,
-    windows_pac,
 };
 
 fn fake_vscode_app(settings_path: &std::path::Path) -> AppEntry {
