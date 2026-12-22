@@ -10,6 +10,7 @@ use tokio::time::timeout;
 use crate::{DnsError, Result};
 
 const PS_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PS_UTF8_PRELUDE: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::InputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;";
 const NRPT_COMMENT_OWNER: &str = "AgentAIProxy";
@@ -113,7 +114,8 @@ pub fn validate_domain_label(domain: &str) -> Result<()> {
     Ok(())
 }
 
-/// Lists Windows network adapters along with their configured IPv4/IPv6 DNS server addresses.
+/// Lists network adapters along with their configured IPv4/IPv6 DNS server addresses.
+#[cfg(windows)]
 pub async fn list_network_adapters() -> Result<Vec<NetworkAdapterInfo>> {
     let script = r#"
 $ErrorActionPreference = 'Stop'
@@ -145,6 +147,50 @@ $result | ConvertTo-Json -Depth 4 -Compress
             .map_err(|e| DnsError::WindowsDns(format!("failed to parse adapter JSON: {e}")))?;
         Ok(vec![single])
     }
+}
+
+/// Lists Linux network adapters from `/sys/class/net` and parses DNS servers from
+/// `resolvectl` or `/etc/resolv.conf`.
+#[cfg(not(windows))]
+pub async fn list_network_adapters() -> Result<Vec<NetworkAdapterInfo>> {
+    let mut adapters = Vec::new();
+    let entries = match std::fs::read_dir("/sys/class/net") {
+        Ok(e) => e,
+        Err(_) => return Ok(adapters),
+    };
+    let (global_v4, global_v6) = read_resolv_conf_nameservers();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "lo" {
+            continue;
+        }
+        let base = entry.path();
+        let ifindex = std::fs::read_to_string(base.join("ifindex"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let operstate = std::fs::read_to_string(base.join("operstate"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
+        let status = if operstate == "up" {
+            "Up".to_string()
+        } else {
+            operstate
+        };
+        let (v4, v6) = match run_resolvectl_dns_for_link(&name).await {
+            Some(pair) if !pair.0.is_empty() || !pair.1.is_empty() => pair,
+            _ => (global_v4.clone(), global_v6.clone()),
+        };
+        adapters.push(NetworkAdapterInfo {
+            name,
+            interface_index: ifindex,
+            status,
+            ipv4_dns: v4,
+            ipv6_dns: v6,
+        });
+    }
+    adapters.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(adapters)
 }
 
 /// Captures current per-adapter DNS servers and NRPT registry state into `backup_dir`.
@@ -212,6 +258,7 @@ pub fn load_latest_snapshot(backup_dir: &Path) -> Option<NrptSnapshot> {
 ///
 /// Note: Windows NRPT `NameServers` targets port 53 on `127.0.0.1`; `local_dns_port` must be `53`
 /// for NRPT resolution to hit `LocalDnsServer` directly.
+#[cfg(windows)]
 pub async fn apply_session_nrpt(domains: &[String], local_dns_port: u16) -> Result<()> {
     if local_dns_port == 0 {
         return Err(DnsError::InvalidInput(
@@ -254,6 +301,82 @@ pub async fn apply_session_nrpt(domains: &[String], local_dns_port: u16) -> Resu
         quoted_ns.join(", ")
     );
     run_powershell(&script).await?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub async fn apply_session_nrpt(domains: &[String], local_dns_port: u16) -> Result<()> {
+    if local_dns_port == 0 {
+        return Err(DnsError::InvalidInput(
+            "local_dns_port must be non-zero".to_string(),
+        ));
+    }
+    if local_dns_port != 53 {
+        return Err(DnsError::InvalidInput(format!(
+            "Split-DNS on Linux requires local_dns_port == 53, got {local_dns_port}"
+        )));
+    }
+    let mut clean_domains = Vec::with_capacity(domains.len());
+    for raw in domains {
+        validate_domain_label(raw)?;
+        let d = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+        let entry = format!("~{d}");
+        if !clean_domains.contains(&entry) {
+            clean_domains.push(entry);
+        }
+    }
+    if clean_domains.is_empty() {
+        return Ok(());
+    }
+
+    // Prefer `systemd-resolved` (`resolvectl`) routing domains on the `AgentAIProxy` TUN link
+    // or default active link.
+    let link = detect_linux_dns_link().await;
+    if let Some(ref iface) = link {
+        let mut dns_cmd = Command::new("resolvectl");
+        dns_cmd
+            .args(["dns", iface, "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let dns_ok = timeout(PS_TIMEOUT, dns_cmd.output())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .is_some_and(|o| o.status.success());
+
+        if dns_ok {
+            let mut dom_cmd = Command::new("resolvectl");
+            dom_cmd.arg("domain").arg(iface);
+            for d in &clean_domains {
+                dom_cmd.arg(d);
+            }
+            dom_cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let out = timeout(PS_TIMEOUT, dom_cmd.output())
+                .await
+                .map_err(|_| DnsError::Timeout)?
+                .map_err(DnsError::Io)?;
+            if out.status.success() {
+                return Ok(());
+            }
+        }
+    }
+
+    // Fallback: backup `/etc/resolv.conf` and prepend `nameserver 127.0.0.1` with owner marker.
+    const RESOLV_CONF: &str = "/etc/resolv.conf";
+    const BACKUP_CONF: &str = "/etc/resolv.conf.agentaiproxy.bak";
+    const MARKER: &str = "# AgentAIProxy managed";
+    let current = std::fs::read_to_string(RESOLV_CONF).unwrap_or_default();
+    if !current.contains(MARKER) && Path::new(RESOLV_CONF).is_file() {
+        let _ = std::fs::copy(RESOLV_CONF, BACKUP_CONF);
+    }
+    let updated = format!("{MARKER}\nnameserver 127.0.0.1\n{current}");
+    std::fs::write(RESOLV_CONF, updated)?;
     Ok(())
 }
 
@@ -422,6 +545,7 @@ pub fn remove_owned_nrpt_native(flush_cache: bool) -> Result<usize> {
 
 /// Removes only NRPT rules owned by `AgentAIProxy` (`Comment -eq 'AgentAIProxy'`).
 /// Uses instant native Win32 Registry deletion first, falling back to PowerShell if needed.
+#[cfg(windows)]
 pub async fn remove_owned_nrpt() -> Result<()> {
     let native_ok =
         tokio::task::spawn_blocking(|| crate::nrpt_native::remove_owned_nrpt_native(false))
@@ -437,9 +561,25 @@ pub async fn remove_owned_nrpt() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+pub async fn remove_owned_nrpt() -> Result<()> {
+    if let Some(iface) = detect_linux_dns_link().await {
+        let mut cmd = Command::new("resolvectl");
+        cmd.args(["revert", &iface])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let _ = timeout(PS_TIMEOUT, cmd.output()).await;
+    }
+    restore_linux_resolv_conf_backup();
+    Ok(())
+}
+
 /// Removes `AgentAIProxy`-owned NRPT rules and flushes the Windows DNS cache in one call.
 /// Uses instant native Win32 Registry deletion + `DnsFlushResolverCache` first, falling back to
 /// PowerShell if native registry removal fails.
+#[cfg(windows)]
 pub async fn remove_owned_nrpt_and_flush() -> Result<()> {
     let native_ok =
         tokio::task::spawn_blocking(|| crate::nrpt_native::remove_owned_nrpt_native(true))
@@ -455,6 +595,19 @@ pub async fn remove_owned_nrpt_and_flush() -> Result<()> {
         build_remove_owned_nrpt_script()
     );
     run_powershell(&script).await?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub async fn remove_owned_nrpt_and_flush() -> Result<()> {
+    remove_owned_nrpt().await?;
+    let mut cmd = Command::new("resolvectl");
+    cmd.arg("flush-caches")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let _ = timeout(PS_TIMEOUT, cmd.output()).await;
     Ok(())
 }
 
@@ -536,6 +689,7 @@ pub(crate) fn build_manual_adapter_dns_batch_script(
 }
 
 /// Applies static IPv4/IPv6 DNS servers to multiple validated adapters in a single verified batch.
+#[cfg(windows)]
 pub async fn apply_manual_adapter_dns_batch(
     adapters: &[String],
     v4: &[Ipv4Addr],
@@ -543,6 +697,50 @@ pub async fn apply_manual_adapter_dns_batch(
 ) -> Result<()> {
     let script = build_manual_adapter_dns_batch_script(adapters, v4, v6)?;
     run_powershell(&script).await?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub async fn apply_manual_adapter_dns_batch(
+    adapters: &[String],
+    v4: &[Ipv4Addr],
+    v6: &[Ipv6Addr],
+) -> Result<()> {
+    if adapters.is_empty() {
+        return Err(DnsError::InvalidInput(
+            "at least one network adapter name is required".to_string(),
+        ));
+    }
+    validate_manual_adapter_ips(v4, v6)?;
+    let ips: Vec<String> = v4
+        .iter()
+        .map(ToString::to_string)
+        .chain(v6.iter().map(ToString::to_string))
+        .collect();
+    for adapter in adapters {
+        validate_adapter_name(adapter)?;
+        let mut cmd = Command::new("resolvectl");
+        cmd.arg("dns").arg(adapter.trim());
+        for ip in &ips {
+            cmd.arg(ip);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let out = timeout(PS_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| DnsError::Timeout)?
+            .map_err(DnsError::Io)?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(DnsError::WindowsDns(format!(
+                "resolvectl dns {} failed: {}",
+                adapter.trim(),
+                stderr.trim()
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -649,13 +847,35 @@ pub(crate) fn build_restore_from_snapshot_script(snapshot: &NrptSnapshot) -> Str
 }
 
 /// Restores adapter DNS settings and removes AgentAIProxy NRPT rules from a saved snapshot in one pass.
+#[cfg(windows)]
 pub async fn restore_from_snapshot(snapshot: &NrptSnapshot) -> Result<()> {
     let script = build_restore_from_snapshot_script(snapshot);
     run_powershell(&script).await?;
     Ok(())
 }
 
+#[cfg(not(windows))]
+pub async fn restore_from_snapshot(snapshot: &NrptSnapshot) -> Result<()> {
+    let _ = remove_owned_nrpt().await;
+    for adapter in &snapshot.adapters {
+        if validate_adapter_name(&adapter.interface_alias).is_err() {
+            continue;
+        }
+        let mut cmd = Command::new("resolvectl");
+        cmd.arg("revert")
+            .arg(adapter.interface_alias.trim())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let _ = timeout(PS_TIMEOUT, cmd.output()).await;
+    }
+    restore_linux_resolv_conf_backup();
+    Ok(())
+}
+
 /// Removes all AgentAIProxy NRPT rules, resets all active network adapters to DHCP DNS, and flushes cache.
+#[cfg(windows)]
 pub async fn full_reset_dns_and_nrpt() -> Result<()> {
     let script = format!(
         "{}\n{}",
@@ -666,6 +886,27 @@ pub async fn full_reset_dns_and_nrpt() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+pub async fn full_reset_dns_and_nrpt() -> Result<()> {
+    remove_owned_nrpt_and_flush().await?;
+    if let Ok(adapters) = list_network_adapters().await {
+        for adapter in adapters {
+            if validate_adapter_name(&adapter.name).is_ok() {
+                let mut cmd = Command::new("resolvectl");
+                cmd.args(["revert", adapter.name.trim()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                let _ = timeout(PS_TIMEOUT, cmd.output()).await;
+            }
+        }
+    }
+    restore_linux_resolv_conf_backup();
+    Ok(())
+}
+
+#[cfg(windows)]
 fn system32_exe(name: &str) -> PathBuf {
     let root = std::env::var_os("SystemRoot")
         .or_else(|| std::env::var_os("WINDIR"))
@@ -675,6 +916,7 @@ fn system32_exe(name: &str) -> PathBuf {
     root.join("System32").join(name)
 }
 
+#[cfg(windows)]
 fn system32_powershell() -> PathBuf {
     let root = std::env::var_os("SystemRoot")
         .or_else(|| std::env::var_os("WINDIR"))
@@ -687,6 +929,7 @@ fn system32_powershell() -> PathBuf {
         .join("powershell.exe")
 }
 
+#[cfg(windows)]
 async fn export_nrpt_registry(dest: &Path) -> Result<bool> {
     let dest_str = dest.to_string_lossy().to_string();
     let mut cmd = Command::new(system32_exe("reg.exe"));
@@ -705,6 +948,12 @@ async fn export_nrpt_registry(dest: &Path) -> Result<bool> {
     Ok(output.status.success())
 }
 
+#[cfg(not(windows))]
+async fn export_nrpt_registry(_dest: &Path) -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(windows)]
 async fn run_powershell(script: &str) -> Result<String> {
     let full_script = format!("{PS_UTF8_PRELUDE}\n{script}");
     let mut cmd = Command::new(system32_powershell());
@@ -738,6 +987,99 @@ async fn run_powershell(script: &str) -> Result<String> {
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(not(windows))]
+fn read_resolv_conf_nameservers() -> (Vec<String>, Vec<String>) {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    if let Ok(content) = std::fs::read_to_string("/etc/resolv.conf") {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("nameserver") {
+                let ip_str = rest.trim();
+                if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                    match ip {
+                        IpAddr::V4(_) => v4.push(ip_str.to_string()),
+                        IpAddr::V6(_) => v6.push(ip_str.to_string()),
+                    }
+                }
+            }
+        }
+    }
+    (v4, v6)
+}
+
+#[cfg(not(windows))]
+async fn run_resolvectl_dns_for_link(iface: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let mut cmd = Command::new("resolvectl");
+    cmd.args(["dns", iface])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let out = timeout(Duration::from_secs(3), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (_, rhs) = text.split_once(':')?;
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for tok in rhs.split_whitespace() {
+        if let Ok(ip) = tok.parse::<IpAddr>() {
+            match ip {
+                IpAddr::V4(_) => v4.push(tok.to_string()),
+                IpAddr::V6(_) => v6.push(tok.to_string()),
+            }
+        }
+    }
+    Some((v4, v6))
+}
+
+#[cfg(not(windows))]
+async fn detect_linux_dns_link() -> Option<String> {
+    if Path::new("/sys/class/net/AgentAIProxy").exists() {
+        return Some("AgentAIProxy".to_string());
+    }
+    let mut cmd = Command::new("ip");
+    cmd.args(["-o", "route", "show", "default"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let out = timeout(Duration::from_secs(3), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.split_whitespace();
+    while let Some(tok) = parts.next() {
+        if tok == "dev" {
+            return parts.next().map(ToString::to_string);
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn restore_linux_resolv_conf_backup() {
+    const RESOLV_CONF: &str = "/etc/resolv.conf";
+    const BACKUP_CONF: &str = "/etc/resolv.conf.agentaiproxy.bak";
+    const MARKER: &str = "# AgentAIProxy managed";
+    if Path::new(BACKUP_CONF).is_file() {
+        if let Ok(current) = std::fs::read_to_string(RESOLV_CONF)
+            && current.contains(MARKER)
+        {
+            let _ = std::fs::rename(BACKUP_CONF, RESOLV_CONF);
+        }
+    }
 }
 
 fn escape_ps_single_quoted(value: &str) -> String {

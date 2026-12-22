@@ -131,13 +131,18 @@ impl XraySupervisor {
         let conf_path =
             std::env::temp_dir().join(format!(".agp-awg-{}-{seq}.conf", std::process::id()));
         {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&conf_path)
-                .map_err(|e| {
+            let mut file = {
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                opts.open(&conf_path).map_err(|e| {
                     NetError::Xray(format!("failed to create temp wireproxy config: {e}"))
-                })?;
+                })?
+            };
             if let Err(err) = file.write_all(ini.as_bytes()).and_then(|()| file.flush()) {
                 drop(file);
                 wipe_and_remove_file(&conf_path);

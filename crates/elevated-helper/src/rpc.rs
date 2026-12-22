@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,22 +9,32 @@ use std::time::{Duration, Instant};
 use agent_ai_proxy_core::{DnsServerConfig, DpiStrategy, RoutingConfig, SidecarKind};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+#[cfg(windows)]
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, watch};
 use tokio::time::timeout;
 
 use crate::pipe_acl;
 use crate::{HelperError, Result};
 
+#[cfg(windows)]
 const ERROR_PIPE_BUSY_CODE: i32 = 231;
 const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
 const LAUNCH_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Returns the deterministic per-GUI-PID named pipe path.
+/// Returns the deterministic per-GUI-PID IPC endpoint path.
+#[cfg(windows)]
 pub fn pipe_name(gui_pid: u32) -> String {
     format!(r"\\.\pipe\AgentAIProxy.Elevated.{gui_pid}")
+}
+
+#[cfg(not(windows))]
+pub fn pipe_name(gui_pid: u32) -> String {
+    format!("/tmp/agent-ai-proxy-elevated-{gui_pid}.sock")
 }
 
 /// JSON-line RPC request sent from the unprivileged GUI/CLI to the resident elevated helper.
@@ -106,9 +117,14 @@ impl HelperResponse {
     }
 }
 
+#[cfg(windows)]
+type IpcStream = NamedPipeClient;
+#[cfg(unix)]
+type IpcStream = UnixStream;
+
 struct PipeConn {
-    reader: BufReader<ReadHalf<NamedPipeClient>>,
-    writer: WriteHalf<NamedPipeClient>,
+    reader: BufReader<ReadHalf<IpcStream>>,
+    writer: WriteHalf<IpcStream>,
 }
 
 struct SpawnedProcessGuard(Option<usize>);
@@ -147,12 +163,22 @@ impl ElevatedClient {
         }
 
         let caller_sid = pipe_acl::current_user_sid_string()?;
-        let args = format!("--parent-pid {gui_pid} --caller-sid {caller_sid}");
         let exe_owned = helper_exe.to_path_buf();
-        let spawned =
+        #[cfg(windows)]
+        let spawned = {
+            let args = format!("--parent-pid {gui_pid} --caller-sid {caller_sid}");
             tokio::task::spawn_blocking(move || pipe_acl::shell_execute_runas(&exe_owned, &args))
                 .await
-                .map_err(|e| HelperError::Ipc(format!("elevation launch task failed: {e}")))??;
+                .map_err(|e| HelperError::Ipc(format!("elevation launch task failed: {e}")))??
+        };
+        #[cfg(not(windows))]
+        let spawned = {
+            tokio::task::spawn_blocking(move || {
+                pipe_acl::spawn_elevated_unix(&exe_owned, gui_pid, &caller_sid)
+            })
+            .await
+            .map_err(|e| HelperError::Ipc(format!("elevation launch task failed: {e}")))??
+        };
         let proc_guard = SpawnedProcessGuard(spawned);
 
         let deadline = Instant::now() + LAUNCH_READY_TIMEOUT;
@@ -185,8 +211,27 @@ impl ElevatedClient {
         }
 
         let addr = pipe_name(gui_pid);
-        let pipe = open_pipe_with_busy_retry(&addr).await?;
-        pipe_acl::verify_pipe_server_elevated_or_self(pipe.as_raw_handle())?;
+        #[cfg(windows)]
+        let pipe = {
+            let p = open_pipe_with_busy_retry(&addr).await?;
+            pipe_acl::verify_pipe_server_elevated_or_self(p.as_raw_handle())?;
+            p
+        };
+        #[cfg(unix)]
+        let pipe = {
+            let p = UnixStream::connect(&addr).await?;
+            let cred = p.peer_cred()?;
+            #[allow(unsafe_code)]
+            // SAFETY: `geteuid()` is always safe and infallible on Unix.
+            let my_uid = unsafe { libc::geteuid() };
+            if cred.uid() != 0 && cred.uid() != my_uid {
+                return Err(HelperError::Ipc(format!(
+                    "refusing helper socket owned by unexpected uid {}",
+                    cred.uid()
+                )));
+            }
+            p
+        };
         let (r, w) = tokio::io::split(pipe);
         let client = Self {
             gui_pid,
@@ -277,6 +322,7 @@ impl ElevatedClient {
 
 /// Runs an ACL-protected named-pipe accept and JSON-line dispatch loop until `shutdown_rx`
 /// signals `true`.
+#[cfg(windows)]
 pub async fn serve_acl_pipe_loop<F, Fut>(
     mut first_server: NamedPipeServer,
     pipe_addr: String,
@@ -326,12 +372,82 @@ where
     Ok(())
 }
 
-async fn handle_pipe_client<F, Fut>(
-    pipe: NamedPipeServer,
+#[cfg(unix)]
+pub async fn serve_unix_socket_loop<F, Fut>(
+    socket_path: String,
+    caller_uid: u32,
+    shutdown_tx: watch::Sender<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    handler: F,
+) -> Result<()>
+where
+    F: Fn(HelperRequest) -> Fut + Send + Sync + Clone + 'static,
+    Fut: Future<Output = HelperResponse> + Send,
+{
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = UnixListener::bind(&socket_path)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Socket is readable/writable by owner; peer_cred() strictly verifies caller_uid or root.
+        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666));
+    }
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _)) => {
+                        let cred = match stream.peer_cred() {
+                            Ok(c) => c,
+                            Err(_) => continue,
+                        };
+                        if cred.uid() != caller_uid && cred.uid() != 0 {
+                            tracing::warn!(
+                                subsystem = "ElevatedSock",
+                                peer_uid = cred.uid(),
+                                expected_uid = caller_uid,
+                                "Rejecting unauthorized Unix socket peer"
+                            );
+                            continue;
+                        }
+                        let h = handler.clone();
+                        let sd_tx = shutdown_tx.clone();
+                        let mut sd_rx = shutdown_rx.clone();
+                        tokio::spawn(async move {
+                            handle_pipe_client(stream, h, sd_tx, &mut sd_rx).await;
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            subsystem = "ElevatedSock",
+                            error = %err,
+                            "Unix socket accept() error"
+                        );
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&socket_path);
+    Ok(())
+}
+
+async fn handle_pipe_client<S, F, Fut>(
+    pipe: S,
     handler: F,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     F: Fn(HelperRequest) -> Fut + Send + Sync,
     Fut: Future<Output = HelperResponse> + Send,
 {
@@ -396,6 +512,7 @@ async fn handle_pipe_client<F, Fut>(
     }
 }
 
+#[cfg(windows)]
 async fn open_pipe_with_busy_retry(addr: &str) -> Result<NamedPipeClient> {
     let deadline = Instant::now() + CONNECT_BUSY_TIMEOUT;
     loop {

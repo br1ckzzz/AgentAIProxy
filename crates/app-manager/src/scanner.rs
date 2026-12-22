@@ -1,9 +1,12 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::ptr::null_mut;
 
 use serde::Deserialize;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+#[cfg(windows)]
 use windows_sys::Win32::Storage::Packaging::Appx::{
     GetPackagePathByFullName, GetPackagesByPackageFamily,
 };
@@ -26,7 +29,8 @@ pub struct ScanRoots {
 }
 
 impl ScanRoots {
-    /// Captures standard Windows search roots from the current process environment.
+    /// Captures standard platform search roots from the current process environment.
+    #[cfg(windows)]
     pub fn from_env() -> Self {
         let appdata = env_dir("APPDATA");
         let local_appdata = env_dir("LOCALAPPDATA");
@@ -45,6 +49,51 @@ impl ScanRoots {
             local_appdata,
             program_files,
             program_files_x86,
+            user_profile,
+            path_dirs,
+            backup_dir,
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn from_env() -> Self {
+        let user_profile = env_dir("HOME");
+        let appdata =
+            env_dir("XDG_CONFIG_HOME").or_else(|| user_profile.as_ref().map(|h| h.join(".config")));
+        let local_appdata = env_dir("XDG_DATA_HOME").or_else(|| {
+            user_profile
+                .as_ref()
+                .map(|h| h.join(".local").join("share"))
+        });
+        let mut path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        for extra in [
+            "/usr/bin",
+            "/usr/local/bin",
+            "/snap/bin",
+            "/var/lib/flatpak/exports/bin",
+        ] {
+            let p = PathBuf::from(extra);
+            if !path_dirs.contains(&p) {
+                path_dirs.push(p);
+            }
+        }
+        if let Some(ref home) = user_profile {
+            let local_bin = home.join(".local").join("bin");
+            if !path_dirs.contains(&local_bin) {
+                path_dirs.push(local_bin);
+            }
+        }
+        let backup_dir = appdata
+            .as_ref()
+            .map(|d| d.join("AgentAIProxy").join("app-backups"));
+
+        Self {
+            appdata,
+            local_appdata,
+            program_files: Some(PathBuf::from("/opt")),
+            program_files_x86: None,
             user_profile,
             path_dirs,
             backup_dir,
@@ -169,7 +218,97 @@ pub fn scan_installed_apps_in(
         push_unique(&mut entries, &mut seen_ids, item);
     }
 
+    #[cfg(not(windows))]
+    apply_linux_discovery_overrides(roots, &mut entries);
+
     entries
+}
+
+#[cfg(not(windows))]
+fn apply_linux_discovery_overrides(roots: &ScanRoots, entries: &mut [AppEntry]) {
+    let linux_specs: &[(&str, &[&str], Option<&str>)] = &[
+        (
+            "google-antigravity",
+            &["antigravity", "Antigravity"],
+            Some("Antigravity/User/settings.json"),
+        ),
+        (
+            "antigravity-ide",
+            &["antigravity-ide", "antigravity"],
+            Some("Antigravity IDE/User/settings.json"),
+        ),
+        ("antigravity-manager", &["antigravity-manager"], None),
+        (
+            "cursor",
+            &["cursor", "Cursor"],
+            Some("Cursor/User/settings.json"),
+        ),
+        (
+            "vscode",
+            &["code", "code-oss"],
+            Some("Code/User/settings.json"),
+        ),
+        (
+            "windsurf",
+            &["windsurf", "Windsurf"],
+            Some("Windsurf/User/settings.json"),
+        ),
+        (
+            "vscodium",
+            &["codium", "vscodium"],
+            Some("VSCodium/User/settings.json"),
+        ),
+        ("codex-desktop", &["codex-desktop", "Codex"], None),
+        ("claude-desktop", &["claude-desktop", "Claude"], None),
+        ("gemini-desktop", &["gemini-desktop", "Gemini"], None),
+        ("codex-cli", &["codex"], None),
+        ("claude-code", &["claude"], None),
+        ("gemini-cli", &["gemini"], None),
+        ("opencode", &["opencode"], None),
+        ("git", &["git"], None),
+    ];
+
+    for entry in entries.iter_mut() {
+        if entry.custom {
+            continue;
+        }
+        let Some((_, names, config_rel)) = linux_specs.iter().find(|(id, _, _)| *id == entry.id)
+        else {
+            continue;
+        };
+        if !entry.installed {
+            if let Some(found) = find_linux_binary(roots, names) {
+                entry.exe_path = Some(found);
+                entry.installed = true;
+            }
+        }
+        if let Some(rel) = config_rel
+            && let Some(ref cfg_root) = roots.appdata
+        {
+            entry.config_path = Some(cfg_root.join(rel));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn find_linux_binary(roots: &ScanRoots, names: &[&str]) -> Option<PathBuf> {
+    let found = find_in_path(roots, names);
+    if let Some(first) = found.into_iter().next() {
+        return Some(first);
+    }
+    if let Some(ref opt) = roots.program_files {
+        for name in names {
+            for candidate in [
+                opt.join(name).join(name),
+                opt.join(name.to_ascii_lowercase()).join(name),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn push_unique(entries: &mut Vec<AppEntry>, seen: &mut HashSet<String>, entry: AppEntry) {
@@ -1115,6 +1254,7 @@ fn slugify_id(input: &str) -> String {
     }
 }
 
+#[cfg(windows)]
 #[allow(unsafe_code)]
 fn query_msix_package_path(package_family_name: &str) -> Option<PathBuf> {
     let family_w: Vec<u16> = package_family_name
@@ -1187,4 +1327,9 @@ fn query_msix_package_path(package_family_name: &str) -> Option<PathBuf> {
         .unwrap_or(path_buf.len());
     let path = PathBuf::from(String::from_utf16_lossy(&path_buf[..end]));
     path.is_dir().then_some(path)
+}
+
+#[cfg(not(windows))]
+fn query_msix_package_path(_package_family_name: &str) -> Option<PathBuf> {
+    None
 }

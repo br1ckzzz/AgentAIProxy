@@ -811,7 +811,7 @@ async fn update_app_paths_persists_overrides_and_resets_cleanly() {
             .await
             .expect_err("missing xray binary should error in offline test mode");
         assert!(
-            act_err.to_string().contains("xray.exe"),
+            act_err.to_string().contains("xray"),
             "unexpected error: {act_err}"
         );
 

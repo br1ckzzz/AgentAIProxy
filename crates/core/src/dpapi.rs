@@ -6,7 +6,9 @@ use std::sync::RwLock;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
@@ -71,7 +73,7 @@ impl SecretStore {
             ));
         }
 
-        let protected = dpapi_protect(plaintext.as_bytes())?;
+        let protected = secret_protect(&self.path, plaintext.as_bytes())?;
         let encoded = BASE64.encode(protected);
 
         let mut guard = self
@@ -95,7 +97,7 @@ impl SecretStore {
             return Ok(None);
         };
         let encrypted = BASE64.decode(encoded)?;
-        let plaintext_bytes = dpapi_unprotect(&encrypted)?;
+        let plaintext_bytes = secret_unprotect(&self.path, &encrypted)?;
         let plaintext = String::from_utf8(plaintext_bytes)?;
         Ok(Some(plaintext))
     }
@@ -121,10 +123,103 @@ impl SecretStore {
             entries: entries.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&payload)?;
-        write_atomic_bytes(&self.path, &bytes)
+        write_atomic_bytes(&self.path, &bytes)?;
+        #[cfg(unix)]
+        set_owner_only_mode(&self.path)?;
+        Ok(())
     }
 }
 
+#[cfg(windows)]
+fn secret_protect(_store_path: &Path, plaintext: &[u8]) -> Result<Vec<u8>> {
+    dpapi_protect(plaintext)
+}
+
+#[cfg(windows)]
+fn secret_unprotect(_store_path: &Path, ciphertext: &[u8]) -> Result<Vec<u8>> {
+    dpapi_unprotect(ciphertext)
+}
+
+#[cfg(not(windows))]
+fn secret_key_path(store_path: &Path) -> PathBuf {
+    let dir = store_path.parent().unwrap_or_else(|| Path::new("."));
+    dir.join(".secret.key")
+}
+
+#[cfg(not(windows))]
+fn load_or_create_secret_key(store_path: &Path) -> Result<[u8; 32]> {
+    let key_path = secret_key_path(store_path);
+    match std::fs::read(&key_path) {
+        Ok(bytes) if bytes.len() == 32 => {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            Ok(key)
+        }
+        Ok(_) => Err(CoreError::InvalidInput(format!(
+            "secret key file `{}` has invalid length (expected 32 bytes)",
+            key_path.display()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut key = [0u8; 32];
+            getrandom::getrandom(&mut key).map_err(|e| {
+                CoreError::InvalidInput(format!("failed to generate secret key: {e}"))
+            })?;
+            write_atomic_bytes(&key_path, &key)?;
+            #[cfg(unix)]
+            set_owner_only_mode(&key_path)?;
+            Ok(key)
+        }
+        Err(err) => Err(CoreError::Io(err)),
+    }
+}
+
+#[cfg(not(windows))]
+fn secret_protect(store_path: &Path, plaintext: &[u8]) -> Result<Vec<u8>> {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+
+    let key = load_or_create_secret_key(store_path)?;
+    let cipher = ChaCha20Poly1305::new((&key).into());
+    let mut nonce_bytes = [0u8; 12];
+    getrandom::getrandom(&mut nonce_bytes)
+        .map_err(|e| CoreError::InvalidInput(format!("failed to generate secret nonce: {e}")))?;
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(nonce, plaintext)
+        .map_err(|_| CoreError::InvalidInput("secret encryption failed".to_string()))?;
+    let mut out = Vec::with_capacity(12 + ciphertext.len());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+#[cfg(not(windows))]
+fn secret_unprotect(store_path: &Path, blob: &[u8]) -> Result<Vec<u8>> {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+
+    if blob.len() < 12 {
+        return Err(CoreError::InvalidInput(
+            "secret ciphertext is truncated".to_string(),
+        ));
+    }
+    let key = load_or_create_secret_key(store_path)?;
+    let cipher = ChaCha20Poly1305::new((&key).into());
+    let (nonce_bytes, ciphertext) = blob.split_at(12);
+    let nonce = Nonce::from_slice(nonce_bytes);
+    cipher
+        .decrypt(nonce, ciphertext)
+        .map_err(|_| CoreError::InvalidInput("secret decryption failed".to_string()))
+}
+
+#[cfg(unix)]
+fn set_owner_only_mode(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+#[cfg(windows)]
 #[allow(unsafe_code)]
 fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>> {
     let mut in_blob = CRYPT_INTEGER_BLOB {
@@ -179,6 +274,7 @@ fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>> {
     Ok(result)
 }
 
+#[cfg(windows)]
 #[allow(unsafe_code)]
 fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>> {
     let mut in_blob = CRYPT_INTEGER_BLOB {

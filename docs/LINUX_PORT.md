@@ -1,32 +1,52 @@
-# План портирования AgentAIProxy на Linux
+# Порт AgentAIProxy на Linux
 
-Эта ветка (`linux`) предназначена для адаптации `AgentAIProxy` под Linux (x86_64 / arm64).
+Эта ветка (`linux`) синхронизирована с `main` (`v0.6.2`) и содержит первую тестовую реализацию Linux-клиента (`x86_64`).
 
-## Карта адаптации по крейтам
+## Статус адаптации по крейтам
 
-| Крейт | Windows (текущая реализация) | Linux (целевая реализация) |
+| Крейт | Windows | Linux (текущая реализация в ветке `linux`) |
 | --- | --- | --- |
-| `crates/core` | `SecretStore` на Windows DPAPI, пути `%LOCALAPPDATA%` / `%APPDATA%`, `JobObject` | `SecretStore` через Freedesktop Secret Service (`libsecret` / `keyring`) или зашифрованный локальный файл с правами `0600`, XDG (`$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`), `PR_SET_PDEATHSIG` |
-| `crates/net-engine` | Кроссплатформенный (Tokio + Xray + Wireproxy) | Минимальные правки: имена бинарников `xray` / `wireproxy` без `.exe`, права `chmod +x`, Linux-архивы сайдкаров с SHA-256 |
-| `crates/dns-engine` | DoH/DoT/DoQ/UDP (кроссплатформенный) + Windows NRPT | Настройка split-DNS через `systemd-resolved` (`resolvectl`) или `/etc/resolv.conf` (с бэкапом и откатом) |
-| `crates/wintun-engine` | Wintun DLL + Fake-IP `198.18.0.0/15` | Linux `/dev/net/tun` (`tun` + `ip route add 198.18.0.0/15 dev ...`) |
-| `crates/elevated-helper` | Windows Named Pipe + UAC | Unix Domain Socket (`/run/agent-ai-proxy/helper.sock`) + `pkexec` (Polkit) или `CAP_NET_ADMIN` |
-| `crates/shim` | `agent-ai-shim.exe` | `agent-ai-shim` (ELF), запуск через `execvp` с `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`, атомарная замена бинарников при обновлении |
-| `crates/app-manager` | Поиск в Program Files / AppData, ярлыки `.lnk`, реестр `HKCU\Run` | Поиск в `$PATH`, `/usr/bin`, `~/.local/bin`, `/opt`, Flatpak/Snap; `.desktop` в `~/.local/share/applications/`; автозапуск `~/.config/autostart/agentaiproxy.desktop`; системный PAC через `gsettings` (GNOME) / `kwriteconfig` (KDE) |
-| `crates/desktop` | Tauri v2 (WebView2, Windows Mica, `WM_QUERYENDSESSION`) | Tauri v2 (WebKitGTK, `libayatana-appindicator3` для трея, обработчики `SIGTERM`/`SIGINT` для очистки прокси) |
+| `crates/core` | DPAPI, `%APPDATA%` / `%LOCALAPPDATA%`, `JobObject` | `ChaCha20Poly1305` с ключом `.secret.key` (`0600`), XDG (`$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `/var/lib/AgentAIProxy`), `KillOnDropJob` через `SIGKILL` |
+| `crates/net-engine` | Tokio + Xray + Wireproxy | Общий код, временный конфиг `wireproxy` создаётся с правами `0600` |
+| `crates/dns-engine` | DoH/DoT/DoQ/UDP + Windows NRPT | DoH/DoT/DoQ/UDP + `systemd-resolved` (`resolvectl` routing domains) и fallback-бэкап `/etc/resolv.conf` |
+| `crates/wintun-engine` | Wintun DLL + Fake-IP `198.18.0.0/15` | Ядерный `/dev/net/tun` (`IFF_TUN \| IFF_NO_PI`), `ip addr/link/route`, поиск PID через `/proc/net/tcp` |
+| `crates/elevated-helper` | Named Pipe + SDDL + UAC | Unix Domain Socket (`/tmp/agent-ai-proxy-elevated-<pid>.sock`) + проверка `peer_cred().uid()` + `pkexec` |
+| `crates/shim` | `agent-ai-shim.exe` | `agent-ai-shim` без `.exe`, ожидание родителя через `kill(pid, 0)`, `chmod 0755` при обновлении |
+| `crates/app-manager` | Registry PAC, `.lnk`, `.cmd`, Appx, CredMan | `gsettings` (GNOME) / `kwriteconfig` (KDE), `environment.d`, `~/.config/autostart/*.desktop`, POSIX `.sh` shims, `/proc`-инспекция |
+| `crates/desktop` | Tauri v2 (WebView2, Mica, `WM_ENDSESSION`) | Tauri v2 (WebKitGTK, tray, `flock` single-instance, `SIGTERM`/`SIGINT`/`SIGHUP`, `zenity`/`kdialog`, распаковка `.tar.gz` и `.zip`) |
 
-## Зависимости для сборки на Linux (Debian/Ubuntu)
+## Зависимости для сборки / запуска (Debian / Ubuntu)
 
+Сборка:
 ```bash
 sudo apt update
 sudo apt install -y \
   build-essential pkg-config libssl-dev \
   libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
-  librsvg2-dev libsecret-1-dev
+  librsvg2-dev unzip zip
 ```
 
-## Сайдкары для Linux
+Запуск готовой тестовой сборки (`AgentAIProxy-v0.6.2-linux-x64.tar.gz`):
+```bash
+sudo apt update
+sudo apt install -y \
+  libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 librsvg2-2 zenity
+```
 
-- `xray-core`: `Xray-linux-64.zip` / `Xray-linux-arm64-v8a.zip`
-- `awg-wireproxy`: `awg-wireproxy_2.1.0_linux_amd64.tar.gz` / `arm64`
-- Wintun на Linux не требуется (используется встроенный ядерный `tun`).
+Опционально: `polkit` (`pkexec`) и `iproute2` (`ip`) для Split-TUN / Split-DNS.
+
+## Быстрый старт
+
+```bash
+tar -xzf AgentAIProxy-v0.6.2-linux-x64.tar.gz
+cd AgentAIProxy-v0.6.2-linux-x64
+./install.sh          # опционально: добавляет ярлык и иконку в меню приложений
+./AgentAIProxy        # запуск
+./AgentAIProxy --recover --dry-run
+```
+
+## Сайдкары для Linux (`x86_64`)
+
+- `xray-core` `v26.11.9`: `Xray-linux-64.zip` (архив SHA-256 `b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82`)
+- `awg-wireproxy` `v2.1.0`: `awg-wireproxy_2.1.0_linux_amd64.tar.gz` (архив SHA-256 `aa05dbc67198b56417334e4aa8bfca73cd23ba946eb70e1c7205b2319d618311`, бинарник `wireproxy` SHA-256 `619f3e7b4aa6e9f6af38a826f30578d0e2eca9f932e93f518220884e9b7e10a6`)
+- `wintun` на Linux не требуется (используется `/dev/net/tun`).

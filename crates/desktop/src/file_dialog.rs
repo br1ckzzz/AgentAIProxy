@@ -1,3 +1,4 @@
+#[cfg(windows)]
 mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
@@ -181,6 +182,82 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             Ok(None)
         } else {
             Ok(Some(PathBuf::from(picked)))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use super::FilePickerKind;
+
+    pub fn open_file_picker(
+        kind: FilePickerKind,
+        initial_path: Option<&Path>,
+        _owner_hwnd: Option<isize>,
+    ) -> Result<Option<PathBuf>, String> {
+        let initial_dir = initial_path
+            .and_then(|p| if p.is_dir() { Some(p) } else { p.parent() })
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_string_lossy().into_owned());
+
+        let mut zenity = Command::new("zenity");
+        zenity.arg("--file-selection");
+        match kind {
+            FilePickerKind::Folder => {
+                zenity.arg("--directory").arg("--title=Выберите папку");
+            }
+            FilePickerKind::Config => {
+                zenity
+                    .arg("--title=Выберите файл конфигурации")
+                    .arg("--file-filter=Файлы настроек | *.json *.xml")
+                    .arg("--file-filter=Все файлы | *");
+            }
+            FilePickerKind::Exe => {
+                zenity.arg("--title=Выберите исполняемый файл");
+            }
+            FilePickerKind::Any => {
+                zenity.arg("--title=Выберите файл");
+            }
+        }
+        if let Some(ref dir) = initial_dir {
+            zenity.arg(format!("--filename={dir}/"));
+        }
+        if let Ok(out) = zenity.output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok((!s.is_empty()).then(|| PathBuf::from(s)));
+            }
+            if out.status.code() == Some(1) {
+                return Ok(None);
+            }
+        }
+
+        let mut kdialog = Command::new("kdialog");
+        let start = initial_dir.as_deref().unwrap_or(".");
+        match kind {
+            FilePickerKind::Folder => {
+                kdialog.args(["--getexistingdirectory", start]);
+            }
+            FilePickerKind::Config => {
+                kdialog.args(["--getopenfilename", start, "*.json *.xml|Файлы настроек"]);
+            }
+            FilePickerKind::Exe | FilePickerKind::Any => {
+                kdialog.args(["--getopenfilename", start]);
+            }
+        }
+        match kdialog.output() {
+            Ok(out) if out.status.success() => {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                Ok((!s.is_empty()).then(|| PathBuf::from(s)))
+            }
+            Ok(out) if out.status.code() == Some(1) => Ok(None),
+            Ok(_) => Ok(None),
+            Err(err) => Err(format!(
+                "не найден zenity или kdialog для выбора файла: {err}"
+            )),
         }
     }
 }

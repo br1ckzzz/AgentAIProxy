@@ -1,10 +1,14 @@
 use std::fs::OpenOptions;
 use std::io::Write;
+#[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 use agent_ai_proxy_core::{PinnedArtifact, SidecarKind, pinned_artifacts, verify_file_sha256};
@@ -12,7 +16,9 @@ use agent_ai_proxy_core::{PinnedArtifact, SidecarKind, pinned_artifacts, verify_
 use crate::pipe_acl;
 use crate::{HelperError, Result};
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
 const ICACLS_TIMEOUT: Duration = Duration::from_secs(10);
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -171,6 +177,7 @@ fn verify_staged_artifact(artifact: &PinnedArtifact, staged_dir: &Path) -> Resul
 
 /// Resets pre-existing explicit ACEs and applies `SYSTEM` + `Administrators` full control
 /// and `Users` read/execute ACLs on `target` when running inside an elevated helper process.
+#[cfg(windows)]
 pub fn ensure_admin_write_acl_if_elevated(target: &Path) -> Result<()> {
     if !pipe_acl::is_process_elevated().unwrap_or(false) {
         tracing::debug!(
@@ -219,6 +226,7 @@ pub fn ensure_admin_write_acl_if_elevated(target: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn run_icacls_with_timeout(icacls: &Path, args: &[&str], target: &Path) -> Result<()> {
     let mut child = Command::new(icacls)
         .args(args)
@@ -249,6 +257,20 @@ fn run_icacls_with_timeout(icacls: &Path, args: &[&str], target: &Path) -> Resul
             None => std::thread::sleep(Duration::from_millis(25)),
         }
     }
+}
+
+#[cfg(not(windows))]
+pub fn ensure_admin_write_acl_if_elevated(target: &Path) -> Result<()> {
+    if !pipe_acl::is_process_elevated().unwrap_or(false) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if target.is_dir() { 0o755 } else { 0o755 };
+        std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
 }
 
 /// Atomically writes `bytes` to `target` via a unique temporary file in the same directory.

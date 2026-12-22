@@ -10,10 +10,14 @@ use agent_ai_proxy_core::{
 };
 use agent_ai_proxy_dns_engine::windows_dns::{self, NrptSnapshot};
 use agent_ai_proxy_dns_engine::{DomainDnsRouter, FakeIpTable, LocalDnsServer};
-use agent_ai_proxy_elevated_helper::pipe_acl::{create_acl_named_pipe_server, validate_sid_string};
-use agent_ai_proxy_elevated_helper::rpc::{
-    HelperRequest, HelperResponse, pipe_name, serve_acl_pipe_loop,
-};
+#[cfg(windows)]
+use agent_ai_proxy_elevated_helper::pipe_acl::create_acl_named_pipe_server;
+use agent_ai_proxy_elevated_helper::pipe_acl::validate_sid_string;
+#[cfg(windows)]
+use agent_ai_proxy_elevated_helper::rpc::serve_acl_pipe_loop;
+#[cfg(unix)]
+use agent_ai_proxy_elevated_helper::rpc::serve_unix_socket_loop;
+use agent_ai_proxy_elevated_helper::rpc::{HelperRequest, HelperResponse, pipe_name};
 use agent_ai_proxy_elevated_helper::winws::WinwsManager;
 use agent_ai_proxy_elevated_helper::{HelperError, Result, spawn_parent_watchdog, staging};
 use agent_ai_proxy_wintun_engine::{SplitTunConfig, WintunRouter};
@@ -306,6 +310,7 @@ async fn run_helper(cli: CliArgs) -> Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let pipe = pipe_name(cli.parent_pid);
+    #[cfg(windows)]
     let server = create_acl_named_pipe_server(&pipe, &cli.caller_sid, true)?;
 
     let watchdog_tx = shutdown_tx.clone();
@@ -348,6 +353,7 @@ async fn run_helper(cli: CliArgs) -> Result<()> {
     );
 
     let handler_state = Arc::clone(&state);
+    #[cfg(windows)]
     let serve_res = serve_acl_pipe_loop(
         server,
         pipe,
@@ -360,6 +366,15 @@ async fn run_helper(cli: CliArgs) -> Result<()> {
         },
     )
     .await;
+    #[cfg(unix)]
+    let serve_res = {
+        let caller_uid = cli.caller_sid.trim().parse::<u32>().unwrap_or(0);
+        serve_unix_socket_loop(pipe, caller_uid, shutdown_tx, shutdown_rx, move |req| {
+            let st = Arc::clone(&handler_state);
+            async move { handle_request(&st, req).await }
+        })
+        .await
+    };
 
     let _ = timeout(TEARDOWN_TIMEOUT, teardown_all(&state)).await;
     os_shutdown_guard.mark_teardown_complete();
@@ -563,13 +578,23 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
                 windows_dns::validate_domain_label(d)?;
             }
 
-            let bin_dir = state.paths.elevated_bin_dir();
-            let wintun_dll =
-                tokio::task::spawn_blocking(move || staging::verify_staged_wintun(&bin_dir))
-                    .await
-                    .map_err(|e| {
-                        HelperError::Ipc(format!("wintun verification task failed: {e}"))
-                    })??;
+            #[cfg(windows)]
+            let (wintun_dll, expected_wintun_sha) = {
+                let bin_dir = state.paths.elevated_bin_dir();
+                let dll =
+                    tokio::task::spawn_blocking(move || staging::verify_staged_wintun(&bin_dir))
+                        .await
+                        .map_err(|e| {
+                            HelperError::Ipc(format!("wintun verification task failed: {e}"))
+                        })??;
+                let sha = agent_ai_proxy_core::pinned_artifacts()
+                    .iter()
+                    .find(|a| a.kind == agent_ai_proxy_core::SidecarKind::Wintun)
+                    .map(|a| a.sha256.to_string());
+                (dll, sha)
+            };
+            #[cfg(not(windows))]
+            let (wintun_dll, expected_wintun_sha) = (std::path::PathBuf::new(), None);
 
             if let Some(mut existing) = state.wintun_router.take() {
                 let _ = tokio::task::spawn_blocking(move || existing.stop()).await;
@@ -589,10 +614,6 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
             }
             state.nrpt_active = true;
 
-            let expected_wintun_sha = agent_ai_proxy_core::pinned_artifacts()
-                .iter()
-                .find(|a| a.kind == agent_ai_proxy_core::SidecarKind::Wintun)
-                .map(|a| a.sha256.to_string());
             let cfg = SplitTunConfig {
                 wintun_dll,
                 expected_sha256: expected_wintun_sha,

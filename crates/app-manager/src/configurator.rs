@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::{Command, Stdio};
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 use agent_ai_proxy_core::paths::AppPaths;
@@ -15,7 +18,9 @@ use crate::{
 };
 
 const MANIFEST_VERSION: u32 = 1;
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
 const PS_TIMEOUT: Duration = Duration::from_secs(15);
 const PROXY_EXCEPTIONS_VALUE: &str = "localhost, 127.0.0.1, ::1";
 
@@ -223,6 +228,11 @@ pub fn setup_app_with_paths(
 
         let script = build_cmd_shim_script(shim_exe, &app_id);
         write_atomic_bytes(&shim_path, script.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&shim_path, std::fs::Permissions::from_mode(0o755));
+        }
         if !manifest.shims.iter().any(|s| s.target_path == shim_path) {
             manifest.shims.push(rec);
         }
@@ -844,6 +854,7 @@ fn backup_filename_for(target: &Path) -> String {
     format!("{name}.bak")
 }
 
+#[cfg(windows)]
 fn cli_shim_filename(app: &AppEntry) -> String {
     match app.family {
         AppFamily::Git => "agent-git.cmd".to_string(),
@@ -897,12 +908,69 @@ fn cli_shim_filename(app: &AppEntry) -> String {
     }
 }
 
+#[cfg(windows)]
 fn build_cmd_shim_script(shim_exe: &Path, app_id: &str) -> String {
     format!(
         "@echo off\r\n\"{}\" --launch {} -- %*\r\n",
         shim_exe.display(),
         app_id
     )
+}
+
+#[cfg(not(windows))]
+fn cli_shim_filename(app: &AppEntry) -> String {
+    match app.family {
+        AppFamily::Git => "agent-git".to_string(),
+        AppFamily::Codex => "codex".to_string(),
+        AppFamily::Claude => "claude".to_string(),
+        AppFamily::Gemini => "gemini".to_string(),
+        AppFamily::OpenCode => "opencode".to_string(),
+        AppFamily::Custom => {
+            let base = if !app.id.trim().is_empty() {
+                app.id.as_str()
+            } else {
+                app.exe_path
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("custom-cli")
+            };
+            base.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect()
+        }
+        _ => {
+            let base = app
+                .exe_path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&app.id);
+            base.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect()
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn build_cmd_shim_script(shim_exe: &Path, app_id: &str) -> String {
+    let escaped_exe = shim_exe.to_string_lossy().replace('\'', "'\\''");
+    format!("#!/bin/sh\nexec '{escaped_exe}' --launch {app_id} -- \"$@\"\n")
 }
 
 fn load_manifest_if_present(app_backup_dir: &Path) -> Result<Option<BackupManifest>> {
@@ -1492,6 +1560,7 @@ fn paths_equal_ignore_case(a: &Path, b: &Path) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn explicit_powershell_exe() -> PathBuf {
     let sys_root = std::env::var_os("SystemRoot")
         .filter(|v| !v.is_empty())
@@ -1504,6 +1573,7 @@ fn explicit_powershell_exe() -> PathBuf {
         .join("powershell.exe")
 }
 
+#[cfg(windows)]
 fn inspect_shortcuts_via_powershell(lnk_paths: &[PathBuf]) -> Result<Vec<ShortcutInfo>> {
     if lnk_paths.is_empty() {
         return Ok(Vec::new());
@@ -1549,6 +1619,12 @@ $items | ConvertTo-Json -Depth 3 -Compress
     }
 }
 
+#[cfg(not(windows))]
+fn inspect_shortcuts_via_powershell(_lnk_paths: &[PathBuf]) -> Result<Vec<ShortcutInfo>> {
+    Ok(Vec::new())
+}
+
+#[cfg(windows)]
 fn update_shortcut_via_powershell(
     lnk_path: &Path,
     target_path: &Path,
@@ -1586,6 +1662,18 @@ $sc.Save()
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn update_shortcut_via_powershell(
+    _lnk_path: &Path,
+    _target_path: &Path,
+    _arguments: &str,
+    _working_directory: &str,
+    _icon_location: &str,
+) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
 pub(crate) fn run_powershell_with_env(script: &str, envs: &[(&str, &str)]) -> Result<String> {
     const UTF8_PRELUDE: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::InputEncoding = [System.Text.Encoding]::UTF8;";
     let full_script = format!("{UTF8_PRELUDE}\n{script}");
@@ -1657,6 +1745,13 @@ pub(crate) fn run_powershell_with_env(script: &str, envs: &[(&str, &str)]) -> Re
     }
 
     Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn run_powershell_with_env(_script: &str, _envs: &[(&str, &str)]) -> Result<String> {
+    Err(AppManagerError::Process(
+        "PowerShell is not available on Linux".to_string(),
+    ))
 }
 
 fn args_contain_launch_id(arguments: &str, app_id: &str) -> bool {
@@ -1812,7 +1907,10 @@ mod tests {
             ..a.clone()
         };
         assert_ne!(cli_shim_filename(&a), cli_shim_filename(&b));
+        #[cfg(windows)]
         assert!(cli_shim_filename(&a).ends_with(".cmd"));
+        #[cfg(not(windows))]
+        assert!(!cli_shim_filename(&a).is_empty());
     }
 
     #[test]

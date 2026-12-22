@@ -28,6 +28,7 @@ pub struct PinnedArtifact {
     pub archive_sha256: &'static str,
 }
 
+#[cfg(windows)]
 const PINNED_ARTIFACTS: &[PinnedArtifact] = &[
     PinnedArtifact {
         id: "xray-core",
@@ -55,6 +56,29 @@ const PINNED_ARTIFACTS: &[PinnedArtifact] = &[
         sha256: "c5890fedddc63a97ad123e2d490edbf5fd2a0edfccbc7db99b1c53c72efcb2f3",
         archive_url: "https://github.com/bropines/awg-wireproxy/releases/download/v2.1.0/awg-wireproxy_2.1.0_windows_amd64.zip",
         archive_sha256: "6d86151aea7befce55ebb2a1b74e0ccaf553c4ae44f224a4e4ceb0c8362ebd40",
+    },
+];
+
+#[cfg(not(windows))]
+const PINNED_ARTIFACTS: &[PinnedArtifact] = &[
+    PinnedArtifact {
+        id: "xray-core",
+        kind: SidecarKind::Xray,
+        version: "v26.11.9",
+        file_name: "xray",
+        // Archive SHA-256 verified via GitHub API; binary SHA-256 to be updated from verified archive on CI.
+        sha256: "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
+        archive_url: "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip",
+        archive_sha256: "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
+    },
+    PinnedArtifact {
+        id: "awg-wireproxy",
+        kind: SidecarKind::Wireproxy,
+        version: "v2.1.0",
+        file_name: "wireproxy",
+        sha256: "619f3e7b4aa6e9f6af38a826f30578d0e2eca9f932e93f518220884e9b7e10a6",
+        archive_url: "https://github.com/bropines/awg-wireproxy/releases/download/v2.1.0/awg-wireproxy_2.1.0_linux_amd64.tar.gz",
+        archive_sha256: "aa05dbc67198b56417334e4aa8bfca73cd23ba946eb70e1c7205b2319d618311",
     },
 ];
 

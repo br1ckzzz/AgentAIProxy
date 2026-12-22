@@ -572,13 +572,29 @@ fn score_release_asset(name: &str) -> u8 {
     if lower.contains("browser-extension") {
         return 0;
     }
-    let is_windows = lower.contains("windows") || lower.contains("win64") || lower.contains("x64");
-    if lower.ends_with(".zip") && is_windows {
-        2
-    } else if lower.ends_with(".zip") {
-        1
-    } else {
-        0
+    #[cfg(target_os = "linux")]
+    {
+        let is_linux = lower.contains("linux")
+            && (lower.contains("x64") || lower.contains("amd64") || lower.contains("x86_64"));
+        if lower.ends_with(".tar.gz") && is_linux {
+            2
+        } else if lower.ends_with(".tar.gz") && lower.contains("linux") {
+            1
+        } else {
+            0
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let is_windows =
+            lower.contains("windows") || lower.contains("win64") || lower.contains("x64");
+        if lower.ends_with(".zip") && is_windows {
+            2
+        } else if lower.ends_with(".zip") {
+            1
+        } else {
+            0
+        }
     }
 }
 

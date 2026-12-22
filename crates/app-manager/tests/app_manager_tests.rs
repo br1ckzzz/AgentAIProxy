@@ -455,6 +455,7 @@ fn cli_shim_setup_and_rollback_creates_and_removes_agent_git_shim() {
     assert!(!expected_shim.exists());
 }
 
+#[cfg(windows)]
 #[test]
 fn windows_pac_ownership_preserves_third_party_entries() {
     let pid = std::process::id();
@@ -1624,6 +1625,7 @@ fn setup_app_creates_verifies_and_rolls_back_launcher_shortcut_for_msix_app() {
 #[allow(dead_code)]
 fn _unused(_p: PathBuf) {}
 
+#[cfg(windows)]
 #[test]
 fn windows_pac_update_user_path_at_preserves_expand_sz_and_handles_types() {
     struct RegCleanup(String);

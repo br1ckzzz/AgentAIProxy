@@ -5,6 +5,7 @@ mod process_wait;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -21,7 +22,12 @@ const DEFAULT_BRIDGE_PORT: u16 = 18080;
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(3);
 const BOOTSTRAP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const PARENT_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const GUI_BINARY_NAME: &str = "AgentAIProxy.exe";
+#[cfg(not(windows))]
+const GUI_BINARY_NAME: &str = "AgentAIProxy";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -194,7 +200,7 @@ fn ensure_bridge_running(bridge_port: u16, install_dir: Option<&Path>) {
     let Some(dir) = install_dir else {
         return;
     };
-    let gui_exe = dir.join("AgentAIProxy.exe");
+    let gui_exe = dir.join(GUI_BINARY_NAME);
     if !gui_exe.is_file() {
         return;
     }
@@ -203,8 +209,9 @@ fn ensure_bridge_running(bridge_port: u16, install_dir: Option<&Path>) {
     cmd.arg("--minimized")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     if cmd.spawn().is_err() {
         return;
     }
@@ -223,7 +230,7 @@ fn run_apply_update(staging_dir: &Path, install_dir: &Path, parent_pid: u32) -> 
     apply_staged_update(staging_dir, install_dir)?;
     cleanup_staging_dir(staging_dir);
 
-    let relaunch_exe = install_dir.join("AgentAIProxy.exe");
+    let relaunch_exe = install_dir.join(GUI_BINARY_NAME);
     if relaunch_exe.is_file() {
         let mut cmd = Command::new(&relaunch_exe);
         cmd.stdin(Stdio::null())
@@ -318,6 +325,12 @@ fn apply_staged_update(staging_dir: &Path, install_dir: &Path) -> Result<(), Str
                 "failed to place staged file `{}`: {err}",
                 dest.display()
             ));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
         }
 
         swapped.push((dest, prev_backup));

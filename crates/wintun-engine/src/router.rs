@@ -1,5 +1,7 @@
 use std::io::Read;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(windows)]
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -25,6 +27,7 @@ pub const WINTUN_ADAPTER_MASK: &str = "255.254.0.0";
 /// ONLY route ever installed by `WintunRouter` — never `0.0.0.0/0`.
 pub const WINTUN_ROUTE_PREFIX: &str = "198.18.0.0/15";
 const WINTUN_SESSION_RING_CAPACITY: u32 = 0x40_0000; // 4 MiB
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const NETSH_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -167,10 +170,14 @@ impl WintunRouter {
         }
 
         let lib = WintunLibrary::load_verified(&cfg.wintun_dll, cfg.expected_sha256.as_deref())?;
-        let adapter = WintunAdapter::create(lib, WINTUN_ADAPTER_NAME, WINTUN_TUNNEL_TYPE)?;
+        #[cfg(windows)]
+        let adapter_name = WINTUN_ADAPTER_NAME;
+        #[cfg(not(windows))]
+        let adapter_name = WINTUN_TUNNEL_TYPE; // IFNAMSIZ <= 15 chars ("AgentAIProxy")
+        let adapter = WintunAdapter::create(lib, adapter_name, WINTUN_TUNNEL_TYPE)?;
         let tun_if_index = adapter.interface_index().ok();
 
-        configure_interface_and_routes(WINTUN_ADAPTER_NAME)?;
+        configure_interface_and_routes(adapter_name)?;
 
         let session = match adapter.start_session(WINTUN_SESSION_RING_CAPACITY) {
             Ok(s) => s,
@@ -342,6 +349,7 @@ fn run_router_loop(
     }
 }
 
+#[cfg(windows)]
 fn configure_interface_and_routes(adapter_name: &str) -> Result<()> {
     let commands = netsh_configure_commands(adapter_name);
     let set_route_fallback = netsh_set_route_command(adapter_name);
@@ -389,12 +397,74 @@ fn configure_interface_and_routes(adapter_name: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn configure_interface_and_routes(adapter_name: &str) -> Result<()> {
+    let commands: Vec<Vec<String>> = vec![
+        vec![
+            "addr".into(),
+            "replace".into(),
+            format!("{WINTUN_ADAPTER_IP}/15"),
+            "dev".into(),
+            adapter_name.into(),
+        ],
+        vec![
+            "link".into(),
+            "set".into(),
+            "dev".into(),
+            adapter_name.into(),
+            "mtu".into(),
+            TUN_MTU.to_string(),
+            "up".into(),
+        ],
+        vec![
+            "route".into(),
+            "replace".into(),
+            WINTUN_ROUTE_PREFIX.into(),
+            "dev".into(),
+            adapter_name.into(),
+        ],
+    ];
+    for args in &commands {
+        if args.iter().any(|a| a.contains("0.0.0.0/0")) {
+            cleanup_routes_best_effort();
+            return Err(WintunError::Route(
+                "refusing to install 0.0.0.0/0 default route in split-tunnel mode".into(),
+            ));
+        }
+        if let Err(err) = run_netsh(args) {
+            cleanup_routes_best_effort();
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn cleanup_routes_best_effort() {
     for args in netsh_cleanup_commands(WINTUN_ADAPTER_NAME) {
         let _ = run_netsh(&args);
     }
 }
 
+#[cfg(not(windows))]
+fn cleanup_routes_best_effort() {
+    let _ = run_netsh(&[
+        "route".into(),
+        "del".into(),
+        WINTUN_ROUTE_PREFIX.into(),
+        "dev".into(),
+        WINTUN_TUNNEL_TYPE.into(),
+    ]);
+    let _ = run_netsh(&[
+        "link".into(),
+        "set".into(),
+        "dev".into(),
+        WINTUN_TUNNEL_TYPE.into(),
+        "down".into(),
+    ]);
+}
+
+#[cfg(windows)]
 fn system32_netsh() -> PathBuf {
     let root = std::env::var_os("SystemRoot")
         .or_else(|| std::env::var_os("WINDIR"))
@@ -409,14 +479,17 @@ fn run_netsh(args: &[String]) -> Result<()> {
 }
 
 fn run_netsh_capture(args: &[String]) -> Result<String> {
-    let mut child = Command::new(system32_netsh())
-        .args(args)
+    #[cfg(windows)]
+    let mut cmd = Command::new(system32_netsh());
+    #[cfg(not(windows))]
+    let mut cmd = Command::new("ip");
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(WintunError::Io)?;
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn().map_err(WintunError::Io)?;
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();

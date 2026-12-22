@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::{AppEntry, AppFamily, AppManagerError, Result};
 
+#[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
 /// Concrete command, arguments, and environment prepared for launching an app via the local bridge.
@@ -248,6 +250,7 @@ pub fn launch_with_options(
 ) -> Result<LaunchOutcome> {
     let spec = build_launch_spec(app, bridge_port, extra_args)?;
 
+    #[cfg(windows)]
     if !wait_for_exit && app.is_cli {
         let exe = app.exe_path.as_ref().ok_or_else(|| {
             AppManagerError::InvalidInput(format!("app `{}` has no executable path", app.id))

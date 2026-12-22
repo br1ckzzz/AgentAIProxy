@@ -215,7 +215,13 @@ pub async fn pick_file(
     filter_kind: Option<String>,
     initial_path: Option<String>,
 ) -> CmdResult<Option<String>> {
+    #[cfg(windows)]
     let owner_hwnd = window.hwnd().ok().map(|h| h.0 as isize);
+    #[cfg(not(windows))]
+    let owner_hwnd: Option<isize> = {
+        let _ = &window;
+        None
+    };
     AppCoordinator::pick_file_cmd(filter_kind, initial_path, owner_hwnd)
         .await
         .map_err(map_err)

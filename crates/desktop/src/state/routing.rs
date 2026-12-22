@@ -1263,30 +1263,34 @@ impl AppCoordinator {
         }
 
         if enabled {
-            let elevated_wintun = self.paths.elevated_bin_dir().join("wintun.dll");
-            let expected_sha = pinned_artifacts()
-                .iter()
-                .find(|a| a.kind == SidecarKind::Wintun)
-                .map(|a| a.sha256);
-            let staged_valid = if let Some(sha) = expected_sha {
-                let check_path = elevated_wintun.clone();
-                tokio::task::spawn_blocking(move || {
-                    check_path.is_file() && verify_file_sha256(&check_path, sha).unwrap_or(false)
-                })
-                .await
-                .unwrap_or(false)
-            } else {
-                false
-            };
-            if !staged_valid {
-                let local_wintun = self.ensure_sidecar_ready(SidecarKind::Wintun).await?;
-                let stage_resp = self
-                    .send_elevated(HelperRequest::StageBinary {
-                        kind: SidecarKind::Wintun,
-                        source_path: local_wintun,
+            #[cfg(windows)]
+            {
+                let elevated_wintun = self.paths.elevated_bin_dir().join("wintun.dll");
+                let expected_sha = pinned_artifacts()
+                    .iter()
+                    .find(|a| a.kind == SidecarKind::Wintun)
+                    .map(|a| a.sha256);
+                let staged_valid = if let Some(sha) = expected_sha {
+                    let check_path = elevated_wintun.clone();
+                    tokio::task::spawn_blocking(move || {
+                        check_path.is_file()
+                            && verify_file_sha256(&check_path, sha).unwrap_or(false)
                     })
-                    .await?;
-                ensure_helper_ok(stage_resp)?;
+                    .await
+                    .unwrap_or(false)
+                } else {
+                    false
+                };
+                if !staged_valid {
+                    let local_wintun = self.ensure_sidecar_ready(SidecarKind::Wintun).await?;
+                    let stage_resp = self
+                        .send_elevated(HelperRequest::StageBinary {
+                            kind: SidecarKind::Wintun,
+                            source_path: local_wintun,
+                        })
+                        .await?;
+                    ensure_helper_ok(stage_resp)?;
+                }
             }
 
             let cfg = self.snapshot_config();

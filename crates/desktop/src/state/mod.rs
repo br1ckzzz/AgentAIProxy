@@ -67,6 +67,7 @@ const ELEVATED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const GITHUB_PAT_SECRET_KEY: &str = "github:pat";
 const ANTIGRAVITY_OAUTH_CLIENT_ID_KEY: &str = "antigravity:oauth:client_id";
 const ANTIGRAVITY_OAUTH_CLIENT_SECRET_KEY: &str = "antigravity:oauth:client_secret";
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Adapter connecting `DomainDnsRouter` to `LocalProxyBridge`'s `AsyncDomainLookup` trait.

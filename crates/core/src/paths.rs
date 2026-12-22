@@ -16,7 +16,8 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    /// Resolves standard Windows directories from environment variables.
+    /// Resolves standard platform directories from environment variables.
+    #[cfg(windows)]
     pub fn resolve() -> Result<Self> {
         let appdata = env_path("APPDATA")?;
         let local_appdata = env_path("LOCALAPPDATA")?;
@@ -29,6 +30,27 @@ impl AppPaths {
         Ok(Self::from_roots(
             appdata.join(APP_DIR_NAME),
             local_appdata.join(APP_DIR_NAME),
+            program_data.join(APP_DIR_NAME),
+        ))
+    }
+
+    /// Resolves XDG Base Directory paths on Linux/Unix.
+    #[cfg(not(windows))]
+    pub fn resolve() -> Result<Self> {
+        let home = env_path("HOME").unwrap_or_else(|_| PathBuf::from("/tmp"));
+        let config_root = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        let data_root = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local").join("share"));
+        let program_data = PathBuf::from("/var/lib");
+
+        Ok(Self::from_roots(
+            config_root.join(APP_DIR_NAME),
+            data_root.join(APP_DIR_NAME),
             program_data.join(APP_DIR_NAME),
         ))
     }

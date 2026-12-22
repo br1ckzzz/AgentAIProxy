@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(windows)]
 use std::ffi::OsString;
+#[cfg(windows)]
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -8,15 +10,19 @@ use agent_ai_proxy_core::{AntigravityModelQuota, AntigravityQuotaGroup, Antigrav
 use base64::Engine as _;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_NOT_FOUND, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Security::Credentials::{
     CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW, CredWriteW,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
     TerminateProcess,
@@ -25,8 +31,11 @@ use windows_sys::Win32::System::Threading::{
 use crate::{AppEntry, AppManagerError, Result, launch_via_proxy};
 
 const CLASSIC_CRED_TARGET: &str = "gemini:antigravity";
+#[cfg(windows)]
 const CLASSIC_UNIFIED_CRED_TARGET: &str = "gemini:antigravity-unified";
+#[cfg(windows)]
 const CLASSIC_CRED_USER: &str = "antigravity";
+#[cfg(windows)]
 const CLASSIC_UNIFIED_CRED_USER: &str = "antigravity-unified";
 const ANTIGRAVITY_API_USER_AGENT: &str = "antigravity/2.41.1 windows/amd64";
 const DEFAULT_QUOTA_BASES: &[&str] = &[
@@ -251,6 +260,7 @@ pub struct IdeOAuthProto {
     pub expiry_unix_secs: Option<i64>,
 }
 
+#[cfg(windows)]
 fn to_wide_null(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s)
         .encode_wide()
@@ -258,6 +268,7 @@ fn to_wide_null(s: &str) -> Vec<u16> {
         .collect()
 }
 
+#[cfg(windows)]
 #[allow(unsafe_code)]
 fn read_classic_credential_target(target: &str) -> Result<Option<ClassicCredentialPayload>> {
     let target_w = to_wide_null(target);
@@ -306,6 +317,8 @@ fn read_classic_credential_target(target: &str) -> Result<Option<ClassicCredenti
 
 /// Reads the live Windows Generic Credential used by Antigravity Classic,
 /// preferring `gemini:antigravity-unified` (Antigravity 2.41+) and falling back to `gemini:antigravity`.
+/// Reads the Classic Antigravity credential from Windows Credential Manager.
+#[cfg(windows)]
 pub fn read_classic_credential() -> Result<Option<ClassicCredentialPayload>> {
     if let Ok(Some(unified)) = read_classic_credential_target(CLASSIC_UNIFIED_CRED_TARGET) {
         return Ok(Some(unified));
@@ -323,6 +336,7 @@ fn read_all_classic_credentials() -> Vec<ClassicCredentialPayload> {
     out
 }
 
+#[cfg(windows)]
 #[allow(unsafe_code)]
 fn write_classic_credential_target(
     target: &str,
@@ -394,6 +408,7 @@ fn write_classic_credential_target(
 
 /// Writes both `gemini:antigravity-unified` (Antigravity 2.41+) and legacy `gemini:antigravity`
 /// Windows Generic Credentials and verifies readback for both.
+#[cfg(windows)]
 pub fn write_classic_credential(payload: &ClassicCredentialPayload) -> Result<()> {
     let unified = payload.as_unified();
     write_classic_credential_target(
@@ -405,6 +420,18 @@ pub fn write_classic_credential(payload: &ClassicCredentialPayload) -> Result<()
     Ok(())
 }
 
+#[cfg(not(windows))]
+pub fn read_classic_credential() -> Result<Option<ClassicCredentialPayload>> {
+    Ok(None)
+}
+
+#[cfg(not(windows))]
+pub fn write_classic_credential(_payload: &ClassicCredentialPayload) -> Result<()> {
+    Err(AppManagerError::InvalidInput(format!(
+        "Windows Credential Manager ({CLASSIC_CRED_TARGET}) is not available on Linux; use IDE account switching instead"
+    )))
+}
+
 #[derive(Debug, Clone)]
 struct SnapProc {
     pid: u32,
@@ -413,6 +440,7 @@ struct SnapProc {
     full_path_lower: Option<String>,
 }
 
+#[cfg(windows)]
 #[allow(unsafe_code)]
 fn query_process_full_path_lower(pid: u32) -> Option<String> {
     if pid == 0 {
@@ -436,6 +464,7 @@ fn query_process_full_path_lower(pid: u32) -> Option<String> {
     Some(os.to_string_lossy().to_ascii_lowercase())
 }
 
+#[cfg(windows)]
 #[allow(unsafe_code)]
 fn snapshot_processes() -> Vec<SnapProc> {
     let mut out = Vec::new();
@@ -481,6 +510,51 @@ fn snapshot_processes() -> Vec<SnapProc> {
     out
 }
 
+#[cfg(not(windows))]
+fn snapshot_processes() -> Vec<SnapProc> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(pid_str) = fname.to_str() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+        let ppid = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let exe_path = std::fs::read_link(entry.path().join("exe")).ok();
+        let exe_name_lower = exe_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .or_else(|| {
+                std::fs::read_to_string(entry.path().join("comm"))
+                    .ok()
+                    .map(|c| c.trim().to_ascii_lowercase())
+            })
+            .unwrap_or_default();
+        if exe_name_lower.is_empty() {
+            continue;
+        }
+        let full_path_lower = exe_path.map(|p| p.to_string_lossy().to_ascii_lowercase());
+        out.push(SnapProc {
+            pid,
+            ppid,
+            exe_name_lower,
+            full_path_lower,
+        });
+    }
+    out
+}
+
 /// Inspects running Antigravity Classic, IDE, and Classic-owned `language_server` processes.
 pub fn list_antigravity_process_status() -> AntigravityProcessStatus {
     let procs = snapshot_processes();
@@ -492,11 +566,14 @@ pub fn list_antigravity_process_status() -> AntigravityProcessStatus {
     for proc in &procs {
         let path = proc.full_path_lower.as_deref().unwrap_or("");
         let is_ide = proc.exe_name_lower == "antigravity ide.exe"
-            || (proc.exe_name_lower == "antigravity.exe"
-                && (path.contains("\\antigravity ide\\") || path.contains("/antigravity ide/")));
+            || proc.exe_name_lower == "antigravity-ide"
+            || ((proc.exe_name_lower == "antigravity.exe" || proc.exe_name_lower == "antigravity")
+                && (path.contains("\\antigravity ide\\")
+                    || path.contains("/antigravity ide/")
+                    || path.contains("/antigravity-ide/")));
         if is_ide {
             ide_set.insert(proc.pid);
-        } else if proc.exe_name_lower == "antigravity.exe" {
+        } else if proc.exe_name_lower == "antigravity.exe" || proc.exe_name_lower == "antigravity" {
             classic_set.insert(proc.pid);
         }
     }
@@ -539,6 +616,7 @@ pub fn list_antigravity_process_status() -> AntigravityProcessStatus {
     }
 }
 
+#[cfg(windows)]
 #[allow(unsafe_code)]
 fn terminate_pid(pid: u32) -> bool {
     if pid == 0 {
@@ -554,6 +632,21 @@ fn terminate_pid(pid: u32) -> bool {
     // SAFETY: Handle closed unconditionally.
     unsafe { CloseHandle(handle) };
     ok
+}
+
+#[cfg(not(windows))]
+#[allow(unsafe_code)]
+fn terminate_pid(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if let Ok(raw) = i32::try_from(pid)
+            && raw > 0
+        {
+            // SAFETY: Sending SIGTERM to the target Antigravity process PID during account switch.
+            return unsafe { libc::kill(raw, libc::SIGTERM) } == 0;
+        }
+    }
+    false
 }
 
 fn wait_until_pids_gone(target_pids: &[u32], timeout: Duration) -> bool {
@@ -668,10 +761,22 @@ pub fn hot_switch_classic(
 
 /// Candidate paths to Antigravity VS Code `state.vscdb` (both Antigravity IDE and Antigravity).
 pub fn default_ide_state_db_paths() -> Vec<PathBuf> {
-    let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) else {
+    #[cfg(windows)]
+    let base_opt = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base_opt = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        });
+    let Some(base) = base_opt else {
         return Vec::new();
     };
-    let base = PathBuf::from(appdata);
     ["Antigravity IDE", "Antigravity"]
         .into_iter()
         .map(|dir| {
@@ -697,10 +802,18 @@ pub fn default_ide_state_db_path() -> Option<PathBuf> {
 /// Reads the live signed-in account email (`agy.onboarding.lastLoginUsername`) from
 /// `%APPDATA%\Antigravity\app_storage.json` if present and containing a non-empty email.
 pub fn read_live_antigravity_login_email() -> Option<String> {
-    let appdata = std::env::var_os("APPDATA").filter(|v| !v.is_empty())?;
-    let path = PathBuf::from(appdata)
-        .join("Antigravity")
-        .join("app_storage.json");
+    #[cfg(windows)]
+    let base = PathBuf::from(std::env::var_os("APPDATA").filter(|v| !v.is_empty())?);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })?;
+    let path = base.join("Antigravity").join("app_storage.json");
     let raw = std::fs::read_to_string(path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
     val.get("agy.onboarding.lastLoginUsername")
@@ -712,27 +825,44 @@ pub fn read_live_antigravity_login_email() -> Option<String> {
 
 /// Default path to `~/.antigravity-agent/cloud_accounts.db` used by newer AntigravityManager versions.
 pub fn default_cloud_accounts_db_path() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .map(|v| {
-            PathBuf::from(v)
-                .join(".antigravity-agent")
-                .join("cloud_accounts.db")
-        })
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty())?;
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join(".antigravity-agent")
+            .join("cloud_accounts.db"),
+    )
 }
 
-/// Default path to `%APPDATA%\AntigravityManager\profiles`.
+/// Default path to `%APPDATA%\AntigravityManager\profiles` (or XDG config on Linux).
 pub fn default_manager_profiles_dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA")
+    #[cfg(windows)]
+    let base = PathBuf::from(std::env::var_os("APPDATA").filter(|v| !v.is_empty())?);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
-        .map(|v| PathBuf::from(v).join("AntigravityManager").join("profiles"))
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })?;
+    Some(base.join("AntigravityManager").join("profiles"))
 }
 
 /// Default path to `~/.antigravity_tools/accounts` for one-click migration/import.
 pub fn default_antigravity_tools_accounts_dir() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .map(|v| PathBuf::from(v).join(".antigravity_tools").join("accounts"))
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty())?;
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join(".antigravity_tools")
+            .join("accounts"),
+    )
 }
 
 fn push_varint(out: &mut Vec<u8>, mut val: u64) {

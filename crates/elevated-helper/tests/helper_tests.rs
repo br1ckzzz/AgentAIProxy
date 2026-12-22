@@ -1,16 +1,25 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::process::{Command, Stdio};
+#[cfg(windows)]
 use std::sync::Arc;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
 use std::time::Duration;
 
 use agent_ai_proxy_core::{DpiStrategy, RoutingConfig, SidecarKind};
-use agent_ai_proxy_elevated_helper::{
-    ElevatedClient, HelperRequest, HelperResponse, pipe_acl, pipe_name, rpc::serve_acl_pipe_loop,
-    spawn_parent_watchdog, staging, winws::WinwsManager,
-};
+#[cfg(windows)]
+use agent_ai_proxy_elevated_helper::rpc::serve_acl_pipe_loop;
+#[cfg(windows)]
+use agent_ai_proxy_elevated_helper::winws::WinwsManager;
+#[cfg(windows)]
+use agent_ai_proxy_elevated_helper::{ElevatedClient, pipe_acl, pipe_name, spawn_parent_watchdog};
+use agent_ai_proxy_elevated_helper::{HelperRequest, HelperResponse, staging};
+#[cfg(windows)]
 use tokio::sync::{Notify, watch};
+#[cfg(windows)]
 use tokio::time::timeout;
 
 #[test]
@@ -24,6 +33,7 @@ fn staging_rejects_unpinned_or_tampered_elevated_binary() {
     assert!(!dest_dir.join("wintun.dll").exists());
 }
 
+#[cfg(windows)]
 #[test]
 fn staging_rejects_unprivileged_xray_and_missing_files() {
     let tmp = tempfile::tempdir().unwrap();
@@ -45,6 +55,7 @@ fn staging_rejects_unprivileged_xray_and_missing_files() {
     assert!(err3.to_string().contains("not found"));
 }
 
+#[cfg(windows)]
 #[tokio::test]
 async fn parent_watchdog_triggers_full_teardown_callback_when_parent_exits() {
     let mut child = Command::new("ping.exe")
@@ -146,6 +157,7 @@ fn rpc_request_response_roundtrips_json_lines() {
     assert_eq!(resp, resp_back);
 }
 
+#[cfg(windows)]
 #[test]
 fn pipe_acl_sddl_contains_system_admins_and_caller_sid_only() {
     let sid = pipe_acl::current_user_sid_string().expect("resolve current user SID");
@@ -157,6 +169,7 @@ fn pipe_acl_sddl_contains_system_admins_and_caller_sid_only() {
     assert!(pipe_acl::build_pipe_sddl("S-1-").is_err());
 }
 
+#[cfg(windows)]
 #[test]
 fn winws_rejects_invalid_preset_and_unpinned_binaries() {
     let tmp = tempfile::tempdir().unwrap();
@@ -181,6 +194,7 @@ fn winws_rejects_invalid_preset_and_unpinned_binaries() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn system32_executables_resolve_to_explicit_system32_paths() {
     let icacls = staging::system32_exe("icacls.exe").expect("resolve icacls.exe");
@@ -204,6 +218,7 @@ fn system32_executables_resolve_to_explicit_system32_paths() {
     assert!(staging::system32_exe(r"..\evil.exe").is_err());
 }
 
+#[cfg(windows)]
 #[tokio::test]
 async fn acl_named_pipe_roundtrips_ping_and_shutdown_via_elevated_client() {
     let test_pid = std::process::id().wrapping_add(900_000);

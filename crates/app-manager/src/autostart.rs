@@ -29,15 +29,57 @@ pub fn build_autostart_command(exe_path: &Path, minimized: bool) -> Result<Strin
     }
 }
 
-/// Enables or disables `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AgentAIProxy`
-/// using native Win32 Registry APIs (without UAC).
+/// Enables or disables user autostart (Windows `HKCU\...\Run` or Linux `~/.config/autostart`).
+#[cfg(windows)]
 pub fn set_windows_autostart(enabled: bool, exe_path: &Path, minimized: bool) -> Result<bool> {
     set_windows_autostart_at(RUN_SUBKEY, RUN_VALUE_NAME, enabled, exe_path, minimized)
 }
 
-/// Checks whether `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AgentAIProxy` is registered.
+#[cfg(not(windows))]
+pub fn set_windows_autostart(enabled: bool, exe_path: &Path, minimized: bool) -> Result<bool> {
+    let dir = linux_autostart_dir()?;
+    let desktop_path = dir.join("agentaiproxy.desktop");
+    if enabled {
+        let exec = build_autostart_command(exe_path, minimized)?;
+        std::fs::create_dir_all(&dir)?;
+        let content = format!(
+            "[Desktop Entry]\nType=Application\nName=AgentAIProxy\nExec={exec}\nX-GNOME-Autostart-enabled=true\nTerminal=false\n"
+        );
+        std::fs::write(&desktop_path, content)?;
+        Ok(true)
+    } else {
+        if desktop_path.exists() {
+            let _ = std::fs::remove_file(&desktop_path);
+        }
+        Ok(false)
+    }
+}
+
+/// Checks whether user autostart is registered.
+#[cfg(windows)]
 pub fn is_windows_autostart_enabled() -> Result<bool> {
     is_windows_autostart_enabled_at(RUN_SUBKEY, RUN_VALUE_NAME)
+}
+
+#[cfg(not(windows))]
+pub fn is_windows_autostart_enabled() -> Result<bool> {
+    Ok(linux_autostart_dir()
+        .map(|d| d.join("agentaiproxy.desktop").is_file())
+        .unwrap_or(false))
+}
+
+#[cfg(not(windows))]
+fn linux_autostart_dir() -> Result<std::path::PathBuf> {
+    let root = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".config"))
+        })
+        .ok_or_else(|| AppManagerError::InvalidInput("HOME is not set".to_string()))?;
+    Ok(root.join("autostart"))
 }
 
 /// Builds the `RunOnce` command line used to clean up stale system proxy settings after an
@@ -60,14 +102,38 @@ pub fn build_boot_proxy_cleanup_command(exe_path: &Path) -> Result<String> {
 /// Registers a per-user `HKCU\...\RunOnce` guard so stale `AgentAIProxy`-owned PAC or
 /// `HKCU\Environment` proxy settings are automatically cleared on the next Windows login
 /// if the system lost power or crashed before graceful shutdown ran.
+#[cfg(windows)]
 pub fn set_boot_proxy_cleanup_guard(exe_path: &Path) -> Result<()> {
     set_boot_proxy_cleanup_guard_at(RUN_ONCE_SUBKEY, BOOT_CLEANUP_VALUE_NAME, exe_path)
 }
 
-/// Removes the per-user `HKCU\...\RunOnce` crash-recovery guard once system proxy settings
-/// have been cleanly disabled.
+#[cfg(not(windows))]
+pub fn set_boot_proxy_cleanup_guard(exe_path: &Path) -> Result<()> {
+    let dir = linux_autostart_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    let exec = build_boot_proxy_cleanup_command(exe_path)?;
+    let content = format!(
+        "[Desktop Entry]\nType=Application\nName=AgentAIProxy Boot Cleanup\nExec={exec}\nNoDisplay=true\nTerminal=false\n"
+    );
+    std::fs::write(dir.join("agentaiproxy-boot-cleanup.desktop"), content)?;
+    Ok(())
+}
+
+/// Removes the per-user crash-recovery guard once system proxy settings have been cleanly disabled.
+#[cfg(windows)]
 pub fn clear_boot_proxy_cleanup_guard() -> Result<()> {
     clear_boot_proxy_cleanup_guard_at(RUN_ONCE_SUBKEY, BOOT_CLEANUP_VALUE_NAME)
+}
+
+#[cfg(not(windows))]
+pub fn clear_boot_proxy_cleanup_guard() -> Result<()> {
+    if let Ok(dir) = linux_autostart_dir() {
+        let path = dir.join("agentaiproxy-boot-cleanup.desktop");
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    Ok(())
 }
 
 #[doc(hidden)]
@@ -108,7 +174,7 @@ pub fn is_windows_autostart_enabled_at(subkey: &str, value_name: &str) -> Result
     Ok(reg_read_sz(subkey, value_name)?.is_some_and(|val| !val.trim().is_empty()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use std::ffi::OsStr;

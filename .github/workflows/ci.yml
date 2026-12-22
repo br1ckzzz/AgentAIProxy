@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: ["main", "feature/**"]
+    branches: ["main", "linux", "feature/**"]
   pull_request:
-    branches: ["main"]
+    branches: ["main", "linux"]
 
 permissions:
   contents: read
@@ -62,3 +62,61 @@ jobs:
         run: |
           powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1 -SkipUiBuild
           & .\target\release\AgentAIProxy.exe --recover --dry-run
+
+  verify-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config libssl-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev unzip zip
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies & build frontend
+        working-directory: ui
+        run: |
+          npm ci
+          npm run typecheck
+          npm test -- --run
+          npm run build
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (Linux)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests (Linux)
+        run: cargo test --workspace
+
+      - name: Package Linux archive & run offline CLI smoke check
+        run: |
+          bash scripts/package-linux.sh --skip-ui-build --skip-sidecars
+          ./target/release/AgentAIProxy --recover --dry-run
+
+      - name: Verify Xray-linux-64 binary hash
+        run: |
+          TMP="$(mktemp -d)"
+          curl -fsSL "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip" -o "$TMP/xray.zip"
+          echo "ARCHIVE_SHA256=$(sha256sum "$TMP/xray.zip" | awk '{print $1}')"
+          unzip -q -j "$TMP/xray.zip" xray -d "$TMP"
+          echo "XRAY_BIN_SHA256=$(sha256sum "$TMP/xray" | awk '{print $1}')"
+          rm -rf "$TMP"

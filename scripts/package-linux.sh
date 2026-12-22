@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SKIP_UI_BUILD=0
+SKIP_SIDECARS=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --skip-ui-build) SKIP_UI_BUILD=1 ;;
+    --skip-sidecars) SKIP_SIDECARS=1 ;;
+    *)
+      echo "Unknown flag: $arg" >&2
+      echo "Usage: $0 [--skip-ui-build] [--skip-sidecars]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+VERSION="$(node -p "require('./crates/desktop/tauri.conf.json').version")"
+PKG_NAME="AgentAIProxy-v${VERSION}-linux-x64"
+EXT_NAME="AgentAIProxy-v${VERSION}-browser-extension.zip"
+STAGE_ROOT="${ROOT_DIR}/target/package-linux"
+STAGE_DIR="${STAGE_ROOT}/${PKG_NAME}"
+DIST_DIR="${ROOT_DIR}/dist"
+
+echo "==> Packaging ${PKG_NAME}"
+
+if [[ "$SKIP_UI_BUILD" -eq 0 ]]; then
+  echo "==> Building UI"
+  (cd ui && npm ci && npm run build)
+fi
+
+echo "==> Building Rust release workspace"
+cargo build --release --workspace
+
+rm -rf "$STAGE_ROOT"
+mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/icons" "$STAGE_DIR/browser-extension" "$DIST_DIR"
+
+cp target/release/AgentAIProxy "$STAGE_DIR/AgentAIProxy"
+cp target/release/agent-ai-elevated-helper "$STAGE_DIR/agent-ai-elevated-helper"
+cp target/release/agent-ai-shim "$STAGE_DIR/agent-ai-shim"
+chmod 755 "$STAGE_DIR/AgentAIProxy" "$STAGE_DIR/agent-ai-elevated-helper" "$STAGE_DIR/agent-ai-shim"
+
+cp crates/desktop/icons/icon.png "$STAGE_DIR/icons/icon.png"
+cp -r browser-extension/* "$STAGE_DIR/browser-extension/"
+
+if [[ "$SKIP_SIDECARS" -eq 0 ]]; then
+  echo "==> Downloading and verifying pinned Linux x64 sidecars"
+  TMP_DL="$(mktemp -d)"
+  trap 'rm -rf "$TMP_DL"' EXIT
+
+  XRAY_URL="https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip"
+  XRAY_ARCHIVE_SHA256="b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
+  curl -fsSL "$XRAY_URL" -o "$TMP_DL/xray.zip"
+  ACTUAL_XRAY_ARCHIVE="$(sha256sum "$TMP_DL/xray.zip" | awk '{print $1}')"
+  if [[ "$ACTUAL_XRAY_ARCHIVE" != "$XRAY_ARCHIVE_SHA256" ]]; then
+    echo "Xray archive SHA-256 mismatch: expected $XRAY_ARCHIVE_SHA256 got $ACTUAL_XRAY_ARCHIVE" >&2
+    exit 1
+  fi
+  unzip -q -j "$TMP_DL/xray.zip" xray -d "$STAGE_DIR/bin"
+  chmod 755 "$STAGE_DIR/bin/xray"
+  echo "XRAY_BIN_SHA256=$(sha256sum "$STAGE_DIR/bin/xray" | awk '{print $1}')"
+
+  WP_URL="https://github.com/bropines/awg-wireproxy/releases/download/v2.1.0/awg-wireproxy_2.1.0_linux_amd64.tar.gz"
+  WP_ARCHIVE_SHA256="aa05dbc67198b56417334e4aa8bfca73cd23ba946eb70e1c7205b2319d618311"
+  WP_BIN_SHA256="619f3e7b4aa6e9f6af38a826f30578d0e2eca9f932e93f518220884e9b7e10a6"
+  curl -fsSL "$WP_URL" -o "$TMP_DL/wp.tar.gz"
+  ACTUAL_WP_ARCHIVE="$(sha256sum "$TMP_DL/wp.tar.gz" | awk '{print $1}')"
+  if [[ "$ACTUAL_WP_ARCHIVE" != "$WP_ARCHIVE_SHA256" ]]; then
+    echo "wireproxy archive SHA-256 mismatch: expected $WP_ARCHIVE_SHA256 got $ACTUAL_WP_ARCHIVE" >&2
+    exit 1
+  fi
+  tar -xzf "$TMP_DL/wp.tar.gz" -C "$TMP_DL" wireproxy
+  ACTUAL_WP_BIN="$(sha256sum "$TMP_DL/wireproxy" | awk '{print $1}')"
+  if [[ "$ACTUAL_WP_BIN" != "$WP_BIN_SHA256" ]]; then
+    echo "wireproxy binary SHA-256 mismatch: expected $WP_BIN_SHA256 got $ACTUAL_WP_BIN" >&2
+    exit 1
+  fi
+  mv "$TMP_DL/wireproxy" "$STAGE_DIR/bin/wireproxy"
+  chmod 755 "$STAGE_DIR/bin/wireproxy"
+fi
+
+cat > "$STAGE_DIR/install.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps"
+APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+mkdir -p "$ICON_DIR" "$APPS_DIR"
+cp "$APP_DIR/icons/icon.png" "$ICON_DIR/agentaiproxy.png"
+cat > "$APPS_DIR/agentaiproxy.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=AgentAIProxy
+Comment=Local AI proxy and split-tunnel manager
+Exec="$APP_DIR/AgentAIProxy"
+Icon=$ICON_DIR/agentaiproxy.png
+Terminal=false
+Categories=Network;Utility;
+DESK
+echo "Installed desktop entry at $APPS_DIR/agentaiproxy.desktop"
+echo "Run directly: $APP_DIR/AgentAIProxy"
+EOF
+chmod 755 "$STAGE_DIR/install.sh"
+
+cat > "$STAGE_DIR/README-LINUX.txt" <<EOF
+AgentAIProxy v${VERSION} (Linux x86_64 test build)
+
+System dependencies (Debian / Ubuntu):
+  sudo apt update
+  sudo apt install -y libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 librsvg2-2 zenity
+
+Optional dependencies:
+  - polkit (pkexec) for Split-TUN (/dev/net/tun) and Split-DNS (systemd-resolved / resolvectl)
+  - iproute2 (ip) for Split-TUN interface routing
+
+Quick start:
+  1. Optional: ./install.sh (adds menu entry and icon)
+  2. Run:      ./AgentAIProxy
+  3. Recovery: ./AgentAIProxy --recover --dry-run
+EOF
+
+echo "==> Creating archive ${DIST_DIR}/${PKG_NAME}.tar.gz"
+tar -czf "${DIST_DIR}/${PKG_NAME}.tar.gz" -C "$STAGE_ROOT" "$PKG_NAME"
+
+echo "==> Packaging browser extension zip ${DIST_DIR}/${EXT_NAME}"
+rm -f "${DIST_DIR}/${EXT_NAME}"
+(cd browser-extension && zip -q -r "${DIST_DIR}/${EXT_NAME}" .)
+
+echo "==> Writing SHA256SUMS.txt"
+(cd "$DIST_DIR" && sha256sum "${PKG_NAME}.tar.gz" "${EXT_NAME}" > SHA256SUMS.txt)
+cat "${DIST_DIR}/SHA256SUMS.txt"

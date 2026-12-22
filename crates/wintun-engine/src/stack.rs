@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(windows)]
 use std::os::windows::io::AsSocket;
 use std::path::Path;
 use std::sync::Arc;
@@ -23,6 +24,9 @@ use tokio::net::{TcpSocket as TokioTcpSocket, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
+#[cfg(not(windows))]
+use crate::pid::resolve_tcp_v4_owner_exe;
+#[cfg(windows)]
 use crate::pid::{bind_ipv4_socket_to_physical_nic, resolve_tcp_v4_owner_exe};
 
 /// Shared MTU for the Wintun virtual adapter and `smoltcp` IP interface.
@@ -814,8 +818,11 @@ async fn run_direct_bypass_relay(
 ) -> std::result::Result<(), String> {
     let real_ip = resolve_real_ipv4(domain).await?;
     let sock = TokioTcpSocket::new_v4().map_err(|e| format!("TcpSocket::new_v4 failed: {e}"))?;
+    #[cfg(windows)]
     bind_ipv4_socket_to_physical_nic(sock.as_socket(), real_ip, tun_if_index)
         .map_err(|e| format!("physical NIC socket bind failed: {e}"))?;
+    #[cfg(not(windows))]
+    let _ = tun_if_index;
 
     let stream = timeout(
         CONNECT_TIMEOUT,

@@ -423,12 +423,79 @@ pub fn derive_release_asset_name(
 }
 
 pub(super) fn extract_sidecar_binary_from_zip(
-    zip_path: &Path,
+    archive_path: &Path,
     kind: SidecarKind,
     target_file_name: &str,
     dest_path: &Path,
 ) -> Result<()> {
-    let file = std::fs::File::open(zip_path)?;
+    let is_tar_gz = archive_path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(".tar.gz")
+        || {
+            let mut magic = [0u8; 2];
+            std::fs::File::open(archive_path)
+                .and_then(|mut f| f.read_exact(&mut magic))
+                .is_ok()
+                && magic == [0x1f, 0x8b]
+        };
+
+    if is_tar_gz {
+        let file = std::fs::File::open(archive_path)?;
+        let decoder = flate2::read::GzDecoder::new(file);
+        let mut archive = tar::Archive::new(decoder);
+        let entries = archive
+            .entries()
+            .map_err(|e| DesktopError::Archive(format!("failed to read tar.gz entries: {e}")))?;
+        for entry_res in entries.take(MAX_ZIP_ENTRIES) {
+            let mut entry = entry_res
+                .map_err(|e| DesktopError::Archive(format!("failed to read tar entry: {e}")))?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let Ok(path) = entry.path() else {
+                continue;
+            };
+            let matched = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target_file_name));
+            if matched {
+                let mut out = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(dest_path)?;
+                let mut total = 0u64;
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = entry.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    total = total.saturating_add(n as u64);
+                    if total > MAX_SIDECAR_ARCHIVE_BYTES as u64 {
+                        return Err(DesktopError::Archive(
+                            "extracted sidecar exceeded size limit".to_string(),
+                        ));
+                    }
+                    out.write_all(&buf[..n])?;
+                }
+                out.sync_all()?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o755));
+                }
+                return Ok(());
+            }
+        }
+        return Err(DesktopError::Archive(format!(
+            "binary `{target_file_name}` not found in tar.gz archive"
+        )));
+    }
+
+    let file = std::fs::File::open(archive_path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| DesktopError::Archive(format!("failed to open zip archive: {e}")))?;
 
@@ -475,6 +542,11 @@ pub(super) fn extract_sidecar_binary_from_zip(
                 out.write_all(&buf[..n])?;
             }
             out.sync_all()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o755));
+            }
             return Ok(());
         }
     }

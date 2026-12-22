@@ -1,4 +1,5 @@
 use std::fs::OpenOptions;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -263,8 +264,9 @@ impl AppCoordinator {
             .arg(current_pid.to_string())
             .stdin(Stdio::null())
             .stdout(stdout_cfg)
-            .stderr(stderr_cfg)
-            .creation_flags(CREATE_NO_WINDOW);
+            .stderr(stderr_cfg);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.spawn()?;
 
         self.logger.push(
