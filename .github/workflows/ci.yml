@@ -108,7 +108,17 @@ jobs:
           RC=$?
           cat /tmp/clippy.log
           if [ "$RC" -ne 0 ]; then
-            grep -E '(error|warning):' /tmp/clippy.log | head -n 30 | sed 's/^/::error::/'
+            python3 - <<'PY'
+          import pathlib, re
+          text = pathlib.Path("/tmp/clippy.log").read_text(errors="replace")
+          lines = [l for l in text.splitlines() if re.search(r"(error(\[|:)|warning:|could not compile)", l)]
+          if not lines:
+              lines = text.splitlines()[-30:]
+          for i in range(0, min(len(lines), 60), 10):
+              chunk = "\n".join(lines[i:i+10])
+              esc = chunk.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error title=clippy-{i//10+1}::{esc}")
+          PY
             exit "$RC"
           fi
 
@@ -119,7 +129,17 @@ jobs:
           RC=$?
           cat /tmp/test.log
           if [ "$RC" -ne 0 ]; then
-            grep -E '(error(\[|:)|FAILED)' /tmp/test.log | head -n 30 | sed 's/^/::error::/'
+            python3 - <<'PY'
+          import pathlib, re
+          text = pathlib.Path("/tmp/test.log").read_text(errors="replace")
+          lines = [l for l in text.splitlines() if re.search(r"(error(\[|:)|FAILED|panicked at|test result:)", l)]
+          if not lines:
+              lines = text.splitlines()[-30:]
+          for i in range(0, min(len(lines), 60), 10):
+              chunk = "\n".join(lines[i:i+10])
+              esc = chunk.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error title=test-{i//10+1}::{esc}")
+          PY
             exit "$RC"
           fi
 
