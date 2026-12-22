@@ -317,13 +317,11 @@ mod imp {
                 return Ok(true);
             }
         }
-        if owned_node_proxy.as_deref() == Some(OWNED_NODE_USE_ENV_PROXY)
-            && reg_read_sz(env_subkey, "NODE_USE_ENV_PROXY")?.as_deref()
-                == Some(OWNED_NODE_USE_ENV_PROXY)
-        {
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(
+            owned_node_proxy.as_deref() == Some(OWNED_NODE_USE_ENV_PROXY)
+                && reg_read_sz(env_subkey, "NODE_USE_ENV_PROXY")?.as_deref()
+                    == Some(OWNED_NODE_USE_ENV_PROXY),
+        )
     }
 
     #[doc(hidden)]
