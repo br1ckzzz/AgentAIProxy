@@ -7,9 +7,10 @@ use agent_ai_proxy_app_manager::{
     windows_pac,
 };
 use agent_ai_proxy_core::{
-    AiService, DpiStrategy, LogLevel, ProfileKind, RoutingConfig, SidecarKind, pinned_artifacts,
-    redact_secrets, verify_file_sha256,
+    AiService, DpiStrategy, LogLevel, ProfileKind, RoutingConfig, SidecarKind, redact_secrets,
 };
+#[cfg(windows)]
+use agent_ai_proxy_core::{pinned_artifacts, verify_file_sha256};
 use agent_ai_proxy_elevated_helper::HelperRequest;
 use agent_ai_proxy_net_engine::amnezia::{ImportedAmneziaPayload, parse_amnezia_or_wireguard};
 use agent_ai_proxy_net_engine::autoroute::{
