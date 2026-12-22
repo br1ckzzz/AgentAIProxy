@@ -50,7 +50,14 @@ impl SecretStore {
                 let parsed: SecretsFile = serde_json::from_str(&raw)?;
                 parsed.entries
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                BTreeMap::new()
+            }
             Err(err) => return Err(CoreError::Io(err)),
         };
 

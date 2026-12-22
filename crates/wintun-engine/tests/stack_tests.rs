@@ -259,10 +259,17 @@ fn resolve_tcp_v4_owner_exe_identifies_live_loopback_socket_process() {
 
     let exe = resolve_tcp_v4_owner_exe(local_v4, client_addr.port(), remote_v4, server_addr.port());
     let exe_name = exe.expect("current test process exe should resolve");
-    assert!(
-        exe_name.to_ascii_lowercase().ends_with(".exe"),
-        "expected .exe basename, got `{exe_name}`"
-    );
+    if cfg!(windows) {
+        assert!(
+            exe_name.to_ascii_lowercase().ends_with(".exe"),
+            "expected .exe basename, got `{exe_name}`"
+        );
+    } else {
+        assert!(
+            !exe_name.is_empty() && exe_name.contains("stack_tests"),
+            "expected stack_tests basename, got `{exe_name}`"
+        );
+    }
 }
 
 struct MockClientDevice {
@@ -774,6 +781,7 @@ fn address_conflict_detection_and_show_addresses_parser_work_in_en_and_ru() {
     ));
 
     let show_args = netsh_show_addresses_command(WINTUN_ADAPTER_NAME);
+    let expected_name_arg = format!("name={WINTUN_ADAPTER_NAME}");
     assert_eq!(
         show_args,
         vec![
@@ -781,7 +789,7 @@ fn address_conflict_detection_and_show_addresses_parser_work_in_en_and_ru() {
             "ipv4",
             "show",
             "addresses",
-            "name=AgentAIProxy TUN"
+            expected_name_arg.as_str()
         ]
     );
 

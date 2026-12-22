@@ -218,12 +218,21 @@ fn kill_on_drop_job_terminates_assigned_child_and_rejects_invalid_pid() {
     assert!(job.assign_pid(0).is_err());
     assert!(job.assign_pid(u32::MAX).is_err());
 
-    let mut child = std::process::Command::new("ping")
-        .args(["-n", "30", "127.0.0.1"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = if cfg!(windows) {
+        std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    } else {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
     job.assign_pid(child.id()).unwrap();
     assert!(
         child.try_wait().unwrap().is_none(),

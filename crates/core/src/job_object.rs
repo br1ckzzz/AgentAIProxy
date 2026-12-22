@@ -151,9 +151,21 @@ mod imp {
             })
         }
 
+        #[allow(unsafe_code)]
         pub fn assign_pid(&self, pid: u32) -> Result<()> {
-            if pid == 0 {
+            let Ok(raw) = i32::try_from(pid) else {
+                return Err(CoreError::InvalidInput(format!("invalid pid {pid}")));
+            };
+            if raw <= 0 {
                 return Err(CoreError::InvalidInput("pid must be non-zero".to_string()));
+            }
+            #[cfg(unix)]
+            {
+                // SAFETY: Signal 0 only checks whether process `raw` exists without sending a signal.
+                let rc = unsafe { libc::kill(raw, 0) };
+                if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    return Err(CoreError::InvalidInput(format!("pid {pid} does not exist")));
+                }
             }
             let mut guard = self
                 .pids
