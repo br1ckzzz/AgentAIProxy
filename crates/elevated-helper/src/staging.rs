@@ -280,8 +280,7 @@ pub fn ensure_admin_write_acl_if_elevated(target: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = if target.is_dir() { 0o755 } else { 0o755 };
-        std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode))?;
+        std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
 }

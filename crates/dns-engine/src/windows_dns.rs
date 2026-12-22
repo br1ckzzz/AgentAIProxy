@@ -1079,12 +1079,11 @@ fn restore_linux_resolv_conf_backup() {
     const RESOLV_CONF: &str = "/etc/resolv.conf";
     const BACKUP_CONF: &str = "/etc/resolv.conf.agentaiproxy.bak";
     const MARKER: &str = "# AgentAIProxy managed";
-    if Path::new(BACKUP_CONF).is_file() {
-        if let Ok(current) = std::fs::read_to_string(RESOLV_CONF)
-            && current.contains(MARKER)
-        {
-            let _ = std::fs::rename(BACKUP_CONF, RESOLV_CONF);
-        }
+    if Path::new(BACKUP_CONF).is_file()
+        && let Ok(current) = std::fs::read_to_string(RESOLV_CONF)
+        && current.contains(MARKER)
+    {
+        let _ = std::fs::rename(BACKUP_CONF, RESOLV_CONF);
     }
 }
 

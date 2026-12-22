@@ -277,11 +277,11 @@ fn apply_linux_discovery_overrides(roots: &ScanRoots, entries: &mut [AppEntry]) 
         else {
             continue;
         };
-        if !entry.installed {
-            if let Some(found) = find_linux_binary(roots, names) {
-                entry.exe_path = Some(found);
-                entry.installed = true;
-            }
+        if !entry.installed
+            && let Some(found) = find_linux_binary(roots, names)
+        {
+            entry.exe_path = Some(found);
+            entry.installed = true;
         }
         if let Some(rel) = config_rel
             && let Some(ref cfg_root) = roots.appdata

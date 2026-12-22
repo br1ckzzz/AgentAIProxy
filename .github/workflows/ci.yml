@@ -41,7 +41,16 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        shell: pwsh
+        run: |
+          cargo clippy --workspace --all-targets --message-format=short -- -D warnings *>&1 | Tee-Object -FilePath clippy-win.log
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            $tail = Get-Content clippy-win.log -Tail 30
+            $msg = ($tail -join "%0A") -replace '%','%25' -replace '%250A','%0A' -replace "`r",''
+            Write-Output "::error title=clippy-win::$msg"
+            exit $rc
+          }
 
       - name: Run Rust workspace tests
         run: cargo test --workspace
