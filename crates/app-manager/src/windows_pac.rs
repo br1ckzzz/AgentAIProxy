@@ -948,7 +948,6 @@ mod imp {
     }
 }
 
-#[cfg(windows)]
 pub(crate) use imp::reg_read_dword;
 pub use imp::{
     active_owned_pac, clear_owned_proxy_env, clear_owned_proxy_env_no_notify, disable_owned_pac,

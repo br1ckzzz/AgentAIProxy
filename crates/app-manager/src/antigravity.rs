@@ -326,6 +326,7 @@ pub fn read_classic_credential() -> Result<Option<ClassicCredentialPayload>> {
     read_classic_credential_target(CLASSIC_CRED_TARGET)
 }
 
+#[cfg(windows)]
 fn read_all_classic_credentials() -> Vec<ClassicCredentialPayload> {
     let mut out = Vec::new();
     for target in [CLASSIC_UNIFIED_CRED_TARGET, CLASSIC_CRED_TARGET] {
@@ -334,6 +335,11 @@ fn read_all_classic_credentials() -> Vec<ClassicCredentialPayload> {
         }
     }
     out
+}
+
+#[cfg(not(windows))]
+fn read_all_classic_credentials() -> Vec<ClassicCredentialPayload> {
+    Vec::new()
 }
 
 #[cfg(windows)]
