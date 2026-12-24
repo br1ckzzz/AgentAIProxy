@@ -5,15 +5,12 @@ import {
   formatDpiStrategy,
   formatLatency,
   formatRouteTier,
-  formatServiceLabel,
 } from "../utils/uiHelpers";
-
-const AI_SERVICES: AiService[] = ["antigravity", "gemini", "codex", "claude", "cursor"];
 
 interface RouteBannerProps {
   route: RouteStateSnapshot;
-  selectedService: AiService;
-  onSelectService: (service: AiService) => void;
+  selectedService?: AiService;
+  onSelectService?: (service: AiService) => void;
   autoRouting: boolean;
   autoRouteProgress: AutoRouteProgress | null;
   togglingConnection?: boolean;
@@ -31,8 +28,6 @@ interface RouteBannerProps {
 
 export function RouteBanner({
   route,
-  selectedService,
-  onSelectService,
   autoRouting,
   autoRouteProgress,
   togglingConnection = false,
@@ -131,19 +126,6 @@ export function RouteBanner({
         </div>
 
         <div className="route-controls">
-          <select
-            aria-label="Целевой ИИ-сервис"
-            className="select select-inline"
-            value={selectedService}
-            onChange={(e) => onSelectService(e.target.value as AiService)}
-          >
-            {AI_SERVICES.map((svc) => (
-              <option key={svc} value={svc}>
-                {formatServiceLabel(svc)}
-              </option>
-            ))}
-          </select>
-
           {onToggleConnection && (
             <button
               type="button"
@@ -188,7 +170,7 @@ export function RouteBanner({
             </button>
             <HelpTip
               label="Подсказка по автоподбору маршрута"
-              text="Сам найдёт рабочий обход для выбранного ИИ-сервиса и автоматически включит локальный мост и системный PAC."
+              text="Сам найдёт рабочий обход для всех ИИ-сервисов и автоматически включит локальный мост и селективный PAC."
             />
           </div>
 

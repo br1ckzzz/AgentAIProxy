@@ -151,14 +151,15 @@ export function AdvancedRoutingCard({
             <div className="switch-card">
               <div className="switch-card-info">
                 <span className="switch-card-title field-label-inline">
-                  <span>Переменные среды прокси Windows</span>
+                  <span>Переменные среды прокси Windows (опционально)</span>
                   <HelpTip
-                    label="Зачем нужны переменные HTTP_PROXY/HTTPS_PROXY"
-                    text="Записывает HTTP_PROXY/HTTPS_PROXY в переменные текущего пользователя — нужно для консольных утилит и скриптов, которые игнорируют системный PAC."
+                    label="Зачем нужны глобальные переменные HTTP_PROXY/HTTPS_PROXY"
+                    text="Выключено по умолчанию: программы, запущенные через AgentAIProxy, получают прокси изолированно. Включайте только для консольных ИИ-утилит, запускаемых вручную без AgentAIProxy — глобальный Proxy ENV затрагивает все новые программы в Windows."
                   />
                 </span>
                 <span className="switch-card-desc">
-                  Записывает пользовательские <span className="mono">HTTP_PROXY</span> /{" "}
+                  По умолчанию выкл., чтобы браузеры и лишние программы не шли в мост. Включение
+                  запишет <span className="mono">HTTP_PROXY</span> /{" "}
                   <span className="mono">HTTPS_PROXY</span> в{" "}
                   <span className="mono">HKCU\Environment</span>.
                 </span>
@@ -230,15 +231,52 @@ export function AdvancedRoutingCard({
             </div>
             <div className="field">
               <label htmlFor="rules-wintun-exes">
-                Фильтр .exe для Split-Tunnel Wintun (пусто = все приложения на ИИ-доменах)
+                Фильтр процессов Split-Tunnel TUN (пусто = все, кроме браузеров; поддержка * и !исключений)
               </label>
               <textarea
                 id="rules-wintun-exes"
                 className="textarea"
-                placeholder={"codex.exe\nclaude.exe"}
+                placeholder={"Пусто: все ИИ-программы (браузеры, Steam, Discord, Telegram обходят TUN напрямую)\nИли укажите список: codex*.exe, claude*.exe, !docker.exe"}
                 value={wintunExesText}
                 onChange={(e) => onChangeWintunExesText(e.target.value)}
               />
+              <div className="toolbar-group" style={{ marginTop: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={isBusy}
+                  onClick={() =>
+                    onChangeWintunExesText(
+                      [
+                        "codex*.exe",
+                        "ChatGPT.exe",
+                        "Antigravity.exe",
+                        "language_server*.exe",
+                        "claude*.exe",
+                        "Cursor.exe",
+                        "Code.exe",
+                        "Windsurf.exe",
+                        "VSCodium.exe",
+                        "msedgewebview2.exe",
+                        "node.exe",
+                        "python.exe",
+                        "git.exe",
+                        "gemini.exe",
+                      ].join("\n"),
+                    )
+                  }
+                >
+                  Только ИИ-программы
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  disabled={isBusy}
+                  onClick={() => onChangeWintunExesText("")}
+                >
+                  Авто (без браузеров)
+                </button>
+              </div>
             </div>
           </div>
 

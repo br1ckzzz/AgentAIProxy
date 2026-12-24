@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_ai_proxy_app_manager::{
-    export_browser_extension, find_running_desktop_apps, setup_app, verify_and_repair_app,
-    windows_pac,
+    AppEntry, AppFamily, export_browser_extension, find_running_desktop_apps, setup_app,
+    verify_and_repair_app, windows_pac,
 };
 use agent_ai_proxy_core::{
     AiService, DpiStrategy, LogLevel, ProfileKind, RoutingConfig, SidecarKind, pinned_artifacts,
@@ -199,6 +199,7 @@ impl AppCoordinator {
 
         self.bridge.swap_upstream(upstream);
         self.bridge.swap_dpi(dpi_for_bridge);
+        self.bridge.disconnect_active_connections();
         let old_xray = {
             let mut guard = self.xray_slot.lock().unwrap_or_else(|p| p.into_inner());
             std::mem::replace(&mut *guard, new_xray)
@@ -696,7 +697,10 @@ impl AppCoordinator {
 
         if self.is_test {
             summary.pac_enabled = self.toggle_windows_pac_locked(true).await.is_ok();
-            summary.proxy_env_enabled = self.toggle_windows_proxy_env_locked(true).await.is_ok();
+            // Do NOT auto-enable global OS Proxy ENV: launched AI apps receive isolated
+            // per-process proxy variables via launcher/shim, while global Proxy ENV stays
+            // opt-in so unrelated browsers and apps never enter the local proxy bridge.
+            summary.proxy_env_enabled = self.route_state_snapshot().windows_proxy_env_enabled;
             summary.extension_synced = self.export_browser_extension_cmd(None).is_ok();
             let cfg = self.snapshot_config();
             if cfg.wintun_enabled {
@@ -717,13 +721,9 @@ impl AppCoordinator {
             }
         }
 
-        match self.toggle_windows_proxy_env_locked(true).await {
-            Ok(enabled) => summary.proxy_env_enabled = enabled,
-            Err(err) => {
-                summary.proxy_env_enabled = self.route_state_snapshot().windows_proxy_env_enabled;
-                summary.proxy_env_note = Some(redact_secrets(&err.to_string()));
-            }
-        }
+        // Global HKCU\Environment Proxy ENV is intentionally opt-in: apps launched through
+        // AgentAIProxy/shims already receive isolated per-process HTTP_PROXY/HTTPS_PROXY.
+        summary.proxy_env_enabled = self.route_state_snapshot().windows_proxy_env_enabled;
 
         match self.export_browser_extension_cmd(None) {
             Ok(_) => summary.extension_synced = true,
@@ -1304,11 +1304,18 @@ impl AppCoordinator {
                 })
                 .await?;
             ensure_helper_ok(resp)?;
-        } else if let Some(resp) = self
-            .send_elevated_if_running(HelperRequest::StopSplitTun)
-            .await?
-        {
-            ensure_helper_ok(resp)?;
+        } else {
+            if let Some(resp) = self
+                .send_elevated_if_running(HelperRequest::StopSplitTun)
+                .await?
+            {
+                ensure_helper_ok(resp)?;
+            }
+            self.bridge.disconnect_active_connections();
+            let _ = tokio::task::spawn_blocking(
+                agent_ai_proxy_dns_engine::nrpt_native::flush_dns_resolver_cache_native,
+            )
+            .await;
         }
 
         let updated = {
@@ -1410,6 +1417,9 @@ impl AppCoordinator {
         };
         *self.routing.write().unwrap_or_else(|p| p.into_inner()) = updated.routing.clone();
         self.dns_router.clear_cache();
+        if !enabled {
+            self.bridge.disconnect_active_connections();
+        }
         self.persist_config(&updated)?;
         let _ = self.export_browser_extension_cmd(None);
 
@@ -1465,7 +1475,9 @@ impl AppCoordinator {
         let _route_guard = self.route_op_lock.lock().await;
         if !connected {
             let kill_switch = self.bridge.kill_switch_enabled();
+            self.bridge.set_full_proxy_mode(false);
             self.bridge.set_paused(true);
+            self.bridge.disconnect_active_connections();
             self.stop_xray_sidecar().await;
 
             if kill_switch {
@@ -1511,6 +1523,10 @@ impl AppCoordinator {
                     let _ = self
                         .send_elevated_if_running(HelperRequest::StopSplitTun)
                         .await;
+                    let _ = tokio::task::spawn_blocking(
+                        agent_ai_proxy_dns_engine::nrpt_native::flush_dns_resolver_cache_native,
+                    )
+                    .await;
                 }
             }
 
@@ -1680,14 +1696,22 @@ impl AppCoordinator {
     /// Checks live AI endpoint responses through the already-running local bridge
     /// WITHOUT reconnecting, restarting Xray, or modifying `self.flags`.
     ///
-    /// When `service` is `None`, checks both `Antigravity / Gemini` and `ChatGPT / Codex`.
+    /// When `service` is `None`, automatically probes the AI services corresponding to currently
+    /// installed apps (falling back to `Antigravity` + `Codex` if none are detected).
     pub async fn check_model_response_live(
         &self,
         service: Option<AiService>,
     ) -> Result<ModelResponseCheckResult> {
         let targets: Vec<AiService> = match service {
             Some(svc) => vec![svc],
-            None => vec![AiService::Antigravity, AiService::Codex],
+            None => {
+                if self.is_test {
+                    vec![AiService::Antigravity, AiService::Codex]
+                } else {
+                    let apps = self.scan_apps().await.unwrap_or_default();
+                    installed_model_services(&apps)
+                }
+            }
         };
         let checked_at_ms = unix_millis_u64();
 
@@ -1742,12 +1766,20 @@ impl AppCoordinator {
         }
 
         let blocked = self.snapshot_config().blocked_countries;
-        let probe_timeout = Duration::from_secs(6);
+        let probe_timeout = Duration::from_secs(5);
         let mut set = tokio::task::JoinSet::new();
         for (idx, svc) in targets.into_iter().enumerate() {
             let blocked_ref = blocked.clone();
             set.spawn(async move {
-                let probe = verify_service_via_proxy(port, svc, &blocked_ref, probe_timeout).await;
+                let mut probe =
+                    verify_service_via_proxy(port, svc, &blocked_ref, probe_timeout).await;
+                if should_retry_model_probe(&probe, &blocked_ref) {
+                    let retry =
+                        verify_service_via_proxy(port, svc, &blocked_ref, probe_timeout).await;
+                    if retry.ok || retry.exit_country.is_some() || !retry.details.is_empty() {
+                        probe = retry;
+                    }
+                }
                 (idx, svc, probe)
             });
         }
@@ -1789,6 +1821,36 @@ impl AppCoordinator {
     // -------------------------------------------------------------------------
 }
 
+fn installed_model_services(apps: &[AppEntry]) -> Vec<AiService> {
+    let mut found = Vec::new();
+    let mut push_unique = |svc: AiService| {
+        if !found.contains(&svc) {
+            found.push(svc);
+        }
+    };
+    for svc in AiService::all() {
+        let has_installed = apps.iter().any(|app| {
+            app.installed
+                && matches!(
+                    (app.family, svc),
+                    (AppFamily::Antigravity, AiService::Antigravity)
+                        | (AppFamily::Gemini, AiService::Gemini)
+                        | (AppFamily::Codex, AiService::Codex)
+                        | (AppFamily::Claude, AiService::Claude)
+                        | (AppFamily::Cursor, AiService::Cursor)
+                )
+        });
+        if has_installed {
+            push_unique(*svc);
+        }
+    }
+    if found.is_empty() {
+        vec![AiService::Antigravity, AiService::Codex]
+    } else {
+        found
+    }
+}
+
 fn model_service_label(service: AiService) -> &'static str {
     match service {
         AiService::Antigravity => "Antigravity / Gemini",
@@ -1797,6 +1859,41 @@ fn model_service_label(service: AiService) -> &'static str {
         AiService::Claude => "Claude",
         AiService::Cursor => "Cursor",
     }
+}
+
+fn should_retry_model_probe(probe: &ServiceProbeResult, blocked_countries: &[String]) -> bool {
+    if probe.ok {
+        return false;
+    }
+    let country_blocked = probe.exit_country.as_deref().is_some_and(|c| {
+        blocked_countries
+            .iter()
+            .any(|b| b.trim().eq_ignore_ascii_case(c))
+    });
+    if country_blocked
+        || probe.classify_failure() == Some(ProbeFailureKind::GeoBlocked)
+        || probe
+            .details
+            .iter()
+            .any(|d| d.failure_kind == Some(ProbeFailureKind::GeoBlocked))
+    {
+        return false;
+    }
+    let failed_req = probe.details.iter().find(|d| !d.ok && d.required);
+    let has_http_status = failed_req.and_then(|d| d.status).is_some();
+    if has_http_status {
+        return false;
+    }
+    matches!(
+        probe.classify_failure(),
+        Some(
+            ProbeFailureKind::Timeout
+                | ProbeFailureKind::ProxyTunnel
+                | ProbeFailureKind::Tls
+                | ProbeFailureKind::Dns
+                | ProbeFailureKind::Unknown
+        )
+    )
 }
 
 fn build_model_check_item(
@@ -1808,16 +1905,18 @@ fn build_model_check_item(
     let primary_host = primary_target_host(service);
 
     let failed_req = probe.details.iter().find(|d| !d.ok && d.required);
-    let http_status = failed_req
-        .and_then(|d| d.status)
-        .or_else(|| {
-            probe
-                .details
-                .iter()
-                .find(|d| d.host.eq_ignore_ascii_case(primary_host))
-                .and_then(|d| d.status)
-        })
-        .or_else(|| probe.details.iter().find_map(|d| d.status));
+    let http_status = if probe.ok {
+        probe
+            .details
+            .iter()
+            .find(|d| d.host.eq_ignore_ascii_case(primary_host))
+            .and_then(|d| d.status)
+            .or_else(|| probe.details.iter().find_map(|d| d.status))
+    } else {
+        failed_req
+            .and_then(|d| d.status)
+            .or_else(|| probe.details.iter().find(|d| !d.ok).and_then(|d| d.status))
+    };
 
     let country_blocked = probe.exit_country.as_deref().is_some_and(|c| {
         blocked_countries
@@ -1903,5 +2002,63 @@ fn build_model_check_item(
         geo_blocked,
         summary_ru,
         technical_detail,
+    }
+}
+
+#[cfg(test)]
+mod model_probe_tests {
+    use super::*;
+    use agent_ai_proxy_net_engine::probe::EndpointProbeDetail;
+
+    #[test]
+    fn failed_codex_timeout_does_not_borrow_http_200_from_optional_chatgpt_host() {
+        let probe = ServiceProbeResult {
+            ok: false,
+            latency_ms: 2650,
+            exit_ip: Some("203.0.113.5".to_string()),
+            exit_country: Some("DE".to_string()),
+            details: vec![
+                EndpointProbeDetail::failed(
+                    "api.openai.com",
+                    None,
+                    5000,
+                    "request timed out: operation timed out",
+                )
+                .with_required(true)
+                .with_failure_kind(ProbeFailureKind::Timeout),
+                EndpointProbeDetail::ok("chatgpt.com", 200, 300).with_required(false),
+            ],
+            failure: Some("api.openai.com: request timed out: operation timed out".to_string()),
+        };
+
+        let blocked = vec!["RU".to_string()];
+        assert!(should_retry_model_probe(&probe, &blocked));
+
+        let item = build_model_check_item(AiService::Codex, &probe, &blocked);
+        assert!(!item.ok);
+        assert_eq!(item.http_status, None);
+        assert!(item.summary_ru.contains("Таймаут"));
+    }
+
+    #[test]
+    fn geo_blocked_probe_is_never_retried() {
+        let probe = ServiceProbeResult {
+            ok: false,
+            latency_ms: 120,
+            exit_ip: Some("203.0.113.5".to_string()),
+            exit_country: Some("DE".to_string()),
+            details: vec![
+                EndpointProbeDetail::failed(
+                    "api.openai.com",
+                    Some(403),
+                    120,
+                    "Geo-blocked response (unsupported_country)",
+                )
+                .with_required(true)
+                .with_failure_kind(ProbeFailureKind::GeoBlocked),
+            ],
+            failure: Some("api.openai.com: Geo-blocked response".to_string()),
+        };
+        assert!(!should_retry_model_probe(&probe, &["RU".to_string()]));
     }
 }

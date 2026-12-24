@@ -48,6 +48,7 @@ pub use helpers::{
     derive_release_asset_name, is_trusted_release_url, ordered_dns_servers_for_helper,
 };
 pub use types::*;
+pub use updater_sidecars::should_run_background_update_check;
 
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -64,6 +65,9 @@ const MAX_SIDECAR_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_EXTRACTED_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 2048;
 const ELEVATED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const UPDATE_CHECK_STARTUP_DELAY: Duration = Duration::from_secs(45);
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const UPDATE_CHECK_MIN_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 const GITHUB_PAT_SECRET_KEY: &str = "github:pat";
 const ANTIGRAVITY_OAUTH_CLIENT_ID_KEY: &str = "antigravity:oauth:client_id";
 const ANTIGRAVITY_OAUTH_CLIENT_SECRET_KEY: &str = "antigravity:oauth:client_secret";
@@ -104,6 +108,7 @@ struct RuntimeFlags {
     bridge_paused: bool,
     route_verified: bool,
     latest_update: Option<UpdateStatus>,
+    last_bg_update_attempt_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,14 +324,15 @@ impl AppCoordinator {
     }
 
     /// Attaches a Tauri `AppHandle` after builder setup and starts forwarding live log, traffic,
-    /// and Kill Switch watchdog events.
+    /// Kill Switch watchdog, and infrequent background update checks.
     pub fn attach_app_handle(self: &Arc<Self>, handle: AppHandle) {
         *self.app_handle.write().unwrap_or_else(|p| p.into_inner()) = Some(handle.clone());
         let rx = self.log_forward_stop.subscribe();
         self.spawn_log_forwarder(handle.clone(), rx.clone());
         self.spawn_traffic_forwarder(handle, rx.clone());
         if !self.is_test {
-            self.spawn_kill_switch_watchdog(rx);
+            self.spawn_kill_switch_watchdog(rx.clone());
+            self.spawn_periodic_update_checker(rx);
         }
     }
 
@@ -602,16 +608,27 @@ impl AppCoordinator {
         }
     }
 
+    pub fn available_update_version(&self) -> Option<String> {
+        let flags = self.flags.read().unwrap_or_else(|p| p.into_inner());
+        flags
+            .latest_update
+            .as_ref()
+            .filter(|u| u.update_available && u.error.is_none())
+            .and_then(|u| u.latest_version.clone())
+    }
+
     pub(super) fn refresh_tray_now(&self) {
         if let Some(handle) = self.current_app_handle() {
             let snap = self.route_state_snapshot();
             let cfg = self.snapshot_config();
+            let update_ver = self.available_update_version();
             crate::tray::refresh_tray(
                 &handle,
                 &snap,
                 &self.list_profiles(),
                 &cfg.antigravity_accounts,
                 cfg.active_antigravity_account_id.as_deref(),
+                update_ver.as_deref(),
             );
         }
     }

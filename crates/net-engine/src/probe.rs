@@ -887,8 +887,13 @@ async fn probe_single_endpoint(
         Ok(r) => r,
         Err(err) => {
             let latency_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
-            return EndpointProbeDetail::failed(&spec.host, None, latency_ms, err.to_string())
+            let (msg, forced_kind) = format_reqwest_transport_error(&err);
+            let mut detail = EndpointProbeDetail::failed(&spec.host, None, latency_ms, msg)
                 .with_required(spec.required);
+            if let Some(kind) = forced_kind {
+                detail = detail.with_failure_kind(kind);
+            }
+            return detail;
         }
     };
 
@@ -1100,7 +1105,10 @@ async fn read_capped_body(
     max_bytes: usize,
 ) -> std::result::Result<String, String> {
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        let (msg, _) = format_reqwest_transport_error(&e);
+        msg
+    })? {
         let remaining = max_bytes.saturating_sub(buf.len());
         if remaining == 0 {
             break;
@@ -1112,4 +1120,28 @@ async fn read_capped_body(
         }
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn format_reqwest_transport_error(err: &reqwest::Error) -> (String, Option<ProbeFailureKind>) {
+    let mut parts = vec![err.to_string()];
+    let mut src = std::error::Error::source(err);
+    while let Some(cause) = src {
+        let text = cause.to_string();
+        if !text.is_empty() && !parts.iter().any(|p| p.contains(&text)) {
+            parts.push(text);
+        }
+        src = cause.source();
+    }
+    let joined = parts.join(": ");
+    if err.is_timeout() {
+        let msg = if joined.to_ascii_lowercase().contains("timed out")
+            || joined.to_ascii_lowercase().contains("timeout")
+        {
+            joined
+        } else {
+            format!("request timed out: {joined}")
+        };
+        return (msg, Some(ProbeFailureKind::Timeout));
+    }
+    (joined, None)
 }

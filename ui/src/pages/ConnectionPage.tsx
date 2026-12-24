@@ -1284,8 +1284,8 @@ export function ConnectionPage({
                       wantConnected ? "success" : "info",
                       wantConnected
                         ? next.split_wintun_enabled
-                          ? "Обход подключён (PAC, Proxy ENV и Split-Tunnel Wintun активны)."
-                          : "Обход подключён."
+                          ? "Обход подключён (селективный PAC и Split-Tunnel TUN активны)."
+                          : "Обход подключён (селективный PAC активен)."
                         : "Соединение с мостом остановлено — весь трафик идёт напрямую.",
                     );
                   } catch (err) {

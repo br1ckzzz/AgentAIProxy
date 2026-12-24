@@ -41,6 +41,7 @@ pub use router::{
     netsh_set_route_command,
 };
 pub use stack::{
-    PacketDecision, TUN_MTU, TunStack, TunStatsCounters, build_icmp_port_unreachable,
-    handle_ipv4_packet, handle_ipv4_packet_with_pid_lookup, is_fake_ip,
+    DEFAULT_TUN_EXCLUDED_EXES, PacketDecision, TUN_MTU, TunStack, TunStatsCounters,
+    build_icmp_port_unreachable, handle_ipv4_packet, handle_ipv4_packet_with_pid_lookup,
+    is_fake_ip,
 };

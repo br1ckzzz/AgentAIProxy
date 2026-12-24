@@ -3,12 +3,13 @@ use std::sync::Arc;
 use agent_ai_proxy_core::{AiService, AntigravityAccount};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
-use crate::state::{AppCoordinator, ProxyProfileView, RouteStateSnapshot};
+use crate::state::{AppCoordinator, EVENT_OPEN_UPDATE_MODAL, ProxyProfileView, RouteStateSnapshot};
 
 const TRAY_ID: &str = "agent-ai-proxy-tray";
 const MENU_STATUS: &str = "tray_status_header";
+const MENU_UPDATE: &str = "tray_open_update";
 const MENU_SHOW: &str = "tray_show_window";
 const MENU_TOGGLE_CONNECT: &str = "tray_toggle_connect";
 const MENU_AUTOROUTE: &str = "tray_auto_route";
@@ -22,16 +23,23 @@ const MAX_TRAY_ACCOUNTS: usize = 10;
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 
 /// Builds a concise single-line tooltip summarizing active route, exit country/latency, and modes.
-pub fn format_tray_tooltip(route: &RouteStateSnapshot) -> String {
+pub fn format_tray_tooltip(route: &RouteStateSnapshot, available_update: Option<&str>) -> String {
     let version = env!("CARGO_PKG_VERSION");
+    let update_suffix = available_update
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|ver| format!(" · Обновление {ver}"))
+        .unwrap_or_default();
     if route.kill_switch_tripped {
-        return format!("AgentAIProxy {version} · KILL SWITCH (трафик ИИ заблокирован)")
-            .chars()
-            .take(124)
-            .collect();
+        return format!(
+            "AgentAIProxy {version} · KILL SWITCH (трафик ИИ заблокирован){update_suffix}"
+        )
+        .chars()
+        .take(124)
+        .collect();
     }
     if route.bridge_paused {
-        return format!("AgentAIProxy {version} · Отключён (напрямую)")
+        return format!("AgentAIProxy {version} · Отключён (напрямую){update_suffix}")
             .chars()
             .take(124)
             .collect();
@@ -66,7 +74,7 @@ pub fn format_tray_tooltip(route: &RouteStateSnapshot) -> String {
         ""
     };
     let full = format!(
-        "AgentAIProxy {version} · {}{meta_str}{pinned_str} · {mode_str}",
+        "AgentAIProxy {version} · {}{meta_str}{pinned_str} · {mode_str}{update_suffix}",
         route.active_profile_name
     );
     full.chars().take(124).collect()
@@ -79,6 +87,7 @@ pub fn build_tray_menu(
     profiles: &[ProxyProfileView],
     accounts: &[AntigravityAccount],
     active_account_id: Option<&str>,
+    available_update: Option<&str>,
 ) -> tauri::Result<Menu<tauri::Wry>> {
     let status_label = if route.kill_switch_tripped {
         "Статус: Kill Switch — трафик ИИ заблокирован".to_string()
@@ -191,36 +200,57 @@ pub fn build_tray_menu(
     let sep_bottom = PredefinedMenuItem::separator(app)?;
     let exit_item = MenuItem::with_id(app, MENU_EXIT, "Выход", true, None::<&str>)?;
 
-    Menu::with_items(
-        app,
-        &[
-            &status_item,
-            &sep_top,
-            &show_item,
-            &toggle_connect_item,
-            &quick_submenu,
-            &account_submenu,
-            &autoroute_item,
-            &recover_item,
-            &sep_bottom,
-            &exit_item,
-        ],
-    )
+    let update_item = match available_update.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ver) => Some(MenuItem::with_id(
+            app,
+            MENU_UPDATE,
+            format!("Доступно обновление {ver}…"),
+            true,
+            None::<&str>,
+        )?),
+        None => None,
+    };
+
+    let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = vec![&status_item];
+    if let Some(ref upd) = update_item {
+        items.push(upd);
+    }
+    items.extend_from_slice(&[
+        &sep_top,
+        &show_item,
+        &toggle_connect_item,
+        &quick_submenu,
+        &account_submenu,
+        &autoroute_item,
+        &recover_item,
+        &sep_bottom,
+        &exit_item,
+    ]);
+
+    Menu::with_items(app, &items)
 }
 
-/// Refreshes the system tray tooltip and context menu after route, profile, or account changes.
+/// Refreshes the system tray tooltip and context menu after route, profile, account, or update changes.
 pub fn refresh_tray(
     app: &AppHandle,
     route: &RouteStateSnapshot,
     profiles: &[ProxyProfileView],
     accounts: &[AntigravityAccount],
     active_account_id: Option<&str>,
+    available_update: Option<&str>,
 ) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
-    let _ = tray.set_tooltip(Some(format_tray_tooltip(route)));
-    if let Ok(menu) = build_tray_menu(app, route, profiles, accounts, active_account_id) {
+    let _ = tray.set_tooltip(Some(format_tray_tooltip(route, available_update)));
+    if let Ok(menu) = build_tray_menu(
+        app,
+        route,
+        profiles,
+        accounts,
+        active_account_id,
+        available_update,
+    ) {
         let _ = tray.set_menu(Some(menu));
     }
 }
@@ -230,8 +260,16 @@ pub fn setup_tray(app: &AppHandle, coordinator: Arc<AppCoordinator>) -> tauri::R
     let route = coordinator.route_state_snapshot();
     let profiles = coordinator.list_profiles();
     let snap = coordinator.antigravity_tray_snapshot();
-    let menu = build_tray_menu(app, &route, &profiles, &snap.0, snap.1.as_deref())?;
-    let tooltip = format_tray_tooltip(&route);
+    let update_ver = coordinator.available_update_version();
+    let menu = build_tray_menu(
+        app,
+        &route,
+        &profiles,
+        &snap.0,
+        snap.1.as_deref(),
+        update_ver.as_deref(),
+    )?;
+    let tooltip = format_tray_tooltip(&route, update_ver.as_deref());
 
     let icon = tauri::image::Image::from_bytes(TRAY_ICON_PNG)?;
     let coord_for_menu = Arc::clone(&coordinator);
@@ -267,6 +305,10 @@ pub fn setup_tray(app: &AppHandle, coordinator: Arc<AppCoordinator>) -> tauri::R
                 return;
             }
             match id {
+                MENU_UPDATE => {
+                    show_main_window(app_handle);
+                    let _ = app_handle.emit(EVENT_OPEN_UPDATE_MODAL, ());
+                }
                 MENU_SHOW => {
                     show_main_window(app_handle);
                 }
@@ -356,17 +398,20 @@ mod tests {
             route_ready: true,
             route_pinned: false,
         };
-        let tip = format_tray_tooltip(&snap);
+        let tip = format_tray_tooltip(&snap, None);
         assert!(tip.contains(env!("CARGO_PKG_VERSION")));
         assert!(tip.contains("SE VLESS"));
         assert!(tip.contains("SE, 42 мс"));
         assert!(tip.contains("PAC"));
 
+        let update_tip = format_tray_tooltip(&snap, Some("v0.7.0"));
+        assert!(update_tip.contains("Обновление v0.7.0"));
+
         let paused_snap = RouteStateSnapshot {
             bridge_paused: true,
             ..snap.clone()
         };
-        let paused_tip = format_tray_tooltip(&paused_snap);
+        let paused_tip = format_tray_tooltip(&paused_snap, None);
         assert!(paused_tip.contains("Отключён (напрямую)"));
 
         let tripped_snap = RouteStateSnapshot {
@@ -374,7 +419,8 @@ mod tests {
             kill_switch_tripped: true,
             ..snap
         };
-        let tripped_tip = format_tray_tooltip(&tripped_snap);
+        let tripped_tip = format_tray_tooltip(&tripped_snap, Some("v0.7.0"));
         assert!(tripped_tip.contains("KILL SWITCH"));
+        assert!(tripped_tip.contains("v0.7.0"));
     }
 }

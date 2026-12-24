@@ -12,6 +12,7 @@ import {
   onAutoRouteProgress,
   onDnsBenchProgress,
   onLogEntry,
+  onOpenUpdateModal,
   onRouteStateChanged,
   onTrafficEvent,
   onTunnelScanProgress,
@@ -58,6 +59,23 @@ import type {
 import { humanizeMessage } from "./utils/humanizeError";
 
 const AUTO_APPLY_STORAGE_KEY = "agentaiproxy.auto_apply_launch";
+const NOTIFIED_UPDATE_STORAGE_KEY = "agentaiproxy.notified_update_version";
+
+function readNotifiedUpdateVersion(): string | null {
+  try {
+    return window.localStorage.getItem(NOTIFIED_UPDATE_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeNotifiedUpdateVersion(version: string) {
+  try {
+    window.localStorage.setItem(NOTIFIED_UPDATE_STORAGE_KEY, version);
+  } catch {
+    // Ignore storage failures in restricted contexts
+  }
+}
 
 function readAutoApplyPreference(): boolean {
   try {
@@ -68,11 +86,17 @@ function readAutoApplyPreference(): boolean {
   }
 }
 
+interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 interface ToastItem {
   id: number;
   kind: "info" | "success" | "warn" | "error";
   text: string;
   expanded?: boolean;
+  action?: ToastAction;
 }
 
 function getHeaderTitle(uiMode: UiMode, activeTab: TabId): string {
@@ -161,9 +185,12 @@ export function App() {
   const [benchmarking, setBenchmarking] = useState(false);
 
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [includePrereleases, setIncludePrereleases] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const notifiedUpdateVersionRef = useRef<string | null>(readNotifiedUpdateVersion());
+  const manualUpdateCheckInFlightRef = useRef(false);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeq = useRef(1);
@@ -186,16 +213,36 @@ export function App() {
   );
 
   const notify = useCallback(
-    (kind: ToastItem["kind"], text: string) => {
+    (kind: ToastItem["kind"], text: string, action?: ToastAction) => {
       const id = toastSeq.current++;
-      setToasts((prev) => [...prev.slice(-3), { id, kind, text, expanded: false }]);
+      setToasts((prev) => [...prev.slice(-3), { id, kind, text, expanded: false, action }]);
+      const durationMs = action ? 10500 : kind === "error" ? 7500 : 5200;
       const timer = window.setTimeout(() => {
         toastTimersRef.current.delete(id);
         setToasts((prev) => prev.filter((t) => t.id !== id || t.expanded));
-      }, kind === "error" ? 7500 : 5200);
+      }, durationMs);
       toastTimersRef.current.set(id, timer);
     },
     [],
+  );
+
+  const announceUpdateIfNew = useCallback(
+    (upd: UpdateStatus) => {
+      if (!upd.update_available || upd.error || !upd.latest_version) return;
+      const ver = upd.latest_version.trim();
+      if (!ver || notifiedUpdateVersionRef.current === ver) return;
+      notifiedUpdateVersionRef.current = ver;
+      writeNotifiedUpdateVersion(ver);
+      notify(
+        "info",
+        `Вышла новая версия AgentAIProxy ${ver} (установлена v${upd.current_version}). Нажмите «Обновить», чтобы посмотреть изменения и установить.`,
+        {
+          label: "Обновить",
+          onClick: () => setUpdateModalOpen(true),
+        },
+      );
+    },
+    [notify],
   );
 
   useEffect(() => {
@@ -269,7 +316,10 @@ export function App() {
         setUiModeState(snap.ui_mode);
       }
       setIncludePrereleases(snap.check_prereleases);
-      if (snap.latest_update) setUpdateStatus(snap.latest_update);
+      if (snap.latest_update) {
+        setUpdateStatus(snap.latest_update);
+        announceUpdateIfNew(snap.latest_update);
+      }
       setProfiles(profs);
       setDnsServers(dns);
       setLogs((prev) => mergeLogEntries(prev, initialLogs));
@@ -364,6 +414,14 @@ export function App() {
     subscribe(
       onUpdateStatus((upd) => {
         setUpdateStatus(upd);
+        if (!manualUpdateCheckInFlightRef.current) {
+          announceUpdateIfNew(upd);
+        }
+      }),
+    );
+    subscribe(
+      onOpenUpdateModal(() => {
+        setUpdateModalOpen(true);
       }),
     );
     subscribe(
@@ -380,7 +438,7 @@ export function App() {
       }
       unlisteners.length = 0;
     };
-  }, []);
+  }, [announceUpdateIfNew]);
 
   const handleChangeTheme = async (theme: ThemeMode) => {
     applyDocumentTheme(theme);
@@ -432,12 +490,17 @@ export function App() {
 
   const handleCheckUpdates = async (prereleases: boolean) => {
     setCheckingUpdate(true);
+    manualUpdateCheckInFlightRef.current = true;
     try {
       const status = await checkUpdates(prereleases);
       setUpdateStatus(status);
       if (status.error) {
         notify("warn", `Проверка обновлений: ${status.error}`);
       } else if (status.update_available) {
+        if (status.latest_version) {
+          notifiedUpdateVersionRef.current = status.latest_version.trim();
+          writeNotifiedUpdateVersion(status.latest_version.trim());
+        }
         notify("success", `Доступна новая версия ${status.latest_version ?? ""}!`);
       } else {
         notify("info", `Установлена актуальная версия v${status.current_version}.`);
@@ -445,6 +508,7 @@ export function App() {
     } catch (err) {
       notify("error", `Ошибка проверки обновлений: ${String(err)}`);
     } finally {
+      manualUpdateCheckInFlightRef.current = false;
       setCheckingUpdate(false);
     }
   };
@@ -593,8 +657,8 @@ export function App() {
           notify(
             "success",
             next.split_wintun_enabled
-              ? "Обход подключён и проверен (PAC, Proxy ENV и Split-Tunnel Wintun активны)."
-              : "Обход подключён и проверен (PAC и Proxy ENV активны).",
+              ? "Обход подключён и проверен (селективный PAC и Split-Tunnel TUN активны)."
+              : "Обход подключён и проверен (селективный PAC активен; браузеры без ИИ-доменов идут напрямую).",
           );
         } else {
           notify(
@@ -793,6 +857,20 @@ export function App() {
             <div className="toast-body">
               {showTitle && <div className="toast-title">{h.title}</div>}
               <div className="toast-explanation">{h.explanation}</div>
+              {t.action && (
+                <div className="toast-action-row">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      dismissToast(t.id);
+                      t.action?.onClick();
+                    }}
+                  >
+                    {t.action.label}
+                  </button>
+                </div>
+              )}
               {h.technical && h.technical !== h.explanation && (
                 <details
                   className="toast-details"
@@ -894,6 +972,8 @@ export function App() {
         onApplyUpdate={() => void handleApplyUpdate()}
         onSaveGithubPat={handleSaveGithubPat}
         onOpenGuide={() => setGuideOpen(true)}
+        updateModalOpen={updateModalOpen}
+        onUpdateModalOpenChange={setUpdateModalOpen}
       />
 
       <main className="main-viewport">
@@ -921,6 +1001,20 @@ export function App() {
           </div>
 
           <div className="top-bar-right">
+            {updateStatus?.update_available && !updateStatus.error && (
+              <button
+                type="button"
+                className="update-available-pill"
+                title={`Доступно обновление ${updateStatus.latest_version ?? ""} — нажмите, чтобы посмотреть и установить`}
+                onClick={() => setUpdateModalOpen(true)}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" aria-hidden="true">
+                  <path d="M12 19V5" />
+                  <path d="M5 12l7-7 7 7" />
+                </svg>
+                <span>Обновление {updateStatus.latest_version ?? ""}</span>
+              </button>
+            )}
             <span className={`bridge-status-pill tone-${bridgePillTone}`}>
               <span className={`bridge-dot tone-${bridgePillTone}`} aria-hidden="true" />
               <span>{bridgePillText}</span>

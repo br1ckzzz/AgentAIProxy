@@ -1,19 +1,61 @@
-import type { ModelResponseCheckResult, ModelServiceCheckItem } from "../types/backend";
+import type {
+  AiService,
+  AppEntry,
+  ModelResponseCheckResult,
+  ModelServiceCheckItem,
+} from "../types/backend";
 import { formatLatency } from "../utils/uiHelpers";
 
 interface ModelResponseCardProps {
   result: ModelResponseCheckResult | null;
   checking: boolean;
   onCheck: () => void;
+  apps?: AppEntry[];
   variant?: "simple" | "compact";
+}
+
+const SERVICE_ORDER: AiService[] = ["antigravity", "gemini", "codex", "claude", "cursor"];
+
+const SERVICE_META: Record<AiService, { title: string; fallbackSub: string }> = {
+  antigravity: {
+    title: "Antigravity / Gemini",
+    fallbackSub: "Реальный ответ Gemini / Claude",
+  },
+  gemini: {
+    title: "Gemini",
+    fallbackSub: "Ответ Google Gemini API / CLI",
+  },
+  codex: {
+    title: "ChatGPT / Codex",
+    fallbackSub: "Ответ OpenAI и локальные проекты",
+  },
+  claude: {
+    title: "Claude",
+    fallbackSub: "Ответ Anthropic Claude",
+  },
+  cursor: {
+    title: "Cursor",
+    fallbackSub: "Ответ моделей Cursor IDE",
+  },
+};
+
+function deriveInstalledServices(apps?: AppEntry[]): AiService[] {
+  if (!apps || apps.length === 0) {
+    return ["antigravity", "codex"];
+  }
+  const installedFamilies = new Set(
+    apps.filter((app) => app.installed).map((app) => app.family),
+  );
+  const found = SERVICE_ORDER.filter((svc) => installedFamilies.has(svc));
+  return found.length > 0 ? found : ["antigravity", "codex"];
 }
 
 function findItem(
   result: ModelResponseCheckResult | null,
-  matcher: (item: ModelServiceCheckItem) => boolean,
+  service: AiService,
 ): ModelServiceCheckItem | null {
   if (!result) return null;
-  return result.items.find(matcher) ?? null;
+  return result.items.find((item) => item.service === service) ?? null;
 }
 
 function StatusGlyph({ status }: { status: "idle" | "checking" | "ok" | "warn" | "error" }) {
@@ -73,7 +115,10 @@ function resolveRowStatus(
       detailText: item.summary_ru || "Регион ограничен — нажмите «Автоподбор»",
     };
   }
-  const http = item.http_status ? `HTTP ${item.http_status}` : "Ошибка";
+  const fallbackBadge = item.summary_ru?.toLowerCase().includes("таймаут")
+    ? "Таймаут"
+    : "Ошибка";
+  const http = item.http_status ? `HTTP ${item.http_status}` : fallbackBadge;
   return {
     tone: "error",
     badgeText: http,
@@ -85,22 +130,24 @@ export function ModelResponseCard({
   result,
   checking,
   onCheck,
+  apps,
   variant = "simple",
 }: ModelResponseCardProps) {
-  const agItem = findItem(
-    result,
-    (it) => it.service === "antigravity" || it.service === "gemini",
-  );
-  const codexItem = findItem(result, (it) => it.service === "codex");
-
-  const agStatus = resolveRowStatus(agItem, checking);
-  const codexStatus = resolveRowStatus(codexItem, checking);
+  const installedServices = deriveInstalledServices(apps);
+  const displayedServices: AiService[] = [...installedServices];
+  if (result?.items) {
+    for (const item of result.items) {
+      if (!displayedServices.includes(item.service)) {
+        displayedServices.push(item.service);
+      }
+    }
+  }
 
   const anyGeoBlocked = Boolean(result?.items.some((i) => i.geo_blocked));
   const overallText = checking
     ? "Проверяем ответ…"
     : !result
-      ? "Проверка на лету"
+      ? "Проверка установленных ИИ"
       : anyGeoBlocked
         ? "Есть ограничение по региону"
         : result.ok
@@ -123,40 +170,36 @@ export function ModelResponseCard({
       aria-label="Проверка ответа модели"
     >
       <div className="bento-card-head">
-        <span className="bento-card-label">
-          {variant === "simple" ? "2. Проверка ответа модели" : "2. Проверка ответа модели"}
-        </span>
+        <span className="bento-card-label">2. Проверка ответа модели</span>
         <span className={`bento-subtle-tag${variant === "compact" ? " ok-tag" : ""}`}>
           без разрыва
         </span>
       </div>
 
-      <div className="model-check-list">
-        <div className={`model-check-row tone-${agStatus.tone}`}>
-          <div className="model-check-meta">
-            <span className="model-check-name">Antigravity / Gemini</span>
-            <span className="model-check-sub">
-              {agStatus.detailText || "Реальный ответ Gemini / Claude"}
-            </span>
-          </div>
-          <span className={`model-check-stat tone-${agStatus.tone}`}>
-            <StatusGlyph status={agStatus.tone} />
-            <span>{agStatus.badgeText}</span>
-          </span>
-        </div>
-
-        <div className={`model-check-row tone-${codexStatus.tone}`}>
-          <div className="model-check-meta">
-            <span className="model-check-name">ChatGPT / Codex</span>
-            <span className="model-check-sub">
-              {codexStatus.detailText || "Ответ модели и локальные проекты"}
-            </span>
-          </div>
-          <span className={`model-check-stat tone-${codexStatus.tone}`}>
-            <StatusGlyph status={codexStatus.tone} />
-            <span>{codexStatus.badgeText}</span>
-          </span>
-        </div>
+      <div className={`model-check-list${displayedServices.length >= 3 ? " dense" : ""}`}>
+        {displayedServices.map((svc) => {
+          const item = findItem(result, svc);
+          const status = resolveRowStatus(item, checking);
+          const meta = SERVICE_META[svc];
+          return (
+            <div
+              key={svc}
+              className={`model-check-row tone-${status.tone}`}
+              title={item?.technical_detail || undefined}
+            >
+              <div className="model-check-meta">
+                <span className="model-check-name">{item?.label || meta.title}</span>
+                <span className="model-check-sub">
+                  {status.detailText || meta.fallbackSub}
+                </span>
+              </div>
+              <span className={`model-check-stat tone-${status.tone}`}>
+                <StatusGlyph status={status.tone} />
+                <span>{status.badgeText}</span>
+              </span>
+            </div>
+          );
+        })}
       </div>
 
       <div className="model-check-footer">

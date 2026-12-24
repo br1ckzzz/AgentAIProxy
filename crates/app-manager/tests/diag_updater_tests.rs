@@ -257,6 +257,69 @@ fn live_system_conflict_scan_completes_with_summary() {
 }
 
 #[test]
+fn foreign_nrpt_assessment_detects_dead_alive_and_group_policy_rules() {
+    use agent_ai_proxy_dns_engine::nrpt_native::{ForeignNrptRule, nrpt_namespace_overlaps_domain};
+
+    assert!(nrpt_namespace_overlaps_domain(
+        ".",
+        "cloudcode-pa.googleapis.com"
+    ));
+    assert!(nrpt_namespace_overlaps_domain(
+        ".googleapis.com",
+        "cloudcode-pa.googleapis.com"
+    ));
+    assert!(!nrpt_namespace_overlaps_domain(
+        ".googleapis.com",
+        "notgoogleapis.com"
+    ));
+    assert!(nrpt_namespace_overlaps_domain(
+        "api.openai.com",
+        "api.openai.com"
+    ));
+    assert!(!nrpt_namespace_overlaps_domain(
+        "api.openai.com",
+        "sub.api.openai.com"
+    ));
+
+    let rules = vec![
+        ForeignNrptRule {
+            key_name: "{DEAD-RULE}".to_string(),
+            comment: Some("OldVPN".to_string()),
+            namespaces: vec![".googleapis.com".to_string()],
+            dns_servers: vec!["198.51.100.1".to_string()],
+            is_group_policy: false,
+        },
+        ForeignNrptRule {
+            key_name: "{ALIVE-RULE}".to_string(),
+            comment: Some("CustomDNS".to_string()),
+            namespaces: vec!["api.openai.com".to_string()],
+            dns_servers: vec!["1.1.1.1".to_string()],
+            is_group_policy: false,
+        },
+        ForeignNrptRule {
+            key_name: "{GPO-RULE}".to_string(),
+            comment: None,
+            namespaces: vec![".".to_string()],
+            dns_servers: vec!["10.0.0.53".to_string()],
+            is_group_policy: true,
+        },
+        ForeignNrptRule {
+            key_name: "{UNRELATED}".to_string(),
+            comment: Some("CorpIntranet".to_string()),
+            namespaces: vec![".corp.local".to_string()],
+            dns_servers: vec!["10.0.0.1".to_string()],
+            is_group_policy: false,
+        },
+    ];
+
+    let warnings = diagnostics::assess_foreign_nrpt_rules(&rules, |srv| srv == "1.1.1.1");
+    assert_eq!(warnings.len(), 3);
+    assert!(warnings[0].contains("OldVPN") && warnings[0].contains("не отвечают"));
+    assert!(warnings[1].contains("CustomDNS") && warnings[1].contains("перенаправляет"));
+    assert!(warnings[2].contains("Group Policy NRPT"));
+}
+
+#[test]
 fn client_audit_reports_clean_and_drifted_apps() {
     let dir = TempDir::new().unwrap();
     let cfg_path = dir.path().join("settings.json");

@@ -2,8 +2,9 @@ use std::fs::OpenOptions;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_ai_proxy_app_manager::recovery::{RecoveryOptions, RecoveryReport, recover_internet};
 use agent_ai_proxy_app_manager::updater::{
@@ -24,6 +25,22 @@ use crate::{DesktopError, Result};
 use super::helpers::*;
 use super::types::*;
 use super::*;
+
+/// Pure helper determining whether a background update check is due given the last successful
+/// check timestamp (in Unix seconds) and the minimum cooldown interval.
+pub fn should_run_background_update_check(
+    last_checked_unix: Option<i64>,
+    now_unix: i64,
+    min_interval_secs: i64,
+) -> bool {
+    let Some(last) = last_checked_unix else {
+        return true;
+    };
+    if last <= 0 || now_unix < last {
+        return true;
+    }
+    now_unix.saturating_sub(last) >= min_interval_secs.max(0)
+}
 
 impl AppCoordinator {
     /// Test-only helper to seed cached authoritative release metadata without network calls.
@@ -111,9 +128,138 @@ impl AppCoordinator {
         {
             let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
             flags.latest_update = Some(status.clone());
+            flags.last_bg_update_attempt_at = Some(Instant::now());
         }
         self.emit_event(EVENT_UPDATE_STATUS, &status);
+        self.refresh_tray_now();
         Ok(status)
+    }
+
+    /// Performs a quiet background check against GitHub Releases.
+    ///
+    /// Respects a minimum cooldown to avoid hitting GitHub API rate limits and never overwrites
+    /// previously detected release info or spams errors when offline.
+    pub async fn check_updates_background(&self) -> Option<UpdateStatus> {
+        if self.is_test {
+            return None;
+        }
+
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let now_inst = Instant::now();
+
+        {
+            let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(prev_attempt) = flags.last_bg_update_attempt_at
+                && now_inst.saturating_duration_since(prev_attempt) < UPDATE_CHECK_MIN_COOLDOWN
+            {
+                return None;
+            }
+            let last_checked_unix = flags
+                .latest_update
+                .as_ref()
+                .filter(|u| u.error.is_none())
+                .map(|u| u.checked_at_unix);
+            if !should_run_background_update_check(
+                last_checked_unix,
+                now_unix,
+                UPDATE_CHECK_MIN_COOLDOWN.as_secs() as i64,
+            ) {
+                return None;
+            }
+            flags.last_bg_update_attempt_at = Some(now_inst);
+        }
+
+        let (check_pre, pat_ref) = {
+            let cfg = self.snapshot_config();
+            (cfg.check_prereleases, cfg.github_pat_secret_ref)
+        };
+        let pat = match pat_ref {
+            Some(ref key) => self.secrets.get(key).ok().flatten(),
+            None => None,
+        };
+
+        let local_proxy = format!("http://127.0.0.1:{}", self.bridge.bound_port());
+        let status = check_github_release_with_proxy(
+            DEFAULT_GITHUB_REPO,
+            env!("CARGO_PKG_VERSION"),
+            check_pre,
+            pat.as_deref(),
+            Some(local_proxy.as_str()),
+        )
+        .await;
+
+        if let Some(ref err) = status.error {
+            self.logger.push(
+                LogLevel::Debug,
+                "Updater",
+                format!("Фоновая проверка обновлений пропущена: {err}"),
+            );
+            return None;
+        }
+
+        let newly_found_version = {
+            let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
+            let prev_version = flags
+                .latest_update
+                .as_ref()
+                .filter(|u| u.update_available && u.error.is_none())
+                .and_then(|u| u.latest_version.clone());
+            flags.latest_update = Some(status.clone());
+            if status.update_available && status.latest_version != prev_version {
+                status.latest_version.clone()
+            } else {
+                None
+            }
+        };
+
+        self.emit_event(EVENT_UPDATE_STATUS, &status);
+        if let Some(ver) = newly_found_version {
+            self.logger.push(
+                LogLevel::Info,
+                "Updater",
+                format!(
+                    "Доступно обновление AgentAIProxy {ver} (текущая v{})",
+                    status.current_version
+                ),
+            );
+            self.refresh_tray_now();
+        }
+        Some(status)
+    }
+
+    pub(super) fn spawn_periodic_update_checker(
+        self: &Arc<Self>,
+        mut stop_rx: watch::Receiver<bool>,
+    ) {
+        let coord = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(UPDATE_CHECK_STARTUP_DELAY) => {}
+            }
+
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                let _ = coord.check_updates_background().await;
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(UPDATE_CHECK_INTERVAL) => {}
+                }
+            }
+        });
     }
 
     pub async fn download_and_apply_update(
@@ -308,10 +454,26 @@ impl AppCoordinator {
         .map_err(|e| DesktopError::InvalidInput(format!("recovery task failed: {e}")))?;
 
         if !dry_run {
+            self.bridge.set_kill_switch(false);
+            self.bridge.set_full_proxy_mode(false);
+            self.bridge.set_paused(true);
+            self.bridge.disconnect_active_connections();
+            self.stop_xray_sidecar().await;
+
             {
                 let mut client_guard = self.elevated_client.lock().await;
                 *client_guard = None;
             }
+            let updated = {
+                let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+                cfg.wintun_enabled = false;
+                cfg.kill_switch_enabled = false;
+                cfg.route_pinned = false;
+                cfg.routing.proxy_all_foreign = false;
+                cfg.clone()
+            };
+            *self.routing.write().unwrap_or_else(|p| p.into_inner()) = updated.routing.clone();
+            self.dns_router.clear_cache();
             {
                 let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
                 flags.windows_pac_enabled = false;
@@ -319,19 +481,13 @@ impl AppCoordinator {
                 flags.split_wintun_enabled = false;
                 flags.system_nrpt_enabled = false;
                 flags.winws_active = false;
+                flags.bridge_paused = true;
                 flags.route_verified = false;
+                flags.target_label = "отключён (напрямую)".to_string();
                 flags.exit_ip = None;
                 flags.exit_country = None;
                 flags.last_latency_ms = None;
             }
-            let updated = {
-                let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
-                cfg.wintun_enabled = false;
-                cfg.kill_switch_enabled = false;
-                cfg.route_pinned = false;
-                cfg.clone()
-            };
-            self.bridge.set_kill_switch(false);
             let _ = self.persist_config(&updated);
             self.emit_route_state();
         }

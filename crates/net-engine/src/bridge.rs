@@ -64,6 +64,7 @@ struct BridgeState {
     traffic: Mutex<VecDeque<TrafficEvent>>,
     traffic_tx: broadcast::Sender<TrafficEvent>,
     traffic_seq: AtomicU64,
+    disconnect_tx: watch::Sender<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +135,15 @@ impl BridgeState {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .classify(host)
+    }
+
+    fn is_direct_bypass(&self, normalized_host: &str) -> bool {
+        self.routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .direct_bypass_domains
+            .iter()
+            .any(|r| r.matches(normalized_host))
     }
 
     fn set_full_proxy_mode(&self, enabled: bool) -> bool {
@@ -222,7 +232,10 @@ impl BridgeState {
         let mut action = self.classify(host);
         if action == RouteAction::Direct && self.full_proxy_mode() {
             let normalized = normalize_host(host);
-            if !normalized.is_empty() && !is_local_or_private_host(&normalized) {
+            if !normalized.is_empty()
+                && !is_local_or_private_host(&normalized)
+                && !self.is_direct_bypass(&normalized)
+            {
                 action = RouteAction::Proxy;
             }
         }
@@ -263,17 +276,30 @@ impl BridgeState {
         ClientActionDecision::Allow(action)
     }
 
+    fn subscribe_disconnect(&self) -> watch::Receiver<u64> {
+        self.disconnect_tx.subscribe()
+    }
+
+    fn disconnect_active_connections(&self) {
+        self.disconnect_tx.send_modify(|epoch| {
+            *epoch = epoch.wrapping_add(1);
+        });
+    }
+
     fn pac_script(&self, browser_fallback: bool) -> String {
         let kill_switch = self.kill_switch_enabled();
         if self.is_paused() && !kill_switch {
             return "function FindProxyForURL(url, host) {\n  return \"DIRECT\";\n}\n".to_string();
         }
         let routing = self.routing.read().unwrap_or_else(|p| p.into_inner());
+        // System `/proxy.pac` must NEVER be flipped into full-proxy mode by a single browser
+        // extension's local `full_proxy_mode` toggle — otherwise Firefox, Edge, Windows Update,
+        // and OCSP checks across the whole OS get pulled into the tunnel.
         generate_pac_with_options(
             &routing,
             self.bound_port,
             browser_fallback && !kill_switch,
-            self.full_proxy_mode(),
+            false,
         )
     }
 }
@@ -374,6 +400,7 @@ impl LocalProxyBridge {
             None => None,
         };
         let (traffic_tx, _) = broadcast::channel(TRAFFIC_BROADCAST_CAP);
+        let (disconnect_tx, _) = watch::channel(0u64);
 
         let state = Arc::new(BridgeState {
             bound_port,
@@ -392,6 +419,7 @@ impl LocalProxyBridge {
             traffic: Mutex::new(VecDeque::with_capacity(MAX_TRAFFIC_RING)),
             traffic_tx,
             traffic_seq: AtomicU64::new(0),
+            disconnect_tx,
         });
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -524,7 +552,19 @@ impl LocalProxyBridge {
         self.state.set_probing(probing);
     }
 
+    /// Aborts all currently active proxied/relayed tunnels so clients drop stale keep-alive
+    /// connections and immediately reopen sockets on the new route or directly on the normal NIC.
+    pub fn disconnect_active_connections(&self) {
+        let active = self.active_connections();
+        self.state.disconnect_active_connections();
+        self.state.log(
+            LogLevel::Info,
+            format!("Disconnected active bridge relay connections (active={active})"),
+        );
+    }
+
     pub fn shutdown(&self) {
+        self.state.disconnect_active_connections();
         let _ = self.shutdown_tx.send(true);
     }
 }
@@ -695,12 +735,32 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
             };
             let changed = state.set_full_proxy_mode(enabled);
             if changed {
+                let caller = header_lines
+                    .iter()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("user-agent")
+                            .then(|| v.trim())
+                    })
+                    .unwrap_or("unknown");
+                let origin = header_lines
+                    .iter()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("origin").then(|| v.trim())
+                    })
+                    .unwrap_or("-");
                 state.log(
                     LogLevel::Info,
                     if enabled {
-                        "Browser extension enabled temporary full-browser proxy mode (login helper)"
+                        format!(
+                            "Browser extension enabled temporary full-browser proxy mode (origin={origin}, ua={caller})"
+                        )
                     } else {
-                        "Browser extension restored selective AI-domain routing mode"
+                        format!(
+                            "Browser extension restored selective AI-domain routing mode (origin={origin})"
+                        )
                     },
                 );
             }
@@ -743,6 +803,7 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
             }
         };
 
+        let mut disconnect_rx = state.subscribe_disconnect();
         let dial_start = Instant::now();
         let mut upstream = match dial_for_action(state, action, &dest_host, dest_port).await {
             Ok(s) => {
@@ -772,13 +833,20 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
             }
         };
 
+        if disconnect_rx.has_changed().unwrap_or(false) {
+            return Ok(());
+        }
+
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
         client.flush().await?;
 
         let mut inbound = PrefixedStream::new(leftover, client);
-        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await;
+        tokio::select! {
+            _ = disconnect_rx.changed() => {}
+            _ = tokio::io::copy_bidirectional(&mut inbound, &mut upstream) => {}
+        }
         return Ok(());
     }
 
@@ -806,6 +874,7 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
         }
     };
 
+    let mut disconnect_rx = state.subscribe_disconnect();
     let dial_start = Instant::now();
     let mut upstream = match dial_for_action(state, action, &dest_host, dest_port).await {
         Ok(s) => {
@@ -833,6 +902,10 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
         }
     };
 
+    if disconnect_rx.has_changed().unwrap_or(false) {
+        return Ok(());
+    }
+
     let rewritten = rewrite_http_request(
         method,
         &path_and_query,
@@ -844,7 +917,10 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
     upstream.flush().await?;
 
     let mut inbound = PrefixedStream::new(leftover, client);
-    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await;
+    tokio::select! {
+        _ = disconnect_rx.changed() => {}
+        _ = tokio::io::copy_bidirectional(&mut inbound, &mut upstream) => {}
+    }
     Ok(())
 }
 
@@ -943,6 +1019,7 @@ async fn handle_socks5_client(mut client: TcpStream, state: &BridgeState) -> Res
         }
     };
 
+    let mut disconnect_rx = state.subscribe_disconnect();
     let dial_start = Instant::now();
     let mut upstream = match dial_for_action(state, action, &dest_host, dest_port).await {
         Ok(s) => {
@@ -972,12 +1049,19 @@ async fn handle_socks5_client(mut client: TcpStream, state: &BridgeState) -> Res
         }
     };
 
+    if disconnect_rx.has_changed().unwrap_or(false) {
+        return Ok(());
+    }
+
     client
         .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await?;
     client.flush().await?;
 
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    tokio::select! {
+        _ = disconnect_rx.changed() => {}
+        _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+    }
     Ok(())
 }
 

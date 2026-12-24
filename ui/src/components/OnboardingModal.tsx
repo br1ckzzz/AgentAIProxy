@@ -75,15 +75,61 @@ const EXTENDED_FEATURES = [
 const QUICK_HINTS = [
   {
     title: "1. Всё готово сразу",
-    desc: "Мост, PAC и окружение включаются автоматически.",
+    desc: "Мост, селективный PAC и защита включаются автоматически.",
   },
   {
     title: "2. Запустите программу",
-    desc: "Ярлыки сохраняют родные иконки программ.",
+    desc: "ИИ-приложения получают прокси изолированно, обычные сайты идут напрямую.",
   },
   {
     title: "3. Аварийный откат",
-    desc: "Кнопка «Восстановить интернет» вернёт всё обратно.",
+    desc: "Кнопка «Восстановить интернет» сбросит мост, сокеты и DNS-кэш.",
+  },
+];
+
+interface ErrorRefItem {
+  code: string;
+  title: string;
+  scope: "account" | "network";
+  cause: string;
+  action: string;
+}
+
+const ERROR_REFERENCE: ReadonlyArray<ErrorRefItem> = [
+  {
+    code: "#3501 · SUBSCRIPTION_REQUIRED",
+    title: "Нет доступа или лицензии у аккаунта",
+    scope: "account",
+    cause: "Сетевой обход уже сработал — ограничение стоит на самом аккаунте сервиса.",
+    action: "Проверьте активный план/подписку или переключите аккаунт во вкладке «Аккаунты».",
+  },
+  {
+    code: "Verification Required · Not eligible",
+    title: "Требуется подтверждение профиля",
+    scope: "account",
+    cause: "Сервис принял IP, но просит подтвердить возраст/личность или сменить регион профиля.",
+    action: "Пройдите проверку аккаунта Google (ссылки ниже) или войдите в другой аккаунт.",
+  },
+  {
+    code: "Quota exceeded · 429 · Rate limit",
+    title: "Исчерпан лимит запросов модели",
+    scope: "account",
+    cause: "Закончилась доступная квота выбранной модели на текущем аккаунте.",
+    action: "Подождите сброса окна лимита, выберите другую модель или переключите аккаунт.",
+  },
+  {
+    code: "Region not supported · 403",
+    title: "Сервер выхода в заблокированном регионе",
+    scope: "network",
+    cause: "Выбранный прокси-узел определяется в неподдерживаемой стране или сайт открыт мимо расширения.",
+    action: "Нажмите «Автоподбор» / выберите другой узел, а для браузера включите наше расширение.",
+  },
+  {
+    code: "Зависание сети · конфликт VPN / DNS",
+    title: "Сторонний VPN или старый DNS-кэш",
+    scope: "network",
+    cause: "Чужой VPN/NRPT перехватывает ИИ-домены или в ОС остались старые DNS-записи.",
+    action: "Откройте «Диагностику» для проверки конфликтов или нажмите «Восстановить интернет».",
   },
 ];
 
@@ -114,11 +160,13 @@ export function OnboardingModal({
 }: OnboardingModalProps) {
   const [dontShowAgain, setDontShowAgain] = useState(true);
   const [selectedMode, setSelectedMode] = useState<UiMode>(currentMode);
+  const [activeView, setActiveView] = useState<"guide" | "errors">("guide");
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
       setSelectedMode(currentMode);
+      setActiveView("guide");
     }
   }, [open, currentMode]);
 
@@ -194,113 +242,66 @@ export function OnboardingModal({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            aria-label="Закрыть гид"
-            onClick={() => onClose(dontShowAgain)}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
-              <path d="M18 6L6 18" />
-              <path d="M6 6l12 12" />
-            </svg>
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div className="segmented" role="tablist" aria-label="Раздел гида">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeView === "guide"}
+                className={`segmented-btn${activeView === "guide" ? " active" : ""}`}
+                onClick={() => setActiveView("guide")}
+              >
+                Гид
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeView === "errors"}
+                className={`segmented-btn${activeView === "errors" ? " active" : ""}`}
+                onClick={() => setActiveView("errors")}
+              >
+                Справочник ошибок
+              </button>
+            </div>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              aria-label="Закрыть гид"
+              onClick={() => onClose(dontShowAgain)}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                <path d="M18 6L6 18" />
+                <path d="M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
         </div>
 
-        {/* Mode selection cards */}
-        <div className="onboarding-mode-grid" role="radiogroup" aria-label="Выбор режима интерфейса">
-          <button
-            type="button"
-            role="radio"
-            aria-checked={selectedMode === "simple"}
-            className={`onboarding-mode-card${selectedMode === "simple" ? " selected" : ""}`}
-            onClick={() => setSelectedMode("simple")}
-          >
-            <div className="onboarding-mode-head">
-              <span className="onboarding-mode-title">Простой</span>
-              <span className="pill pill-accent">Рекомендуется</span>
-            </div>
-            <p className="onboarding-mode-desc">
-              Компактное окно без лишних кнопок — основные функции включаются сразу сами.
+        {activeView === "errors" ? (
+          <div className="error-ref-panel" role="tabpanel" aria-label="Справочник ошибок">
+            <p className="card-subtitle" style={{ margin: 0 }}>
+              Часть ошибок выставляет сам провайдер на стороне аккаунта — в таких случаях сетевой
+              обход уже работает и переустановка программы не требуется.
             </p>
-            <ul className="onboarding-mode-list">
-              {SIMPLE_FEATURES.map((text) => (
-                <li key={text}>
-                  <CheckOutlineIcon />
-                  <span>{text}</span>
-                </li>
-              ))}
-            </ul>
-          </button>
-
-          <button
-            type="button"
-            role="radio"
-            aria-checked={selectedMode === "extended"}
-            className={`onboarding-mode-card${selectedMode === "extended" ? " selected" : ""}`}
-            onClick={() => setSelectedMode("extended")}
-          >
-            <div className="onboarding-mode-head">
-              <span className="onboarding-mode-title">Расширенный</span>
-              <span className="pill">Полный контроль</span>
-            </div>
-            <p className="onboarding-mode-desc">
-              Компактный командный центр (960×640) с тонкими настройками сети и журналом.
-            </p>
-            <ul className="onboarding-mode-list">
-              {EXTENDED_FEATURES.map((text) => (
-                <li key={text}>
-                  <CheckOutlineIcon />
-                  <span>{text}</span>
-                </li>
-              ))}
-            </ul>
-          </button>
-        </div>
-
-        {/* 3 short hints */}
-        <div className="onboarding-hints-row">
-          {QUICK_HINTS.map((hint) => (
-            <div key={hint.title} className="onboarding-hint-card">
-              <div className="onboarding-step-title">{hint.title}</div>
-              <div className="onboarding-step-desc">{hint.desc}</div>
-            </div>
-          ))}
-        </div>
-
-        {/* Collapsible reference details: sections & Google region links */}
-        <details className="onboarding-more">
-          <summary>Разделы программы и проверка региона Google-аккаунта</summary>
-          <div className="onboarding-more-body">
-            <div className="onboarding-sections-grid">
-              {GUIDE_SECTIONS.map((sec) => (
-                <button
-                  key={sec.id}
-                  type="button"
-                  className="onboarding-section-card"
-                  onClick={() => {
-                    onSelectMode?.("extended");
-                    onClose(dontShowAgain);
-                    if (onSelectTab) {
-                      onSelectTab(sec.id);
-                    } else if (sec.id === "connection") {
-                      onOpenConnection();
-                    }
-                  }}
-                >
-                  <span className="onboarding-section-title">{sec.title}</span>
-                  <span className="onboarding-section-desc">{sec.desc}</span>
-                </button>
+            <div className="error-ref-list">
+              {ERROR_REFERENCE.map((item) => (
+                <div key={item.code} className="error-ref-item">
+                  <div className="error-ref-head">
+                    <span className="error-ref-title">{item.title}</span>
+                    <span
+                      className={`pill ${item.scope === "account" ? "pill-warn" : "pill-accent"}`}
+                    >
+                      {item.scope === "account" ? "Аккаунт" : "Сеть"}
+                    </span>
+                  </div>
+                  <code className="mono error-ref-code">{item.code}</code>
+                  <div className="onboarding-step-desc">{item.cause}</div>
+                  <div className="error-ref-action">{item.action}</div>
+                </div>
               ))}
             </div>
-
             <div className="onboarding-region-box">
-              <div className="onboarding-step-title">
-                Google / Antigravity пишет «страна не поддерживается»?
-              </div>
-              <div className="onboarding-step-desc">
-                Google проверяет не только IP, но и страну самого аккаунта (возраст 18+):
-              </div>
+              <div className="onboarding-step-title">Проверка и смена региона Google-аккаунта</div>
               <div className="onboarding-links">
                 {GOOGLE_REGION_LINKS.map((item) => (
                   <div key={item.id} className="onboarding-link-row">
@@ -320,7 +321,124 @@ export function OnboardingModal({
               </div>
             </div>
           </div>
-        </details>
+        ) : (
+          <>
+            {/* Mode selection cards */}
+            <div className="onboarding-mode-grid" role="radiogroup" aria-label="Выбор режима интерфейса">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={selectedMode === "simple"}
+                className={`onboarding-mode-card${selectedMode === "simple" ? " selected" : ""}`}
+                onClick={() => setSelectedMode("simple")}
+              >
+                <div className="onboarding-mode-head">
+                  <span className="onboarding-mode-title">Простой</span>
+                  <span className="pill pill-accent">Рекомендуется</span>
+                </div>
+                <p className="onboarding-mode-desc">
+                  Компактное окно без лишних кнопок — основные функции включаются сразу сами.
+                </p>
+                <ul className="onboarding-mode-list">
+                  {SIMPLE_FEATURES.map((text) => (
+                    <li key={text}>
+                      <CheckOutlineIcon />
+                      <span>{text}</span>
+                    </li>
+                  ))}
+                </ul>
+              </button>
+
+              <button
+                type="button"
+                role="radio"
+                aria-checked={selectedMode === "extended"}
+                className={`onboarding-mode-card${selectedMode === "extended" ? " selected" : ""}`}
+                onClick={() => setSelectedMode("extended")}
+              >
+                <div className="onboarding-mode-head">
+                  <span className="onboarding-mode-title">Расширенный</span>
+                  <span className="pill">Полный контроль</span>
+                </div>
+                <p className="onboarding-mode-desc">
+                  Компактный командный центр (960×640) с тонкими настройками сети и журналом.
+                </p>
+                <ul className="onboarding-mode-list">
+                  {EXTENDED_FEATURES.map((text) => (
+                    <li key={text}>
+                      <CheckOutlineIcon />
+                      <span>{text}</span>
+                    </li>
+                  ))}
+                </ul>
+              </button>
+            </div>
+
+            {/* 3 short hints */}
+            <div className="onboarding-hints-row">
+              {QUICK_HINTS.map((hint) => (
+                <div key={hint.title} className="onboarding-hint-card">
+                  <div className="onboarding-step-title">{hint.title}</div>
+                  <div className="onboarding-step-desc">{hint.desc}</div>
+                </div>
+              ))}
+            </div>
+
+            {/* Collapsible reference details: sections & Google region links */}
+            <details className="onboarding-more">
+              <summary>Разделы программы и проверка региона Google-аккаунта</summary>
+              <div className="onboarding-more-body">
+                <div className="onboarding-sections-grid">
+                  {GUIDE_SECTIONS.map((sec) => (
+                    <button
+                      key={sec.id}
+                      type="button"
+                      className="onboarding-section-card"
+                      onClick={() => {
+                        onSelectMode?.("extended");
+                        onClose(dontShowAgain);
+                        if (onSelectTab) {
+                          onSelectTab(sec.id);
+                        } else if (sec.id === "connection") {
+                          onOpenConnection();
+                        }
+                      }}
+                    >
+                      <span className="onboarding-section-title">{sec.title}</span>
+                      <span className="onboarding-section-desc">{sec.desc}</span>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="onboarding-region-box">
+                  <div className="onboarding-step-title">
+                    Google / Antigravity пишет «страна не поддерживается»?
+                  </div>
+                  <div className="onboarding-step-desc">
+                    Google проверяет не только IP, но и страну самого аккаунта (возраст 18+):
+                  </div>
+                  <div className="onboarding-links">
+                    {GOOGLE_REGION_LINKS.map((item) => (
+                      <div key={item.id} className="onboarding-link-row">
+                        <div className="onboarding-link-meta">
+                          <span className="onboarding-link-label">{item.label}</span>
+                          <code className="mono onboarding-link-url">{item.url}</code>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => void handleCopyLink(item.id, item.url)}
+                        >
+                          {copiedId === item.id ? "Скопировано" : "Копировать"}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </details>
+          </>
+        )}
 
         <div
           className="modal-footer"

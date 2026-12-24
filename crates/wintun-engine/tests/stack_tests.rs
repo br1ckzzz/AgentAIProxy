@@ -183,6 +183,90 @@ fn pid_allowlist_relays_matching_exe_and_bypasses_others() {
 }
 
 #[test]
+fn default_mode_excludes_browsers_and_relays_ai_processes() {
+    let table = FakeIpTable::new();
+    let dst = table.assign("api.openai.com");
+    let pkt = build_ipv4_tcp_syn(Ipv4Addr::new(198, 18, 0, 1), 56100, dst, 443);
+
+    for browser in [
+        "chrome.exe",
+        "Opera_GX.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "discord.exe",
+    ] {
+        let decision = handle_ipv4_packet_with_pid_lookup(&pkt, &table, None, |_, _, _, _| {
+            Some(browser.to_string())
+        });
+        assert_eq!(
+            decision,
+            PacketDecision::BypassDirect {
+                domain: "api.openai.com".into(),
+                port: 443
+            },
+            "expected `{browser}` to bypass Split-TUN by default"
+        );
+    }
+
+    for ai_app in [
+        Some("codex.exe"),
+        Some("Antigravity.exe"),
+        Some("language_server_windows_x64.exe"),
+        None,
+    ] {
+        let decision = handle_ipv4_packet_with_pid_lookup(&pkt, &table, None, |_, _, _, _| {
+            ai_app.map(str::to_string)
+        });
+        assert_eq!(
+            decision,
+            PacketDecision::RelayTcp {
+                domain: "api.openai.com".into(),
+                port: 443
+            },
+            "expected `{ai_app:?}` to relay through Split-TUN by default"
+        );
+    }
+}
+
+#[test]
+fn pid_filter_supports_wildcards_and_exclusions() {
+    let table = FakeIpTable::new();
+    let dst = table.assign("cloudcode-pa.googleapis.com");
+    let pkt = build_ipv4_tcp_syn(Ipv4Addr::new(198, 18, 0, 1), 56200, dst, 443);
+
+    let wildcard_allow = vec!["language_server*.exe".to_string(), "codex*.exe".to_string()];
+    assert_eq!(
+        handle_ipv4_packet_with_pid_lookup(&pkt, &table, Some(&wildcard_allow), |_, _, _, _| {
+            Some("C:\\Program Files\\Antigravity\\language_server_windows_x64.exe".to_string())
+        }),
+        PacketDecision::RelayTcp {
+            domain: "cloudcode-pa.googleapis.com".into(),
+            port: 443
+        }
+    );
+
+    let exclude_only = vec!["!docker.exe".to_string()];
+    assert_eq!(
+        handle_ipv4_packet_with_pid_lookup(&pkt, &table, Some(&exclude_only), |_, _, _, _| {
+            Some("docker.exe".to_string())
+        }),
+        PacketDecision::BypassDirect {
+            domain: "cloudcode-pa.googleapis.com".into(),
+            port: 443
+        }
+    );
+    assert_eq!(
+        handle_ipv4_packet_with_pid_lookup(&pkt, &table, Some(&exclude_only), |_, _, _, _| {
+            Some("codex.exe".to_string())
+        }),
+        PacketDecision::RelayTcp {
+            domain: "cloudcode-pa.googleapis.com".into(),
+            port: 443
+        }
+    );
+}
+
+#[test]
 fn router_rejects_bare_or_missing_wintun_dll_path() {
     let table = Arc::new(FakeIpTable::new());
     let bare = SplitTunConfig {

@@ -18,6 +18,8 @@ interface SidebarProps {
   onApplyUpdate: () => void;
   onSaveGithubPat: (pat: string | null) => Promise<void>;
   onOpenGuide?: () => void;
+  updateModalOpen?: boolean;
+  onUpdateModalOpenChange?: (open: boolean) => void;
 }
 
 const NAV_ITEMS: Array<{
@@ -157,13 +159,30 @@ export function Sidebar({
   onApplyUpdate,
   onSaveGithubPat,
   onOpenGuide,
+  updateModalOpen: controlledUpdateModalOpen,
+  onUpdateModalOpenChange,
 }: SidebarProps) {
-  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [internalUpdateModalOpen, setInternalUpdateModalOpen] = useState(false);
+  const updateModalOpen = controlledUpdateModalOpen ?? internalUpdateModalOpen;
+  const setUpdateModalOpen = (next: boolean) => {
+    if (onUpdateModalOpenChange) {
+      onUpdateModalOpenChange(next);
+    } else {
+      setInternalUpdateModalOpen(next);
+    }
+  };
   const [patInput, setPatInput] = useState("");
   const [showPat, setShowPat] = useState(false);
   const [savingPat, setSavingPat] = useState(false);
 
-  const hasUpdate = Boolean(updateStatus?.update_available);
+  const hasUpdate = Boolean(updateStatus?.update_available && !updateStatus?.error);
+  const lastCheckedLabel =
+    updateStatus && updateStatus.checked_at_unix > 0
+      ? new Date(updateStatus.checked_at_unix * 1000).toLocaleTimeString("ru-RU", {
+          hour: "2-digit",
+          minute: "2-digit",
+        })
+      : null;
   const isSimple = uiMode === "simple";
   const visibleItems = isSimple ? NAV_ITEMS.filter((item) => item.simpleVisible) : NAV_ITEMS;
 
@@ -332,6 +351,10 @@ export function Sidebar({
               {githubPatConfigured && (
                 <span className="pill pill-success">GitHub PAT сохранён (DPAPI)</span>
               )}
+            </div>
+            <div style={{ fontSize: "11.5px", color: "var(--muted)", marginTop: -4 }}>
+              Автоматическая проверка обновлений выполняется в фоне раз в 6 часов
+              {lastCheckedLabel ? ` · последняя проверка в ${lastCheckedLabel}` : ""}.
             </div>
 
             <div className="field">

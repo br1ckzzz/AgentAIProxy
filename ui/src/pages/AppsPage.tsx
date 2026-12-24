@@ -365,9 +365,12 @@ export function AppsPage({
       setRecoveryPreview(null);
       await Promise.all([onRefreshState(), onScanApps()]);
       if (report.succeeded) {
+        const hadProxyEnv = report.actions.some((a) => a.includes("HKCU\\Environment"));
         onNotify(
           "success",
-          `Интернет восстановлен (${report.actions.length} действий выполнено без ошибок).`,
+          hadProxyEnv
+            ? `Интернет восстановлен (${report.actions.length} действий). Программы, открытые при активном Proxy ENV, перезапустите для прямого подключения.`
+            : `Интернет восстановлен (${report.actions.length} действий): мост остановлен, активные соединения сброшены, DNS-кэш очищен.`,
         );
       } else {
         onNotify(
@@ -460,6 +463,7 @@ export function AppsPage({
           result={modelCheckResult}
           checking={checkingModels}
           onCheck={() => void handleCheckModelsLocal()}
+          apps={apps}
           variant="compact"
         />
       </div>

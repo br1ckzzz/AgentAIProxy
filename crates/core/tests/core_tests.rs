@@ -68,6 +68,102 @@ fn routing_keeps_ru_and_loopback_direct_and_routes_ai_domains() {
         routing.classify("antigravity-ide-auto-updater-974169037036.us-central1.run.app"),
         RouteAction::Proxy
     );
+    assert_eq!(
+        routing.classify("alkalimakersuite-pa.clients6.google.com"),
+        RouteAction::Proxy
+    );
+    assert_eq!(
+        routing.classify("webchannel-alkalimakersuite-pa.clients6.google.com"),
+        RouteAction::Proxy
+    );
+    assert_eq!(
+        routing.classify("antigravity-pa.googleapis.com"),
+        RouteAction::Proxy
+    );
+    assert_eq!(
+        routing.classify("jetski-webchannel.googleapis.com"),
+        RouteAction::Proxy
+    );
+    assert_eq!(routing.classify("ai.studio"), RouteAction::Proxy);
+    assert_eq!(
+        routing.classify("generativelanguage.googleapis.com"),
+        RouteAction::Proxy
+    );
+    assert_eq!(
+        routing.classify("oauth2.googleapis.com"),
+        RouteAction::Proxy
+    );
+    assert_eq!(routing.classify("www.googleapis.com"), RouteAction::Proxy);
+
+    let default_cfg = AppConfig::default();
+    assert!(default_cfg.dns_servers.iter().any(|s| s.id == "pereval"));
+    assert!(
+        default_cfg
+            .dns_servers
+            .iter()
+            .any(|s| s.id == "magicdns-alt")
+    );
+
+    // Heavy non-AI Google / browser hosts must stay Direct so they never congest the AI tunnel
+    for non_ai_host in [
+        "storage.googleapis.com",
+        "youtube.googleapis.com",
+        "youtubei.googleapis.com",
+        "fonts.googleapis.com",
+        "safebrowsing.googleapis.com",
+        "update.googleapis.com",
+        "drive.googleapis.com",
+        "maps.googleapis.com",
+        "clients6.google.com",
+        "play.googleapis.com",
+    ] {
+        assert_eq!(
+            routing.classify(non_ai_host),
+            RouteAction::Direct,
+            "expected non-AI host `{non_ai_host}` to remain Direct"
+        );
+    }
+}
+
+#[test]
+fn config_store_migrates_legacy_blanket_googleapis_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ConfigStore::new(tmp.path().to_path_buf());
+    let mut cfg = AppConfig::default();
+    cfg.routing.ai_domains = vec![
+        DomainRule::suffix("googleapis.com"),
+        DomainRule::suffix("clients6.google.com"),
+        DomainRule::suffix("openai.com"),
+    ];
+    store.save_atomic(&cfg).unwrap();
+
+    let loaded = store.load_or_default().unwrap();
+    assert_eq!(
+        loaded.routing.classify("storage.googleapis.com"),
+        RouteAction::Direct
+    );
+    assert_eq!(
+        loaded.routing.classify("youtube.googleapis.com"),
+        RouteAction::Direct
+    );
+    assert_eq!(
+        loaded.routing.classify("clients6.google.com"),
+        RouteAction::Direct
+    );
+    assert_eq!(
+        loaded.routing.classify("cloudcode-pa.googleapis.com"),
+        RouteAction::Proxy
+    );
+    assert_eq!(
+        loaded
+            .routing
+            .classify("alkalimakersuite-pa.clients6.google.com"),
+        RouteAction::Proxy
+    );
+    assert_eq!(
+        loaded.routing.classify("api.openai.com"),
+        RouteAction::Proxy
+    );
 }
 
 #[test]

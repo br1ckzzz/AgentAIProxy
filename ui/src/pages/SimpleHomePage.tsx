@@ -193,7 +193,13 @@ export function SimpleHomePage({
       setRecoveryPreview(null);
       await Promise.all([onRefreshState(), onScanApps()]);
       if (report.succeeded) {
-        onNotify("success", `Интернет восстановлен (действий: ${report.actions.length}).`);
+        const hadProxyEnv = report.actions.some((a) => a.includes("HKCU\\Environment"));
+        onNotify(
+          "success",
+          hadProxyEnv
+            ? `Интернет восстановлен (действий: ${report.actions.length}). Программы, открытые при активном Proxy ENV, перезапустите для прямого подключения.`
+            : `Интернет восстановлен (действий: ${report.actions.length}): мост остановлен, соединения сброшены, DNS-кэш очищен.`,
+        );
       } else {
         onNotify("warn", `Восстановление с предупреждениями: ${report.errors.join("; ")}`);
       }
@@ -316,6 +322,7 @@ export function SimpleHomePage({
           result={modelCheckResult}
           checking={checkingModels}
           onCheck={onCheckModels}
+          apps={apps}
           variant="simple"
         />
       </div>

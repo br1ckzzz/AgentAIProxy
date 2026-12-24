@@ -128,6 +128,12 @@ pub fn recover_internet(opts: RecoveryOptions) -> RecoveryReport {
         }
     }
 
+    // Flush OS DNS cache so stale Fake-IP (198.18.x.x) or cached split-tunnel records
+    // are immediately cleared and apps reconnect on the regular network adapter.
+    if agent_ai_proxy_dns_engine::nrpt_native::flush_dns_resolver_cache_native() {
+        actions.push("Flushed Windows DNS resolver cache".to_string());
+    }
+
     for app in &entries {
         let Ok(clean_id) = crate::validate_app_id(&app.id) else {
             errors.push(format!("Skipped invalid app id `{}`", app.id));

@@ -8,8 +8,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
-    RegDeleteTreeW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ,
+    RegCloseKey, RegDeleteTreeW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
 };
 
 use crate::{DnsError, Result};
@@ -101,6 +101,230 @@ fn read_reg_sz_value(hkey: HKEY, value_name: &str) -> Result<Option<String>> {
     let slice = &buf[..used_words.min(buf.len())];
     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     Ok(Some(String::from_utf16_lossy(&slice[..end])))
+}
+
+fn read_reg_multi_sz_value(hkey: HKEY, value_name: &str) -> Result<Vec<String>> {
+    let name_w = to_wide_null(value_name);
+    let mut val_type: u32 = 0;
+    let mut byte_len: u32 = 0;
+
+    // SAFETY: Querying size only (`lpData = null_mut()`).
+    let size_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            null_mut(),
+            &raw mut val_type,
+            null_mut(),
+            &raw mut byte_len,
+        )
+    };
+    if size_status == ERROR_FILE_NOT_FOUND {
+        return Ok(Vec::new());
+    }
+    if size_status != ERROR_SUCCESS && size_status != ERROR_MORE_DATA {
+        return Err(DnsError::WindowsDns(format!(
+            "RegQueryValueExW(multi size) failed with error code {size_status}"
+        )));
+    }
+    if val_type != REG_MULTI_SZ && val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+        return Ok(Vec::new());
+    }
+
+    let word_len = (byte_len as usize).div_ceil(2).max(1);
+    let mut buf = vec![0u16; word_len];
+    let mut actual_bytes = u32::try_from(buf.len() * std::mem::size_of::<u16>())
+        .map_err(|_| DnsError::WindowsDns("NRPT multi-string value too large".to_string()))?;
+
+    // SAFETY: `buf` is allocated with `actual_bytes` capacity for `hkey` and `name_w`.
+    let read_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            null_mut(),
+            &raw mut val_type,
+            buf.as_mut_ptr().cast::<u8>(),
+            &raw mut actual_bytes,
+        )
+    };
+    if read_status == ERROR_FILE_NOT_FOUND {
+        return Ok(Vec::new());
+    }
+    if read_status != ERROR_SUCCESS {
+        return Err(DnsError::WindowsDns(format!(
+            "RegQueryValueExW(multi) failed with error code {read_status}"
+        )));
+    }
+
+    let used_words = (actual_bytes as usize) / 2;
+    let slice = &buf[..used_words.min(buf.len())];
+    if val_type == REG_SZ || val_type == REG_EXPAND_SZ {
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let s = String::from_utf16_lossy(&slice[..end]);
+        return Ok(s
+            .split([';', ',', '\r', '\n'])
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .collect());
+    }
+    if val_type != REG_MULTI_SZ {
+        return Ok(Vec::new());
+    }
+
+    let mut items = Vec::new();
+    for part in slice.split(|&c| c == 0) {
+        if part.is_empty() {
+            continue;
+        }
+        let s = String::from_utf16_lossy(part).trim().to_string();
+        if !s.is_empty() {
+            items.push(s);
+        }
+    }
+    Ok(items)
+}
+
+/// Read-only snapshot of a third-party Windows NRPT rule (`DnsPolicyConfig`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignNrptRule {
+    pub key_name: String,
+    pub comment: Option<String>,
+    pub namespaces: Vec<String>,
+    pub dns_servers: Vec<String>,
+    pub is_group_policy: bool,
+}
+
+/// Lists all non-AgentAIProxy NRPT rules from both local `DnsPolicyConfig` and Group Policy
+/// `SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig` (read-only, no elevation).
+pub fn list_foreign_nrpt_rules() -> Vec<ForeignNrptRule> {
+    let mut out = list_foreign_nrpt_at(HKEY_LOCAL_MACHINE, NRPT_SUBKEY, NRPT_COMMENT_OWNER, false)
+        .unwrap_or_default();
+    out.extend(
+        list_foreign_nrpt_at(
+            HKEY_LOCAL_MACHINE,
+            NRPT_POLICIES_SUBKEY,
+            NRPT_COMMENT_OWNER,
+            true,
+        )
+        .unwrap_or_default(),
+    );
+    out
+}
+
+fn list_foreign_nrpt_at(
+    root: HKEY,
+    subkey: &str,
+    owner_comment: &str,
+    is_group_policy: bool,
+) -> Result<Vec<ForeignNrptRule>> {
+    let subkey_w = to_wide_null(subkey);
+    let mut parent: HKEY = null_mut();
+    // SAFETY: `subkey_w` is NUL-terminated UTF-16 under `root`.
+    let status = unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &raw mut parent) };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(Vec::new());
+    }
+    if status != ERROR_SUCCESS {
+        return Err(DnsError::WindowsDns(format!(
+            "RegOpenKeyExW(DnsPolicyConfig, READ) failed with error code {status}"
+        )));
+    }
+    let _guard = RegKeyGuard(parent);
+
+    let mut rules = Vec::new();
+    for idx in 0..MAX_ENUM_SUBKEYS {
+        let mut name_buf = [0u16; 260];
+        let mut name_len = u32::try_from(name_buf.len()).unwrap_or(260);
+        // SAFETY: `name_buf` is a writable UTF-16 buffer of length `name_len`.
+        let enum_status = unsafe {
+            RegEnumKeyExW(
+                parent,
+                idx,
+                name_buf.as_mut_ptr(),
+                &raw mut name_len,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if enum_status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if enum_status != ERROR_SUCCESS {
+            break;
+        }
+        let len = (name_len as usize).min(name_buf.len().saturating_sub(1));
+        let key_name = String::from_utf16_lossy(&name_buf[..len]);
+        let mut sub_w = Vec::with_capacity(len + 1);
+        sub_w.extend_from_slice(&name_buf[..len]);
+        sub_w.push(0);
+
+        let mut child: HKEY = null_mut();
+        // SAFETY: `sub_w` is NUL-terminated UTF-16 under `parent`.
+        let open_status =
+            unsafe { RegOpenKeyExW(parent, sub_w.as_ptr(), 0, KEY_READ, &raw mut child) };
+        if open_status != ERROR_SUCCESS {
+            continue;
+        }
+        let _child_guard = RegKeyGuard(child);
+        let comment = read_reg_sz_value(child, "Comment")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if !is_group_policy && comment.as_deref() == Some(owner_comment) {
+            continue;
+        }
+        let namespaces = read_reg_multi_sz_value(child, "Name").unwrap_or_default();
+        if namespaces.is_empty() {
+            continue;
+        }
+        let dns_servers: Vec<String> = read_reg_sz_value(child, "GenericDNSServers")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .split([';', ',', ' '])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        rules.push(ForeignNrptRule {
+            key_name,
+            comment,
+            namespaces,
+            dns_servers,
+            is_group_policy,
+        });
+    }
+    Ok(rules)
+}
+
+/// Evaluates whether a Windows NRPT namespace (`.` wildcard, `.suffix.tld`, or exact FQDN)
+/// intercepts a given target domain at label boundaries.
+pub fn nrpt_namespace_overlaps_domain(namespace: &str, domain: &str) -> bool {
+    let ns = namespace.trim().to_ascii_lowercase();
+    let dom = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if ns.is_empty() || dom.is_empty() {
+        return false;
+    }
+    if ns == "." {
+        return true;
+    }
+    if let Some(suffix) = ns.strip_prefix('.') {
+        let suffix = suffix.trim_end_matches('.');
+        if suffix.is_empty() {
+            return true;
+        }
+        dom == suffix
+            || (dom.len() > suffix.len()
+                && dom.ends_with(suffix)
+                && dom.as_bytes()[dom.len() - suffix.len() - 1] == b'.')
+    } else {
+        dom == ns.trim_end_matches('.')
+    }
 }
 
 fn collect_owned_subkeys(parent: HKEY, owner_comment: &str) -> Result<Vec<Vec<u16>>> {
