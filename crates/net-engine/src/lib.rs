@@ -37,6 +37,9 @@ pub enum NetError {
     #[error("Proxy rejected CONNECT with HTTP {status}: {reason}")]
     ProxyRejected { status: u16, reason: String },
 
+    #[error("Destination unreachable via upstream: {0}")]
+    DestinationUnreachable(String),
+
     #[error("SOCKS handshake error: {0}")]
     SocksError(String),
 

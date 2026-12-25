@@ -2,11 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { clearLogs, clearTrafficEvents, exportRedactedLogs } from "../api/tauri";
 import { HelpTip } from "../components/HelpTip";
 import type { LogEntry, LogLevel, RouteAction, TrafficEvent } from "../types/backend";
+import { useLiveStreams } from "../utils/liveStreams";
 import { filterLogs, formatLatency, formatTimestamp, redactPreviewText } from "../utils/uiHelpers";
 
 interface LogsPageProps {
-  logs: LogEntry[];
-  trafficEvents: TrafficEvent[];
+  logs?: LogEntry[];
+  trafficEvents?: TrafficEvent[];
   onClearLocalLogs: () => void;
   onClearLocalTraffic: () => void;
   onNotify: (kind: "info" | "success" | "warn" | "error", text: string) => void;
@@ -49,12 +50,15 @@ const STANDARD_SUBSYSTEMS = [
 ];
 
 export function LogsPage({
-  logs,
-  trafficEvents,
+  logs: propLogs,
+  trafficEvents: propTrafficEvents,
   onClearLocalLogs,
   onClearLocalTraffic,
   onNotify,
 }: LogsPageProps) {
+  const live = useLiveStreams();
+  const logs = propLogs ?? live.logs;
+  const trafficEvents = propTrafficEvents ?? live.trafficEvents;
   const [viewMode, setViewMode] = useState<"logs" | "traffic">("logs");
   const [level, setLevel] = useState<LogLevel | "ALL">("ALL");
   const [subsystem, setSubsystem] = useState<string>("ALL");

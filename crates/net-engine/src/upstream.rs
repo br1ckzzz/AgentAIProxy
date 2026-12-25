@@ -352,6 +352,11 @@ async fn http_connect_handshake<S: AsyncRead + AsyncWrite + Send + Unpin + 'stat
         });
     }
     if status_code != 200 {
+        if matches!(status_code, 400 | 403 | 404 | 405 | 410 | 451) {
+            return Err(NetError::DestinationUnreachable(format!(
+                "HTTP CONNECT returned {status_code} ({reason})"
+            )));
+        }
         return Err(NetError::ProxyRejected {
             status: status_code,
             reason,
@@ -598,6 +603,14 @@ async fn socks5_handshake<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
         )));
     }
     if reply_head[1] != 0x00 {
+        // RFC 1928 reply codes 0x02..=0x06 indicate destination/ruleset failure while the
+        // SOCKS5 proxy itself responded normally (0x01 = general server failure may be upstream).
+        if matches!(reply_head[1], 0x02..=0x06) {
+            return Err(NetError::DestinationUnreachable(format!(
+                "SOCKS5 CONNECT rejected destination with reply code 0x{:02x}",
+                reply_head[1]
+            )));
+        }
         return Err(NetError::SocksError(format!(
             "SOCKS5 CONNECT failed with reply code 0x{:02x}",
             reply_head[1]

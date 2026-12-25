@@ -24,6 +24,7 @@ import {
   setKillSwitch,
   setProxyAllForeign,
   setRoutePinned,
+  setServiceRouteOverride,
   toggleSplitWintun,
   toggleWindowsPac,
   toggleWindowsProxyEnv,
@@ -36,9 +37,11 @@ import {
   ProfileEditorModal,
 } from "../components/connection/ProfileEditorModal";
 import { PublicTunnelsCard } from "../components/connection/PublicTunnelsCard";
+import { ServiceRoutesCard } from "../components/connection/ServiceRoutesCard";
 import type {
   ActionRouteResult,
   AiService,
+  AiServiceGroup,
   AppStateSnapshot,
   AutoRouteProgress,
   DpiProbeReportView,
@@ -178,6 +181,7 @@ export function ConnectionPage({
   // Collapsible Advanced settings
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [advancedDirty, setAdvancedDirty] = useState(false);
+  const [portsDirty, setPortsDirty] = useState(false);
   const [prefHttpPort, setPrefHttpPort] = useState(
     String(state.preferred_bridge_port ?? 18080),
   );
@@ -212,17 +216,19 @@ export function ConnectionPage({
     setBlockedCountriesText(state.blocked_countries.join(", "));
     setWintunExesText((state.wintun_allowed_exes ?? []).join("\n"));
     setPublicSourcesText(state.public_sources.join("\n"));
-    setPrefHttpPort(String(state.preferred_bridge_port ?? 18080));
-    setPrefSocksPort(String(state.preferred_socks_port ?? 18081));
   }, [
     advancedDirty,
     state.routing,
     state.blocked_countries,
     state.wintun_allowed_exes,
     state.public_sources,
-    state.preferred_bridge_port,
-    state.preferred_socks_port,
   ]);
+
+  useEffect(() => {
+    if (portsDirty) return;
+    setPrefHttpPort(String(state.preferred_bridge_port ?? 18080));
+    setPrefSocksPort(String(state.preferred_socks_port ?? 18081));
+  }, [portsDirty, state.preferred_bridge_port, state.preferred_socks_port]);
 
   useEffect(() => {
     if (!editorOpen) return;
@@ -415,7 +421,7 @@ export function ConnectionPage({
     setBusyKey("save_ports");
     try {
       await saveBridgePorts(httpNum, socksNum);
-      setAdvancedDirty(false);
+      setPortsDirty(false);
       await onRefreshAll();
       onNotify(
         "success",
@@ -1557,6 +1563,33 @@ export function ConnectionPage({
         />
       </div>
 
+      {/* Per-service independent routes via one bridge port */}
+      <ServiceRoutesCard
+        profiles={profiles}
+        overrides={state.service_route_overrides ?? {}}
+        isBusy={isBusy}
+        busyKey={busyKey}
+        onChangeOverride={(group: AiServiceGroup, profileId: string | null) => {
+          void (async () => {
+            setBusyKey(`svc_route_${group}`);
+            try {
+              await setServiceRouteOverride(group, profileId);
+              await onRefreshAll();
+              onNotify(
+                "success",
+                profileId
+                  ? "Отдельный маршрут для сервиса применён (через тот же локальный порт)."
+                  : "Сервис возвращён на основной активный профиль.",
+              );
+            } catch (err) {
+              onNotify("error", `Не удалось обновить маршрут сервиса: ${String(err)}`);
+            } finally {
+              setBusyKey(null);
+            }
+          })();
+        }}
+      />
+
       {/* Section 3: Public Tunnels Multi-Source Scanner */}
       <PublicTunnelsCard
         services={AI_SERVICES}
@@ -1722,11 +1755,11 @@ export function ConnectionPage({
         }}
         onChangePrefHttpPort={(val) => {
           setPrefHttpPort(val);
-          setAdvancedDirty(true);
+          setPortsDirty(true);
         }}
         onChangePrefSocksPort={(val) => {
           setPrefSocksPort(val);
-          setAdvancedDirty(true);
+          setPortsDirty(true);
         }}
         onChangePublicSourcesText={(val) => {
           setPublicSourcesText(val);

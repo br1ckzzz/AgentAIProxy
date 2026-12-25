@@ -40,10 +40,10 @@ fn main() -> ExitCode {
     }
 
     if let CliCommand::RecoverProxyOnBoot = command {
-        // Crash/power-loss safety net triggered via HKCU\...\RunOnce: if the GUI is already
-        // running (e.g. launched via autostart), do nothing; otherwise wipe any leftover
-        // AgentAIProxy-owned PAC/ProxyEnv registry settings so normal internet works immediately.
-        if let Ok(Some(_guard)) = SingleInstanceGuard::acquire() {
+        // Crash/power-loss safety net triggered via HKCU\...\RunOnce: probe non-destructively
+        // without claiming `SingleInstanceGuard` so a concurrently starting `--autostart` GUI
+        // instance is never blocked from launching.
+        if !SingleInstanceGuard::is_another_instance_running() {
             let _ = windows_pac::disable_owned_pac();
             let _ = windows_pac::clear_owned_proxy_env();
             let _ = autostart::clear_boot_proxy_cleanup_guard();
@@ -176,6 +176,7 @@ fn main() -> ExitCode {
             commands::import_settings_bundle,
             commands::check_nrpt_effective,
             commands::set_autostart_settings,
+            commands::set_check_prereleases,
             commands::check_updates,
             commands::download_and_apply_update,
             commands::save_github_pat,
@@ -216,6 +217,7 @@ fn main() -> ExitCode {
             commands::set_bridge_connected,
             commands::set_kill_switch,
             commands::set_route_pinned,
+            commands::set_service_route_override,
             commands::save_bridge_ports,
             commands::list_subscriptions,
             commands::add_subscription,

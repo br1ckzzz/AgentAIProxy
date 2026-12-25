@@ -1284,6 +1284,26 @@ async fn bridge_extension_mode_requires_header_and_toggles_full_proxy_for_non_ai
     );
     assert!(!bridge.full_proxy_mode());
 
+    // 5. While paused, a background browser extension must NOT be able to re-enable full_proxy_mode
+    bridge.set_paused(true);
+    let mut paused_enable = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    paused_enable
+        .write_all(
+            b"POST /extension-mode?full=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-AgentAIProxy-Extension: 1\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut paused_resp = String::new();
+    paused_enable
+        .read_to_string(&mut paused_resp)
+        .await
+        .unwrap();
+    assert!(
+        paused_resp.contains("\"full_proxy\":false") && paused_resp.contains("\"paused\":true"),
+        "expected paused bridge to refuse full_proxy activation, got: {paused_resp}"
+    );
+    assert!(!bridge.full_proxy_mode());
+
     bridge.shutdown();
 }
 
@@ -1599,4 +1619,77 @@ async fn bridge_disconnect_active_connections_aborts_open_tunnel() {
 
     bridge.shutdown();
     let _ = echo_task.await;
+}
+
+#[tokio::test]
+async fn bridge_routes_different_ai_services_to_independent_upstreams_over_one_port() {
+    let echo_port = spawn_echo_server().await;
+    let google_hits = Arc::new(AtomicUsize::new(0));
+    let openai_hits = Arc::new(AtomicUsize::new(0));
+    let google_socks = spawn_mock_socks5_server(echo_port, google_hits.clone()).await;
+    let openai_socks = spawn_mock_socks5_server(echo_port, openai_hits.clone()).await;
+
+    let routing = Arc::new(RwLock::new(RoutingConfig::default()));
+    let bridge = LocalProxyBridge::start(
+        0,
+        None,
+        UpstreamTarget::Socks5h {
+            host: "127.0.0.1".to_string(),
+            port: google_socks,
+            auth: None,
+        },
+        routing,
+        DpiStrategy::Off,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut overrides = std::collections::HashMap::new();
+    overrides.insert(
+        agent_ai_proxy_core::AiServiceGroup::OpenAi,
+        UpstreamTarget::Socks5h {
+            host: "127.0.0.1".to_string(),
+            port: openai_socks,
+            auth: None,
+        },
+    );
+    bridge.set_service_upstreams(overrides);
+    let port = bridge.bound_port();
+
+    // Google AI host uses main upstream (google_socks)
+    let mut g_conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    g_conn
+        .write_all(
+            format!(
+                "CONNECT cloudcode-pa.googleapis.com:{echo_port} HTTP/1.1\r\nHost: cloudcode-pa.googleapis.com:{echo_port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut head = [0u8; 64];
+    let n = g_conn.read(&mut head).await.unwrap();
+    assert!(String::from_utf8_lossy(&head[..n]).contains("200"));
+    drop(g_conn);
+
+    // OpenAI host uses independent override (openai_socks) via the exact same bridge port
+    let mut o_conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    o_conn
+        .write_all(
+            format!(
+                "CONNECT api.openai.com:{echo_port} HTTP/1.1\r\nHost: api.openai.com:{echo_port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let n2 = o_conn.read(&mut head).await.unwrap();
+    assert!(String::from_utf8_lossy(&head[..n2]).contains("200"));
+    drop(o_conn);
+
+    assert_eq!(google_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(openai_hits.load(Ordering::SeqCst), 1);
+    bridge.shutdown();
 }

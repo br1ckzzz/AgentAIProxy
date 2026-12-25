@@ -14,7 +14,7 @@ use windows_sys::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
 
-use crate::config::write_atomic_bytes;
+use crate::config::write_atomic_bytes_with_mode;
 use crate::{CoreError, Result};
 
 const SECRETS_STORE_VERSION: u32 = 1;
@@ -71,8 +71,8 @@ impl SecretStore {
         &self.path
     }
 
-    /// Encrypts `plaintext` with Windows DPAPI, stores the base64 ciphertext at `key`,
-    /// atomically flushes to disk, and returns the `secret_ref` key.
+    /// Encrypts `plaintext` with Windows DPAPI (or local key on non-Windows), stores the base64
+    /// ciphertext at `key`, atomically flushes to disk, and returns the `secret_ref` key.
     pub fn put(&self, key: &str, plaintext: &str) -> Result<String> {
         let trimmed = key.trim();
         if trimmed.is_empty() {
@@ -81,18 +81,60 @@ impl SecretStore {
             ));
         }
 
+        // Acquire the write lock BEFORE encrypting so concurrent `put()` calls cannot race
+        // creating `.secret.key` on non-Windows platforms.
+        let mut guard = self
+            .entries
+            .write()
+            .map_err(|_| CoreError::InvalidInput("SecretStore lock poisoned".to_string()))?;
         let protected = secret_protect(&self.path, plaintext.as_bytes())?;
         let encoded = BASE64.encode(protected);
+
+        let mut staged = guard.clone();
+        staged.insert(trimmed.to_string(), encoded);
+        self.persist_locked(&staged)?;
+        *guard = staged;
+        Ok(trimmed.to_string())
+    }
+
+    /// Applies multiple secret writes and deletions in a single atomic disk flush (`1 fsync`).
+    pub fn apply_batch(&self, puts: &[(String, String)], deletes: &[String]) -> Result<()> {
+        if puts.is_empty() && deletes.is_empty() {
+            return Ok(());
+        }
+        for (key, _) in puts {
+            if key.trim().is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "Secret key must not be empty".to_string(),
+                ));
+            }
+        }
 
         let mut guard = self
             .entries
             .write()
             .map_err(|_| CoreError::InvalidInput("SecretStore lock poisoned".to_string()))?;
         let mut staged = guard.clone();
-        staged.insert(trimmed.to_string(), encoded);
-        self.persist_locked(&staged)?;
-        *guard = staged;
-        Ok(trimmed.to_string())
+        let mut changed = false;
+
+        for key in deletes {
+            if staged.remove(key).is_some() {
+                changed = true;
+            }
+        }
+        for (key, plaintext) in puts {
+            let trimmed = key.trim();
+            let protected = secret_protect(&self.path, plaintext.as_bytes())?;
+            let encoded = BASE64.encode(protected);
+            staged.insert(trimmed.to_string(), encoded);
+            changed = true;
+        }
+
+        if changed {
+            self.persist_locked(&staged)?;
+            *guard = staged;
+        }
+        Ok(())
     }
 
     /// Decrypts and returns the plaintext for `secret_ref`, or `Ok(None)` if not present.
@@ -131,9 +173,7 @@ impl SecretStore {
             entries: entries.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&payload)?;
-        write_atomic_bytes(&self.path, &bytes)?;
-        #[cfg(unix)]
-        set_owner_only_mode(&self.path)?;
+        write_atomic_bytes_with_mode(&self.path, &bytes, Some(0o600))?;
         Ok(())
     }
 }
@@ -172,9 +212,7 @@ fn load_or_create_secret_key(store_path: &Path) -> Result<[u8; 32]> {
             getrandom::getrandom(&mut key).map_err(|e| {
                 CoreError::InvalidInput(format!("failed to generate secret key: {e}"))
             })?;
-            write_atomic_bytes(&key_path, &key)?;
-            #[cfg(unix)]
-            set_owner_only_mode(&key_path)?;
+            write_atomic_bytes_with_mode(&key_path, &key, Some(0o600))?;
             Ok(key)
         }
         Err(err) => Err(CoreError::Io(err)),

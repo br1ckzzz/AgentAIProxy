@@ -569,7 +569,23 @@ mod imp {
         let _ = pid_raw;
     }
 
-    pub fn close_process_handle(_raw: usize) {}
+    #[allow(unsafe_code)]
+    pub fn close_process_handle(pid_raw: usize) {
+        #[cfg(unix)]
+        {
+            if let Ok(pid) = i32::try_from(pid_raw)
+                && pid > 0
+            {
+                let mut status: libc::c_int = 0;
+                // SAFETY: Non-blocking `waitpid(WNOHANG)` reaps an exited child (`pkexec`) without blocking.
+                unsafe {
+                    let _ = libc::waitpid(pid, &raw mut status, libc::WNOHANG);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = pid_raw;
+    }
 
     #[allow(unsafe_code)]
     pub fn process_has_exited(pid_raw: usize) -> bool {
@@ -581,6 +597,18 @@ mod imp {
             if pid <= 0 {
                 return true;
             }
+            // First try non-blocking `waitpid` so an exited child (`pkexec` after Polkit cancel)
+            // is reaped immediately instead of remaining a zombie where `kill(pid, 0)` returns 0.
+            let mut status: libc::c_int = 0;
+            // SAFETY: Non-blocking `waitpid(WNOHANG)` checks and reaps our direct child if exited.
+            let waited = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
+            if waited == pid {
+                return true;
+            }
+            if waited == 0 {
+                return false;
+            }
+            // Fallback (ECHILD): not our direct child; probe existence via `kill(pid, 0)`.
             // SAFETY: `kill(pid, 0)` only checks process existence.
             let rc = unsafe { libc::kill(pid, 0) };
             rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)

@@ -14,10 +14,12 @@ use agent_ai_proxy_dns_engine::{DomainDnsRouter, FakeIpTable, LocalDnsServer};
 use agent_ai_proxy_elevated_helper::pipe_acl::create_acl_named_pipe_server;
 use agent_ai_proxy_elevated_helper::pipe_acl::validate_sid_string;
 #[cfg(windows)]
+use agent_ai_proxy_elevated_helper::rpc::pipe_name;
+#[cfg(windows)]
 use agent_ai_proxy_elevated_helper::rpc::serve_acl_pipe_loop;
+use agent_ai_proxy_elevated_helper::rpc::{HelperRequest, HelperResponse};
 #[cfg(unix)]
-use agent_ai_proxy_elevated_helper::rpc::serve_unix_socket_loop;
-use agent_ai_proxy_elevated_helper::rpc::{HelperRequest, HelperResponse, pipe_name};
+use agent_ai_proxy_elevated_helper::rpc::{pipe_name_for_caller, serve_unix_socket_loop};
 use agent_ai_proxy_elevated_helper::winws::WinwsManager;
 use agent_ai_proxy_elevated_helper::{HelperError, Result, spawn_parent_watchdog, staging};
 use agent_ai_proxy_wintun_engine::{SplitTunConfig, WintunRouter};
@@ -312,7 +314,12 @@ async fn run_helper(cli: CliArgs) -> Result<()> {
     let state = Arc::new(Mutex::new(HelperState::new(paths)));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    #[cfg(windows)]
     let pipe = pipe_name(cli.parent_pid);
+    #[cfg(unix)]
+    let caller_uid = cli.caller_sid.trim().parse::<u32>().unwrap_or(0);
+    #[cfg(unix)]
+    let pipe = pipe_name_for_caller(cli.parent_pid, caller_uid);
     #[cfg(windows)]
     let server = create_acl_named_pipe_server(&pipe, &cli.caller_sid, true)?;
 
@@ -371,7 +378,6 @@ async fn run_helper(cli: CliArgs) -> Result<()> {
     .await;
     #[cfg(unix)]
     let serve_res = {
-        let caller_uid = cli.caller_sid.trim().parse::<u32>().unwrap_or(0);
         serve_unix_socket_loop(pipe, caller_uid, shutdown_tx, shutdown_rx, move |req| {
             let st = Arc::clone(&handler_state);
             async move { handle_request(&st, req).await }
@@ -607,16 +613,10 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
             state
                 .ensure_dns_server(dns_servers, active_dns_id, routing, dpi, true)
                 .await?;
-            if let Err(err) = windows_dns::apply_session_nrpt(&domains, 53).await {
-                if let Some(router) = &state.dns_router {
-                    router.set_fake_ip_table(None);
-                }
-                state.fake_ip.clear();
-                state.shutdown_dns_if_no_wintun();
-                return Err(HelperError::Dns(err));
-            }
-            state.nrpt_active = true;
 
+            // Create and bring up the TUN interface (`agentaiproxy0` on Linux / Wintun on Windows)
+            // BEFORE applying session NRPT / `systemd-resolved` split DNS so `/sys/class/net/agentaiproxy0`
+            // already exists on Linux and DNS never falls back to modifying the physical adapter.
             let cfg = SplitTunConfig {
                 wintun_dll,
                 expected_sha256: expected_wintun_sha,
@@ -629,22 +629,30 @@ async fn dispatch_request(state: &mut HelperState, req: HelperRequest) -> Result
                 .await
                 .map_err(|e| HelperError::Ipc(format!("wintun start task failed: {e}")))?;
 
-            match start_res {
-                Ok(router) => {
-                    state.wintun_router = Some(router);
-                    Ok(HelperResponse::ok("split-tunnel Wintun started"))
-                }
+            let mut router = match start_res {
+                Ok(router) => router,
                 Err(err) => {
-                    let _ = windows_dns::remove_owned_nrpt().await;
-                    state.nrpt_active = false;
-                    if let Some(router) = &state.dns_router {
-                        router.set_fake_ip_table(None);
+                    if let Some(dns_router) = &state.dns_router {
+                        dns_router.set_fake_ip_table(None);
                     }
                     state.fake_ip.clear();
                     state.shutdown_dns_if_no_wintun();
-                    Err(HelperError::Wintun(err))
+                    return Err(HelperError::Wintun(err));
                 }
+            };
+
+            if let Err(err) = windows_dns::apply_session_nrpt(&domains, 53).await {
+                let _ = tokio::task::spawn_blocking(move || router.stop()).await;
+                if let Some(dns_router) = &state.dns_router {
+                    dns_router.set_fake_ip_table(None);
+                }
+                state.fake_ip.clear();
+                state.shutdown_dns_if_no_wintun();
+                return Err(HelperError::Dns(err));
             }
+            state.nrpt_active = true;
+            state.wintun_router = Some(router);
+            Ok(HelperResponse::ok("split-tunnel Wintun started"))
         }
         HelperRequest::StopSplitTun => {
             if let Some(mut router) = state.wintun_router.take() {

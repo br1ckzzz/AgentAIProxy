@@ -7,6 +7,8 @@ export type UiMode = "simple" | "extended";
 
 export type AiService = "antigravity" | "gemini" | "codex" | "claude" | "cursor";
 
+export type AiServiceGroup = "google" | "open_ai" | "anthropic" | "cursor";
+
 export type SidecarKind = "xray" | "wintun" | "wireproxy";
 
 export type AppFamily =
@@ -197,6 +199,7 @@ export interface AppStateSnapshot {
   autostart_enabled?: boolean;
   autostart_bypass_mode?: AutostartBypassMode;
   autostart_minimized?: boolean;
+  service_route_overrides?: Partial<Record<AiServiceGroup, string>>;
 }
 
 export interface AntigravityModelQuota {

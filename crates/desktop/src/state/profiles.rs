@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -75,6 +76,64 @@ fn is_builtin_profile_id(id: &str) -> bool {
     matches!(id, "public-pool" | "smart-dns-only" | "direct")
 }
 
+/// Deterministic matching key for preserving a subscription node's `profile.id` across
+/// `refresh_subscription` calls so an active tunnel isn't torn down unnecessarily.
+fn subscription_node_stable_key(profile: &ProxyProfile) -> String {
+    match &profile.kind {
+        ProfileKind::Xray {
+            protocol, summary, ..
+        } => format!(
+            "xray:{:?}:{}:{}:{}:{}",
+            protocol,
+            summary.host.trim().to_ascii_lowercase(),
+            summary.port,
+            summary
+                .sni
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase(),
+            summary.transport.trim().to_ascii_lowercase(),
+        ),
+        ProfileKind::AmneziaWg { summary, .. } => format!(
+            "awg:{}:{}",
+            summary.host.trim().to_ascii_lowercase(),
+            summary.port
+        ),
+        ProfileKind::Http {
+            host, port, tls, ..
+        } => format!("http:{tls}:{}:{port}", host.trim().to_ascii_lowercase()),
+        ProfileKind::Socks {
+            version,
+            host,
+            port,
+            ..
+        } => format!(
+            "socks:{version:?}:{}:{port}",
+            host.trim().to_ascii_lowercase()
+        ),
+        ProfileKind::PublicPool => "public-pool".to_string(),
+        ProfileKind::SmartDnsOnly => "smart-dns-only".to_string(),
+        ProfileKind::Direct => "direct".to_string(),
+    }
+}
+
+fn reassign_profile_secret_ref(profile: &mut ProxyProfile, new_secret_ref: String) {
+    match &mut profile.kind {
+        ProfileKind::Xray {
+            raw_uri_secret_ref, ..
+        } => *raw_uri_secret_ref = new_secret_ref,
+        ProfileKind::AmneziaWg {
+            raw_config_secret_ref,
+            ..
+        } => *raw_config_secret_ref = new_secret_ref,
+        ProfileKind::Http { secret_ref, .. } | ProfileKind::Socks { secret_ref, .. } => {
+            *secret_ref = Some(new_secret_ref);
+        }
+        ProfileKind::PublicPool | ProfileKind::SmartDnsOnly | ProfileKind::Direct => {}
+    }
+}
+
 fn merge_domain_rules(target: &mut Vec<DomainRule>, incoming: &[DomainRule]) -> usize {
     let mut added = 0usize;
     for rule in incoming {
@@ -143,209 +202,12 @@ impl AppCoordinator {
         trimmed: &str,
         subscription_id: Option<&str>,
     ) -> Result<ProxyProfile> {
-        if trimmed.is_empty() {
-            return Err(DesktopError::InvalidInput(
-                "profile URI must not be empty".to_string(),
-            ));
+        let (profile, pending_secret) =
+            parse_profile_from_uri_staged(trimmed, subscription_id, None)?;
+        if let Some((key, val)) = pending_secret {
+            self.secrets.put(&key, &val)?;
         }
-
-        let lower = trimmed.to_ascii_lowercase();
-        let sub_id = subscription_id.map(str::to_string);
-        let profile = if lower.starts_with("vpn://")
-            || lower.starts_with("amneziawg://")
-            || lower.starts_with("awg://")
-            || lower.starts_with("wireguard://")
-            || lower.starts_with("wg://")
-            || (trimmed.contains("[Interface]") && trimmed.contains("[Peer]"))
-        {
-            match parse_amnezia_or_wireguard(trimmed)? {
-                ImportedAmneziaPayload::XrayUri(uri) => {
-                    self.build_xray_profile_from_uri(&uri, sub_id)?
-                }
-                ImportedAmneziaPayload::AmneziaWg(awg) => {
-                    self.build_amneziawg_profile(*awg, sub_id)?
-                }
-            }
-        } else if lower.starts_with("vless://")
-            || lower.starts_with("vmess://")
-            || lower.starts_with("trojan://")
-            || lower.starts_with("ss://")
-        {
-            self.build_xray_profile_from_uri(trimmed, sub_id)?
-        } else {
-            let (without_frag, remark) = if trimmed.contains("://") {
-                match trimmed.split_once('#') {
-                    Some((head, frag)) => {
-                        let dec = percent_decode_simple(frag);
-                        let r = if dec.trim().is_empty() {
-                            None
-                        } else {
-                            Some(dec)
-                        };
-                        (head.trim(), r)
-                    }
-                    None => (trimmed, None),
-                }
-            } else {
-                // In schemeless `ip:port:user:pass`, `#` can appear inside the password;
-                // only treat ` #label` (preceded by whitespace) as an optional remark.
-                match trimmed.split_once(" #") {
-                    Some((head, frag)) => {
-                        let dec = percent_decode_simple(frag);
-                        let r = if dec.trim().is_empty() {
-                            None
-                        } else {
-                            Some(dec)
-                        };
-                        (head.trim(), r)
-                    }
-                    None => (trimmed, None),
-                }
-            };
-
-            let (upstream, host, port, proto) = parse_user_proxy_input(without_frag)?;
-            let id = generate_profile_id(&proto, remark.as_deref().unwrap_or(&host));
-            let name =
-                remark.unwrap_or_else(|| format!("{} {}:{}", proto.to_uppercase(), host, port));
-
-            let secret_ref = match extract_upstream_credentials(&upstream) {
-                Some(creds) => {
-                    let key = format!("profile:{id}:creds");
-                    let raw = format!("{}:{}", creds.username, creds.password);
-                    self.secrets.put(&key, &raw)?;
-                    Some(key)
-                }
-                None => None,
-            };
-
-            let kind = match proto.as_str() {
-                "http" => ProfileKind::Http {
-                    host,
-                    port,
-                    tls: false,
-                    secret_ref,
-                },
-                "https" => ProfileKind::Http {
-                    host,
-                    port,
-                    tls: true,
-                    secret_ref,
-                },
-                "socks4" => ProfileKind::Socks {
-                    version: SocksVersion::V4,
-                    host,
-                    port,
-                    secret_ref,
-                },
-                "socks4a" => ProfileKind::Socks {
-                    version: SocksVersion::V4a,
-                    host,
-                    port,
-                    secret_ref,
-                },
-                "socks5" => ProfileKind::Socks {
-                    version: SocksVersion::V5,
-                    host,
-                    port,
-                    secret_ref,
-                },
-                "socks5h" => ProfileKind::Socks {
-                    version: SocksVersion::V5h,
-                    host,
-                    port,
-                    secret_ref,
-                },
-                "socks5s" => ProfileKind::Socks {
-                    version: SocksVersion::V5s,
-                    host,
-                    port,
-                    secret_ref,
-                },
-                other => {
-                    return Err(DesktopError::InvalidInput(format!(
-                        "unsupported proxy protocol `{other}`"
-                    )));
-                }
-            };
-
-            ProxyProfile {
-                id,
-                name,
-                kind,
-                enabled: true,
-                last_latency_ms: None,
-                last_country: None,
-                subscription_id: sub_id,
-            }
-        };
-
         Ok(profile)
-    }
-
-    fn build_xray_profile_from_uri(
-        &self,
-        raw_uri: &str,
-        sub_id: Option<String>,
-    ) -> Result<ProxyProfile> {
-        let parsed = parse_share_uri(raw_uri)?;
-        let summary = parsed.summary();
-        let id = generate_profile_id("xray", summary.remark.as_deref().unwrap_or(&summary.host));
-        let secret_key = format!("profile:{id}:uri");
-        self.secrets.put(&secret_key, raw_uri)?;
-        let name = summary
-            .remark
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("{:?} {}:{}", parsed.protocol, summary.host, summary.port));
-
-        Ok(ProxyProfile {
-            id,
-            name,
-            kind: ProfileKind::Xray {
-                protocol: parsed.protocol,
-                raw_uri_secret_ref: secret_key,
-                summary,
-            },
-            enabled: true,
-            last_latency_ms: None,
-            last_country: None,
-            subscription_id: sub_id,
-        })
-    }
-
-    fn build_amneziawg_profile(
-        &self,
-        parsed: ParsedAmneziaWg,
-        sub_id: Option<String>,
-    ) -> Result<ProxyProfile> {
-        let summary = parsed.summary();
-        let id = generate_profile_id("awg", summary.remark.as_deref().unwrap_or(&summary.host));
-        let secret_key = format!("profile:{id}:awg");
-        let normalized_ini = parsed.to_normalized_ini();
-        self.secrets.put(&secret_key, &normalized_ini)?;
-        let proto_tag = if summary.obfuscated {
-            "AmneziaWG"
-        } else {
-            "WireGuard"
-        };
-        let name = summary
-            .remark
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("{proto_tag} {}:{}", summary.host, summary.port));
-
-        Ok(ProxyProfile {
-            id,
-            name,
-            kind: ProfileKind::AmneziaWg {
-                raw_config_secret_ref: secret_key,
-                summary,
-            },
-            enabled: true,
-            last_latency_ms: None,
-            last_country: None,
-            subscription_id: sub_id,
-        })
     }
 
     pub async fn scan_external_vpn_proxies(&self) -> Result<ExternalProxyScanResult> {
@@ -869,15 +731,55 @@ impl AppCoordinator {
 
         let _route_guard = self.route_op_lock.lock().await;
         let lines = parse_subscription_uris(&body);
+
+        // Snapshot existing nodes of this subscription keyed by stable endpoint identity so
+        // refreshing preserves `profile.id`, latency/country metadata, and avoids tearing down
+        // an active tunnel when the same node is still present.
+        let mut existing_by_key: HashMap<String, VecDeque<ProxyProfile>> = HashMap::new();
+        {
+            let cfg = self.config.read().unwrap_or_else(|p| p.into_inner());
+            for p in &cfg.profiles {
+                if p.subscription_id.as_deref() == Some(sub_id) {
+                    existing_by_key
+                        .entry(subscription_node_stable_key(p))
+                        .or_default()
+                        .push_back(p.clone());
+                }
+            }
+        }
+
         let mut new_profiles = Vec::new();
+        let mut secret_puts: Vec<(String, String)> = Vec::new();
+        let mut preserved_ids: HashSet<String> = HashSet::new();
         let mut skipped_count = 0usize;
+
         for line in lines {
             if new_profiles.len() >= MAX_SUBSCRIPTION_NODES {
                 skipped_count += 1;
                 continue;
             }
-            match self.build_profile_from_uri(&line, Some(sub_id)) {
-                Ok(p) => new_profiles.push(p),
+            match parse_profile_from_uri_staged(&line, Some(sub_id), None) {
+                Ok((mut profile, mut pending_secret)) => {
+                    let key = subscription_node_stable_key(&profile);
+                    if let Some(prev) = existing_by_key.get_mut(&key).and_then(|q| q.pop_front()) {
+                        let reused_id = prev.id.clone();
+                        profile.id = reused_id.clone();
+                        profile.enabled = prev.enabled;
+                        profile.last_latency_ms = prev.last_latency_ms;
+                        profile.last_country = prev.last_country;
+                        if let Some((ref mut secret_key, _)) = pending_secret {
+                            let suffix = secret_key.rsplit(':').next().unwrap_or("uri");
+                            let reused_secret_key = format!("profile:{reused_id}:{suffix}");
+                            *secret_key = reused_secret_key.clone();
+                            reassign_profile_secret_ref(&mut profile, reused_secret_key);
+                        }
+                        preserved_ids.insert(reused_id);
+                    }
+                    if let Some(pair) = pending_secret {
+                        secret_puts.push(pair);
+                    }
+                    new_profiles.push(profile);
+                }
                 Err(_) => skipped_count += 1,
             }
         }
@@ -903,7 +805,9 @@ impl AppCoordinator {
             let mut kept = Vec::with_capacity(cfg.profiles.len());
             for p in cfg.profiles.drain(..) {
                 if p.subscription_id.as_deref() == Some(sub_id) {
-                    removed_profiles.push(p);
+                    if !preserved_ids.contains(&p.id) {
+                        removed_profiles.push(p);
+                    }
                 } else {
                     kept.push(p);
                 }
@@ -930,11 +834,14 @@ impl AppCoordinator {
             (sub_out.unwrap_or(sub), cfg.clone(), reset_active)
         };
 
-        for old in &removed_profiles {
-            if let Some(sref) = profile_secret_ref(&old.kind) {
-                let _ = self.secrets.delete(sref);
-            }
-        }
+        let secret_deletes: Vec<String> = removed_profiles
+            .iter()
+            .filter_map(|old| profile_secret_ref(&old.kind).map(str::to_string))
+            .collect();
+        let secrets = Arc::clone(&self.secrets);
+        tokio::task::spawn_blocking(move || secrets.apply_batch(&secret_puts, &secret_deletes))
+            .await
+            .map_err(|e| DesktopError::InvalidInput(format!("secret batch task failed: {e}")))??;
         self.persist_config(&updated_cfg)?;
 
         if reset_active_to_direct {
@@ -1624,6 +1531,9 @@ impl AppCoordinator {
         }
 
         self.persist_config(&updated_cfg)?;
+        if routing_updated {
+            let _ = self.export_browser_extension_cmd(None);
+        }
         self.emit_route_state();
         self.logger.push(
             LogLevel::Info,
@@ -1657,4 +1567,222 @@ impl AppCoordinator {
         self.secrets.put(&key, &format!("{user}:{pass}"))?;
         Ok(Some(key))
     }
+}
+
+fn parse_profile_from_uri_staged(
+    trimmed: &str,
+    subscription_id: Option<&str>,
+    forced_id: Option<String>,
+) -> Result<(ProxyProfile, Option<(String, String)>)> {
+    if trimmed.is_empty() {
+        return Err(DesktopError::InvalidInput(
+            "profile URI must not be empty".to_string(),
+        ));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let sub_id = subscription_id.map(str::to_string);
+    if lower.starts_with("vpn://")
+        || lower.starts_with("amneziawg://")
+        || lower.starts_with("awg://")
+        || lower.starts_with("wireguard://")
+        || lower.starts_with("wg://")
+        || (trimmed.contains("[Interface]") && trimmed.contains("[Peer]"))
+    {
+        return match parse_amnezia_or_wireguard(trimmed)? {
+            ImportedAmneziaPayload::XrayUri(uri) => {
+                stage_xray_profile_from_uri(&uri, sub_id, forced_id)
+            }
+            ImportedAmneziaPayload::AmneziaWg(awg) => {
+                stage_amneziawg_profile(*awg, sub_id, forced_id)
+            }
+        };
+    }
+
+    if lower.starts_with("vless://")
+        || lower.starts_with("vmess://")
+        || lower.starts_with("trojan://")
+        || lower.starts_with("ss://")
+    {
+        return stage_xray_profile_from_uri(trimmed, sub_id, forced_id);
+    }
+
+    let (without_frag, remark) = if trimmed.contains("://") {
+        match trimmed.split_once('#') {
+            Some((head, frag)) => {
+                let dec = percent_decode_simple(frag);
+                let r = if dec.trim().is_empty() {
+                    None
+                } else {
+                    Some(dec)
+                };
+                (head.trim(), r)
+            }
+            None => (trimmed, None),
+        }
+    } else {
+        match trimmed.split_once(" #") {
+            Some((head, frag)) => {
+                let dec = percent_decode_simple(frag);
+                let r = if dec.trim().is_empty() {
+                    None
+                } else {
+                    Some(dec)
+                };
+                (head.trim(), r)
+            }
+            None => (trimmed, None),
+        }
+    };
+
+    let (upstream, host, port, proto) = parse_user_proxy_input(without_frag)?;
+    let id = forced_id
+        .unwrap_or_else(|| generate_profile_id(&proto, remark.as_deref().unwrap_or(&host)));
+    let name = remark.unwrap_or_else(|| format!("{} {}:{}", proto.to_uppercase(), host, port));
+
+    let (secret_ref, pending_secret) = match extract_upstream_credentials(&upstream) {
+        Some(creds) => {
+            let key = format!("profile:{id}:creds");
+            let raw = format!("{}:{}", creds.username, creds.password);
+            (Some(key.clone()), Some((key, raw)))
+        }
+        None => (None, None),
+    };
+
+    let kind = match proto.as_str() {
+        "http" => ProfileKind::Http {
+            host,
+            port,
+            tls: false,
+            secret_ref,
+        },
+        "https" => ProfileKind::Http {
+            host,
+            port,
+            tls: true,
+            secret_ref,
+        },
+        "socks4" => ProfileKind::Socks {
+            version: SocksVersion::V4,
+            host,
+            port,
+            secret_ref,
+        },
+        "socks4a" => ProfileKind::Socks {
+            version: SocksVersion::V4a,
+            host,
+            port,
+            secret_ref,
+        },
+        "socks5" => ProfileKind::Socks {
+            version: SocksVersion::V5,
+            host,
+            port,
+            secret_ref,
+        },
+        "socks5h" => ProfileKind::Socks {
+            version: SocksVersion::V5h,
+            host,
+            port,
+            secret_ref,
+        },
+        "socks5s" => ProfileKind::Socks {
+            version: SocksVersion::V5s,
+            host,
+            port,
+            secret_ref,
+        },
+        other => {
+            return Err(DesktopError::InvalidInput(format!(
+                "unsupported proxy protocol `{other}`"
+            )));
+        }
+    };
+
+    Ok((
+        ProxyProfile {
+            id,
+            name,
+            kind,
+            enabled: true,
+            last_latency_ms: None,
+            last_country: None,
+            subscription_id: sub_id,
+        },
+        pending_secret,
+    ))
+}
+
+fn stage_xray_profile_from_uri(
+    raw_uri: &str,
+    sub_id: Option<String>,
+    forced_id: Option<String>,
+) -> Result<(ProxyProfile, Option<(String, String)>)> {
+    let parsed = parse_share_uri(raw_uri)?;
+    let summary = parsed.summary();
+    let id = forced_id.unwrap_or_else(|| {
+        generate_profile_id("xray", summary.remark.as_deref().unwrap_or(&summary.host))
+    });
+    let secret_key = format!("profile:{id}:uri");
+    let name = summary
+        .remark
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{:?} {}:{}", parsed.protocol, summary.host, summary.port));
+
+    Ok((
+        ProxyProfile {
+            id,
+            name,
+            kind: ProfileKind::Xray {
+                protocol: parsed.protocol,
+                raw_uri_secret_ref: secret_key.clone(),
+                summary,
+            },
+            enabled: true,
+            last_latency_ms: None,
+            last_country: None,
+            subscription_id: sub_id,
+        },
+        Some((secret_key, raw_uri.to_string())),
+    ))
+}
+
+fn stage_amneziawg_profile(
+    parsed: ParsedAmneziaWg,
+    sub_id: Option<String>,
+    forced_id: Option<String>,
+) -> Result<(ProxyProfile, Option<(String, String)>)> {
+    let summary = parsed.summary();
+    let id = forced_id.unwrap_or_else(|| {
+        generate_profile_id("awg", summary.remark.as_deref().unwrap_or(&summary.host))
+    });
+    let secret_key = format!("profile:{id}:awg");
+    let normalized_ini = parsed.to_normalized_ini();
+    let proto_tag = if summary.obfuscated {
+        "AmneziaWG"
+    } else {
+        "WireGuard"
+    };
+    let name = summary
+        .remark
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{proto_tag} {}:{}", summary.host, summary.port));
+
+    Ok((
+        ProxyProfile {
+            id,
+            name,
+            kind: ProfileKind::AmneziaWg {
+                raw_config_secret_ref: secret_key.clone(),
+                summary,
+            },
+            enabled: true,
+            last_latency_ms: None,
+            last_country: None,
+            subscription_id: sub_id,
+        },
+        Some((secret_key, normalized_ini)),
+    ))
 }

@@ -5,6 +5,9 @@ const DEFAULT_CONFIG = {
   pacScript: "function FindProxyForURL(url, host) { return 'DIRECT'; }"
 };
 
+// Temporary "All browser (login)" mode auto-expires after 15 minutes and never persists across browser restarts.
+const FULL_PROXY_TTL_MS = 15 * 60 * 1000;
+
 try {
   importScripts("config.js");
 } catch (_err) {
@@ -127,7 +130,7 @@ async function probeSinglePort(port) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 600);
   try {
-    const resp = await fetch(`http://127.0.0.1:${port}/proxy.pac?probe=1`, {
+    const resp = await fetch(`http://127.0.0.1:${port}/proxy.pac?probe=1&fallback=1`, {
       method: "GET",
       cache: "no-store",
       signal: controller.signal
@@ -309,6 +312,7 @@ async function applyPausedState(cfg, hadFullProxy) {
   const nextState = {
     enabled: false,
     fullProxyMode: false,
+    fullProxyExpiresAt: null,
     proxyAllForeign: false,
     killSwitchMode: false,
     status,
@@ -332,6 +336,7 @@ async function applyProxyStateInner(expectedVersion, syncFullMode = false) {
   const stored = await chrome.storage.local.get({
     enabled: true,
     fullProxyMode: false,
+    fullProxyExpiresAt: null,
     killSwitchMode: false,
     proxyAllForeign: false
   });
@@ -340,10 +345,21 @@ async function applyProxyStateInner(expectedVersion, syncFullMode = false) {
     return applyPausedState(cfg, Boolean(stored.fullProxyMode));
   }
 
+  const now = Date.now();
+  let wantFull = Boolean(stored.fullProxyMode);
+  let fullProxyExpiresAt =
+    typeof stored.fullProxyExpiresAt === "number" ? stored.fullProxyExpiresAt : null;
+  let expiredNow = false;
+  if (wantFull && (!fullProxyExpiresAt || fullProxyExpiresAt <= now)) {
+    // Auto-expire missing (legacy stuck flag) or elapsed temporary login mode.
+    wantFull = false;
+    fullProxyExpiresAt = null;
+    expiredNow = true;
+  }
+
   await updateBadge("checking", cfg.bridgePort, false);
   let nextState;
   try {
-    const wantFull = Boolean(stored.fullProxyMode);
     let probe = await probeBridge(cfg.bridgePort);
     const resolvedPort = probe.port || cfg.bridgePort;
 
@@ -355,8 +371,18 @@ async function applyProxyStateInner(expectedVersion, syncFullMode = false) {
     let bridgeMode = null;
     if (probe.reachable) {
       bridgeMode = await fetchBridgeMode(resolvedPort);
+      // If desktop bridge is paused, never push full_proxy=1 from background extension.
+      if (bridgeMode && bridgeMode.paused && wantFull) {
+        wantFull = false;
+        fullProxyExpiresAt = null;
+      }
       const shouldPushFull =
-        syncFullMode || (wantFull && (!bridgeMode || !bridgeMode.full_proxy));
+        (expiredNow && bridgeMode && bridgeMode.full_proxy) ||
+        (syncFullMode &&
+          (wantFull
+            ? !bridgeMode || !bridgeMode.paused
+            : !bridgeMode || Boolean(bridgeMode.full_proxy))) ||
+        (wantFull && bridgeMode && !bridgeMode.paused && !bridgeMode.full_proxy);
       if (shouldPushFull) {
         synced = await syncBridgeFullMode(resolvedPort, wantFull);
         bridgeMode = await fetchBridgeMode(resolvedPort);
@@ -483,6 +509,7 @@ async function applyProxyStateInner(expectedVersion, syncFullMode = false) {
     nextState = {
       enabled: true,
       fullProxyMode: wantFull,
+      fullProxyExpiresAt: wantFull ? fullProxyExpiresAt : null,
       proxyAllForeign,
       killSwitchMode,
       status,
@@ -499,7 +526,8 @@ async function applyProxyStateInner(expectedVersion, syncFullMode = false) {
   } catch (unexpectedErr) {
     nextState = {
       enabled: true,
-      fullProxyMode: Boolean(stored.fullProxyMode),
+      fullProxyMode: wantFull,
+      fullProxyExpiresAt: wantFull ? fullProxyExpiresAt : null,
       proxyAllForeign: Boolean(stored.proxyAllForeign),
       killSwitchMode: Boolean(stored.killSwitchMode),
       status: "direct_fallback",
@@ -701,7 +729,11 @@ chrome.runtime.onInstalled.addListener((details) => {
 
 chrome.runtime.onStartup.addListener(() => {
   ensureHealthAlarm();
-  void applyProxyState();
+  // Always clear temporary login full-browser mode when the browser starts fresh,
+  // and push full=0 to the desktop bridge if it still had full_proxy active.
+  void enqueueProxyTask(async () => {
+    await chrome.storage.local.set({ fullProxyMode: false, fullProxyExpiresAt: null });
+  }, true);
   void reconcileUnlockScripts(false);
 });
 
@@ -727,7 +759,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const current = await chrome.storage.local.get({ enabled: true, fullProxyMode: false });
       const enabled = typeof msg.enabled === "boolean" ? msg.enabled : !current.enabled;
       hadFullBeforePause = !enabled && Boolean(current.fullProxyMode);
-      const patch = enabled ? { enabled: true } : { enabled: false, fullProxyMode: false };
+      const patch = enabled
+        ? { enabled: true }
+        : { enabled: false, fullProxyMode: false, fullProxyExpiresAt: null };
       await chrome.storage.local.set(patch);
       if (hadFullBeforePause) {
         await syncBridgeFullMode(activeConfig().bridgePort, false);
@@ -742,7 +776,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const fullProxyMode = typeof msg.fullProxyMode === "boolean"
         ? msg.fullProxyMode
         : !(await chrome.storage.local.get({ fullProxyMode: false })).fullProxyMode;
-      await chrome.storage.local.set({ enabled: true, fullProxyMode });
+      await chrome.storage.local.set({
+        enabled: true,
+        fullProxyMode,
+        fullProxyExpiresAt: fullProxyMode ? Date.now() + FULL_PROXY_TTL_MS : null
+      });
     }, true)
       .then((state) => sendResponse({ ok: true, state }))
       .catch((err) => sendResponse({ ok: false, error: String(err) }));

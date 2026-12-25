@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use agent_ai_proxy_app_manager::antigravity::ClientSwitchStatus;
@@ -9,8 +10,8 @@ use agent_ai_proxy_app_manager::{
     scan_installed_apps,
 };
 use agent_ai_proxy_core::{
-    AiService, AntigravityAccount, AppPaths, AutostartBypassMode, DpiStrategy, RoutingConfig,
-    SidecarKind, ThemeMode, UiMode,
+    AiService, AiServiceGroup, AntigravityAccount, AppPaths, AutostartBypassMode, DpiStrategy,
+    RoutingConfig, SidecarKind, ThemeMode, UiMode,
 };
 use agent_ai_proxy_net_engine::autoroute::AutoRouteAttempt;
 use agent_ai_proxy_net_engine::dpi_probe::{DpiProbeReport, DpiStrategyProbeResult};
@@ -236,6 +237,8 @@ pub struct AppStateSnapshot {
     pub autostart_bypass_mode: AutostartBypassMode,
     #[serde(default)]
     pub autostart_minimized: bool,
+    #[serde(default)]
+    pub service_route_overrides: BTreeMap<AiServiceGroup, String>,
 }
 
 /// Result of switching the active Antigravity account in Classic and/or IDE.

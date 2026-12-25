@@ -3,19 +3,18 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ActionRouteResult,
   AiService,
+  AiServiceGroup,
   AntigravityAccount,
   AntigravitySwitchResult,
   AppEntry,
   AppStateSnapshot,
   AutoRouteProgress,
-  AutoRouteResult,
   AutostartBypassMode,
   AutostartSettingsView,
   ClientAuditItem,
   CustomAppInput,
   DnsBenchRow,
   DnsServerConfig,
-  DpiProbeReportView,
   DpiStrategy,
   EndpointProbeDetail,
   ExternalProxyScanResult,
@@ -66,7 +65,7 @@ async function callBackend<T>(cmd: string, args?: Record<string, unknown>, fallb
 // =============================================================================
 
 const PREVIEW_STATE: AppStateSnapshot = {
-  version: "0.6.3",
+  version: "0.6.4",
   theme: "dark",
   ui_mode: "simple",
   check_prereleases: false,
@@ -386,6 +385,9 @@ export const setAutostartSettings = (input: {
     }),
   );
 
+export const setCheckPrereleases = (enabled: boolean): Promise<boolean> =>
+  callBackend("set_check_prereleases", { enabled }, () => enabled);
+
 export const checkUpdates = (includePrereleases?: boolean): Promise<UpdateStatus> =>
   callBackend("check_updates", { includePrereleases }, () => ({
     current_version: "0.6.3",
@@ -486,9 +488,6 @@ export const saveProfile = (input: SaveProfileInput): Promise<ProxyProfileView> 
 export const deleteProfile = (profileId: string): Promise<boolean> =>
   callBackend("delete_profile", { profileId });
 
-export const activateProfile = (profileId: string): Promise<RouteStateSnapshot> =>
-  callBackend("activate_profile", { profileId });
-
 const previewProbeResult = {
   ok: false,
   latency_ms: 0,
@@ -516,12 +515,6 @@ export const activateAndVerifyProfile = (
     }),
   );
 
-export const runAutoRoute = (
-  service: AiService,
-  publicPoolEnabled?: boolean,
-): Promise<AutoRouteResult> =>
-  callBackend("run_auto_route", { service, publicPoolEnabled });
-
 export const runAutoRouteAndPrepare = (
   service: AiService,
   publicPoolEnabled?: boolean,
@@ -546,9 +539,6 @@ export const scanPublicTunnels = (
 ): Promise<VerifiedTunnel[]> =>
   callBackend("scan_public_tunnels", { service, forceFresh });
 
-export const setDpiStrategy = (strategy: DpiStrategy): Promise<DpiStrategy> =>
-  callBackend("set_dpi_strategy", { strategy }, () => strategy);
-
 export const applyStrategyAndScan = (
   strategy: DpiStrategy,
   service: AiService,
@@ -562,9 +552,6 @@ export const applyStrategyAndScan = (
     launch_prep: null,
     summary_message: previewProbeResult.failure,
   }));
-
-export const probeDpiStrategies = (host?: string): Promise<DpiProbeReportView> =>
-  callBackend("probe_dpi_strategies", { host });
 
 export const probeAndApplyDpi = (
   service: AiService,
@@ -630,6 +617,12 @@ export const setRoutePinned = (pinned: boolean): Promise<RouteStateSnapshot> =>
     ...PREVIEW_STATE.route,
     route_pinned: pinned,
   }));
+
+export const setServiceRouteOverride = (
+  group: AiServiceGroup,
+  profileId: string | null,
+): Promise<Partial<Record<AiServiceGroup, string>>> =>
+  callBackend("set_service_route_override", { group, profileId }, () => ({}));
 
 export const saveBridgePorts = (
   bridgePort: number | null,

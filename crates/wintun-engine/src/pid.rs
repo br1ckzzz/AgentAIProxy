@@ -174,30 +174,61 @@ mod imp {
 
     #[allow(unsafe_code)]
     fn query_process_exe_name(pid: u32) -> Option<String> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+
+        const PID_CACHE_TTL: Duration = Duration::from_secs(2);
+        const PID_CACHE_MAX: usize = 256;
+        type PidExeCacheMap = HashMap<u32, (Instant, Option<String>)>;
+        static PID_EXE_CACHE: OnceLock<Mutex<PidExeCacheMap>> = OnceLock::new();
+
+        let now = Instant::now();
+        let cache = PID_EXE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some((expires, cached)) = guard.get(&pid)
+            && *expires > now
+        {
+            return cached.clone();
+        }
+
         // SAFETY: `OpenProcess` requests read-only `PROCESS_QUERY_LIMITED_INFORMATION` and closes `handle`.
         let handle: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if handle.is_null() {
-            return None;
+        let resolved = if handle.is_null() {
+            None
+        } else {
+            let mut buf = vec![0u16; MAX_IMAGE_PATH_CHARS];
+            let mut len = u32::try_from(buf.len()).unwrap_or(1024);
+            // SAFETY: `handle` is an open process handle and `buf` holds `len` UTF-16 code units.
+            let ok =
+                unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &raw mut len) };
+            // SAFETY: `handle` is always closed once before returning.
+            unsafe {
+                CloseHandle(handle);
+            }
+
+            if ok == 0 || len == 0 {
+                None
+            } else {
+                let valid_len = (len as usize).min(buf.len());
+                let full_path = String::from_utf16_lossy(&buf[..valid_len]);
+                Path::new(&full_path)
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+            }
+        };
+
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= PID_CACHE_MAX {
+                guard.retain(|_, (exp, _)| *exp > now);
+                if guard.len() >= PID_CACHE_MAX {
+                    guard.clear();
+                }
+            }
+            guard.insert(pid, (now + PID_CACHE_TTL, resolved.clone()));
         }
 
-        let mut buf = vec![0u16; MAX_IMAGE_PATH_CHARS];
-        let mut len = u32::try_from(buf.len()).unwrap_or(1024);
-        // SAFETY: `handle` is an open process handle and `buf` holds `len` UTF-16 code units.
-        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &raw mut len) };
-        // SAFETY: `handle` is always closed once before returning.
-        unsafe {
-            CloseHandle(handle);
-        }
-
-        if ok == 0 || len == 0 {
-            return None;
-        }
-
-        let valid_len = (len as usize).min(buf.len());
-        let full_path = String::from_utf16_lossy(&buf[..valid_len]);
-        Path::new(&full_path)
-            .file_name()
-            .map(|f| f.to_string_lossy().into_owned())
+        resolved
     }
 
     #[allow(unsafe_code)]

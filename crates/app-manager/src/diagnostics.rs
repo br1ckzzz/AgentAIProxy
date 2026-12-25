@@ -100,16 +100,23 @@ pub fn inspect_hosts_file(path: &Path) -> HostsStatus {
     }
 }
 
-fn default_windows_hosts_path() -> PathBuf {
-    let root = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("System32")
-        .join("drivers")
-        .join("etc")
-        .join("hosts")
+fn default_system_hosts_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        root.join("System32")
+            .join("drivers")
+            .join("etc")
+            .join("hosts")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/etc/hosts")
+    }
 }
 
 /// Host-level network, adapter, DNS, proxy, and browser conflict diagnostics.
@@ -266,44 +273,69 @@ pub fn run_system_conflict_scan(bridge_port: u16) -> SystemConflictReport {
     let (active_vpn_adapters, fake_ip_adapters, mut scan_warnings) = inspect_adapters_and_dns();
     let has_fake_ip_dns = !fake_ip_adapters.is_empty();
 
-    let proxy_enable = windows_pac::reg_read_dword(INTERNET_SETTINGS_SUBKEY, "ProxyEnable")
-        .ok()
-        .flatten();
-    let proxy_server = windows_pac::reg_read_sz(INTERNET_SETTINGS_SUBKEY, "ProxyServer")
-        .ok()
-        .flatten();
-    let auto_config_url = windows_pac::reg_read_sz(INTERNET_SETTINGS_SUBKEY, "AutoConfigURL")
-        .ok()
-        .flatten();
-
     let mut dead_loopback_proxies = Vec::new();
-    let proxy_loop_detected = detect_wininet_proxy_loop_detailed(
-        proxy_enable,
-        proxy_server.as_deref(),
-        auto_config_url.as_deref(),
-        bridge_port,
-        is_loopback_port_alive,
-        &mut dead_loopback_proxies,
-    );
+    #[cfg(windows)]
+    let proxy_loop_detected = {
+        let proxy_enable = windows_pac::reg_read_dword(INTERNET_SETTINGS_SUBKEY, "ProxyEnable")
+            .ok()
+            .flatten();
+        let proxy_server = windows_pac::reg_read_sz(INTERNET_SETTINGS_SUBKEY, "ProxyServer")
+            .ok()
+            .flatten();
+        let auto_config_url = windows_pac::reg_read_sz(INTERNET_SETTINGS_SUBKEY, "AutoConfigURL")
+            .ok()
+            .flatten();
 
-    if let Ok(Some(env_proxy)) = windows_pac::reg_read_sz("Environment", "HTTPS_PROXY") {
-        for port in extract_loopback_ports(&env_proxy) {
-            if port != bridge_port && !is_loopback_port_alive(port) {
-                let note =
-                    format!("HKCU\\Environment HTTPS_PROXY -> 127.0.0.1:{port} (unreachable)");
-                if !dead_loopback_proxies.contains(&note) {
-                    dead_loopback_proxies.push(note);
+        let detected = detect_wininet_proxy_loop_detailed(
+            proxy_enable,
+            proxy_server.as_deref(),
+            auto_config_url.as_deref(),
+            bridge_port,
+            is_loopback_port_alive,
+            &mut dead_loopback_proxies,
+        );
+
+        if let Ok(Some(env_proxy)) = windows_pac::reg_read_sz("Environment", "HTTPS_PROXY") {
+            for port in extract_loopback_ports(&env_proxy) {
+                if port != bridge_port && !is_loopback_port_alive(port) {
+                    let note =
+                        format!("HKCU\\Environment HTTPS_PROXY -> 127.0.0.1:{port} (unreachable)");
+                    if !dead_loopback_proxies.contains(&note) {
+                        dead_loopback_proxies.push(note);
+                    }
                 }
             }
         }
-    }
+        detected
+    };
+    #[cfg(not(windows))]
+    let proxy_loop_detected = {
+        let mut detected = false;
+        for var in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
+            if let Ok(val) = std::env::var(var) {
+                for port in extract_loopback_ports(&val) {
+                    if port != bridge_port && !is_loopback_port_alive(port) {
+                        let note = format!("ENV {var} -> 127.0.0.1:{port} (unreachable)");
+                        if !dead_loopback_proxies.contains(&note) {
+                            dead_loopback_proxies.push(note);
+                        }
+                        detected = true;
+                    }
+                }
+            }
+        }
+        detected
+    };
 
     let browser_doh_notes = scan_browser_doh_notes();
-    let foreign_nrpt_warnings =
-        assess_foreign_nrpt_rules(&list_foreign_nrpt_rules(), probe_udp_dns_server_alive);
-    scan_warnings.extend(foreign_nrpt_warnings);
+    #[cfg(windows)]
+    {
+        let foreign_nrpt_warnings =
+            assess_foreign_nrpt_rules(&list_foreign_nrpt_rules(), probe_udp_dns_server_alive);
+        scan_warnings.extend(foreign_nrpt_warnings);
+    }
 
-    match inspect_hosts_file(&default_windows_hosts_path()) {
+    match inspect_hosts_file(&default_system_hosts_path()) {
         HostsStatus::Clean => {}
         HostsStatus::ExtraEntries(n) => {
             scan_warnings.push(format!(
@@ -624,6 +656,7 @@ struct PsAdapterDnsItem {
     servers: Vec<String>,
 }
 
+#[cfg(windows)]
 fn inspect_adapters_and_dns() -> (Vec<String>, Vec<String>, Vec<String>) {
     let script = r#"
 $ErrorActionPreference = 'Stop'
@@ -692,6 +725,29 @@ $dns = @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyCon
     fake_ip_adapters.sort();
     fake_ip_adapters.dedup();
     (vpns, fake_ip_adapters, warnings)
+}
+
+#[cfg(not(windows))]
+fn inspect_adapters_and_dns() -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut vpns = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "lo" || name.eq_ignore_ascii_case("agentaiproxy0") {
+                continue;
+            }
+            let oper = std::fs::read_to_string(entry.path().join("operstate"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if (oper == "up" || oper == "unknown") && is_vpn_adapter_name(&name, "") {
+                vpns.push(name);
+            }
+        }
+    }
+    vpns.sort();
+    vpns.dedup();
+    (vpns, Vec::new(), Vec::new())
 }
 
 fn build_conflict_summary(

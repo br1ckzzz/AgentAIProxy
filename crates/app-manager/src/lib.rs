@@ -16,10 +16,7 @@ pub mod scanner;
 pub mod updater;
 pub mod windows_pac;
 
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -46,8 +43,6 @@ pub use updater::{
     check_github_release_with_proxy, download_and_verify_release,
     download_and_verify_release_with_proxy, is_newer_version, lookup_checksum,
 };
-
-static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Unified error type for `agent-ai-proxy-app-manager`.
 #[derive(Debug, Error)]
@@ -143,35 +138,9 @@ pub struct VerifyReport {
     pub repaired: bool,
 }
 
-/// Atomically writes `bytes` to `target` using a unique temporary file in the same directory.
+/// Atomically writes `bytes` to `target` using the shared core implementation.
 pub(crate) fn write_atomic_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = target.parent().ok_or_else(|| {
-        AppManagerError::InvalidInput(format!(
-            "target path has no parent directory: {}",
-            target.display()
-        ))
-    })?;
-    std::fs::create_dir_all(parent)?;
-
-    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let pid = std::process::id();
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
-
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-
-    if let Err(err) = std::fs::rename(&tmp_path, target) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(AppManagerError::Io(err));
-    }
-
+    agent_ai_proxy_core::write_atomic_bytes(target, bytes)?;
     Ok(())
 }
 

@@ -24,6 +24,7 @@ import {
   scanApps,
   setAutostartSettings,
   setBridgeConnected,
+  setCheckPrereleases,
   setKillSwitch,
   setProxyAllForeign,
   setRoutePinned,
@@ -48,17 +49,22 @@ import type {
   AutostartBypassMode,
   DnsBenchRow,
   DnsServerConfig,
-  LogEntry,
   ModelResponseCheckResult,
   ProxyProfileView,
   ScanProgress,
   TabId,
   ThemeMode,
-  TrafficEvent,
   UiMode,
   UpdateStatus,
 } from "./types/backend";
 import { humanizeMessage } from "./utils/humanizeError";
+import {
+  clearLiveLogs,
+  clearLiveTraffic,
+  pushLiveLog,
+  pushLiveTraffic,
+  seedLiveStreams,
+} from "./utils/liveStreams";
 
 const AUTO_APPLY_STORAGE_KEY = "agentaiproxy.auto_apply_launch";
 const NOTIFIED_UPDATE_STORAGE_KEY = "agentaiproxy.notified_update_version";
@@ -117,31 +123,6 @@ function getHeaderTitle(uiMode: UiMode, activeTab: TabId): string {
   }
 }
 
-const MAX_UI_LOGS = 2000;
-const MAX_UI_TRAFFIC = 200;
-
-function mergeTrafficEvents(prev: TrafficEvent[], incoming: TrafficEvent[]): TrafficEvent[] {
-  if (incoming.length === 0) return prev;
-  const byId = new Map<number, TrafficEvent>();
-  for (const ev of prev) byId.set(ev.id, ev);
-  for (const ev of incoming) byId.set(ev.id, ev);
-  const merged = Array.from(byId.values()).sort((a, b) => a.id - b.id);
-  return merged.length > MAX_UI_TRAFFIC ? merged.slice(merged.length - MAX_UI_TRAFFIC) : merged;
-}
-
-function mergeLogEntries(prev: LogEntry[], incoming: LogEntry[]): LogEntry[] {
-  if (incoming.length === 0) return prev;
-  const byId = new Map<number, LogEntry>();
-  for (const entry of prev) {
-    byId.set(entry.id, entry);
-  }
-  for (const entry of incoming) {
-    byId.set(entry.id, entry);
-  }
-  const merged = Array.from(byId.values()).sort((a, b) => a.id - b.id);
-  return merged.length > MAX_UI_LOGS ? merged.slice(merged.length - MAX_UI_LOGS) : merged;
-}
-
 function applyDocumentTheme(mode: ThemeMode) {
   const root = document.documentElement;
   if (mode === "system") {
@@ -160,8 +141,6 @@ export function App() {
   const [apps, setApps] = useState<AppEntry[]>([]);
   const [profiles, setProfiles] = useState<ProxyProfileView[]>([]);
   const [dnsServers, setDnsServers] = useState<DnsServerConfig[]>([]);
-  const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [trafficEvents, setTrafficEvents] = useState<TrafficEvent[]>([]);
   const [selectedService, setSelectedService] = useState<AiService>("antigravity");
   const [autoApplyLaunch, setAutoApplyLaunch] = useState<boolean>(readAutoApplyPreference);
   const [modelCheckResult, setModelCheckResult] = useState<ModelResponseCheckResult | null>(null);
@@ -169,8 +148,6 @@ export function App() {
 
   const [scanningApps, setScanningApps] = useState(false);
   const scanSeqRef = useRef(0);
-  const pendingLogsRef = useRef<LogEntry[]>([]);
-  const pendingTrafficRef = useRef<TrafficEvent[]>([]);
   const [autoRouting, setAutoRouting] = useState(false);
   const [togglingConnection, setTogglingConnection] = useState(false);
   const [togglingMode, setTogglingMode] = useState<string | null>(null);
@@ -325,8 +302,7 @@ export function App() {
       }
       setProfiles(profs);
       setDnsServers(dns);
-      setLogs((prev) => mergeLogEntries(prev, initialLogs));
-      setTrafficEvents((prev) => mergeTrafficEvents(prev, initialTraffic));
+      seedLiveStreams(initialLogs, initialTraffic);
     } catch (err) {
       if (!isCancelled()) {
         const msg = String(err);
@@ -378,20 +354,9 @@ export function App() {
         });
     };
 
-    const flushTimer = window.setInterval(() => {
-      if (pendingLogsRef.current.length > 0) {
-        const batch = pendingLogsRef.current.splice(0, pendingLogsRef.current.length);
-        setLogs((prev) => mergeLogEntries(prev, batch));
-      }
-      if (pendingTrafficRef.current.length > 0) {
-        const batch = pendingTrafficRef.current.splice(0, pendingTrafficRef.current.length);
-        setTrafficEvents((prev) => mergeTrafficEvents(prev, batch));
-      }
-    }, 150);
-
     subscribe(
       onLogEntry((entry) => {
-        pendingLogsRef.current.push(entry);
+        pushLiveLog(entry);
       }),
     );
     subscribe(
@@ -429,13 +394,12 @@ export function App() {
     );
     subscribe(
       onTrafficEvent((ev) => {
-        pendingTrafficRef.current.push(ev);
+        pushLiveTraffic(ev);
       }),
     );
 
     return () => {
       disposed = true;
-      window.clearInterval(flushTimer);
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -1005,7 +969,11 @@ export function App() {
         applyingUpdate={applyingUpdate}
         includePrereleases={includePrereleases}
         githubPatConfigured={state.github_pat_configured}
-        onTogglePrereleases={setIncludePrereleases}
+        onTogglePrereleases={(next) => {
+          setIncludePrereleases(next);
+          setState((prev) => (prev ? { ...prev, check_prereleases: next } : prev));
+          void setCheckPrereleases(next).catch(() => {});
+        }}
         onCheckUpdates={(pre) => void handleCheckUpdates(pre)}
         onApplyUpdate={() => void handleApplyUpdate()}
         onSaveGithubPat={handleSaveGithubPat}
@@ -1190,10 +1158,8 @@ export function App() {
 
         {activeTab === "logs" && (
           <LogsPage
-            logs={logs}
-            trafficEvents={trafficEvents}
-            onClearLocalLogs={() => setLogs([])}
-            onClearLocalTraffic={() => setTrafficEvents([])}
+            onClearLocalLogs={clearLiveLogs}
+            onClearLocalTraffic={clearLiveTraffic}
             onNotify={notify}
           />
         )}

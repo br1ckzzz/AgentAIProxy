@@ -14,9 +14,9 @@ use agent_ai_proxy_app_manager::autostart;
 use agent_ai_proxy_app_manager::updater::UpdateStatus;
 use agent_ai_proxy_app_manager::windows_pac;
 use agent_ai_proxy_core::{
-    AiService, AntigravityAccount, AppConfig, AppPaths, AutostartBypassMode, ConfigStore,
-    DpiStrategy, LogLevel, LogRingBuffer, ProfileKind, RoutingConfig, SecretStore, SidecarKind,
-    ThemeMode, UiMode, WindowSize, redact_secrets,
+    AiService, AiServiceGroup, AntigravityAccount, AppConfig, AppPaths, AutostartBypassMode,
+    ConfigStore, DpiStrategy, LogLevel, LogRingBuffer, ProfileKind, RoutingConfig, SecretStore,
+    SidecarKind, ThemeMode, UiMode, WindowSize, redact_secrets,
 };
 use agent_ai_proxy_dns_engine::{DomainDnsRouter, windows_dns};
 use agent_ai_proxy_elevated_helper::{ElevatedClient, HelperError, HelperRequest, HelperResponse};
@@ -38,8 +38,10 @@ mod accounts;
 mod apps;
 mod dns_diag;
 mod helpers;
+mod network_memory;
 mod profiles;
 mod routing;
+mod service_routes;
 mod types;
 mod updater_sidecars;
 
@@ -132,7 +134,10 @@ pub struct AppCoordinator {
     dns_lookup: Arc<dyn AsyncDomainLookup>,
     bridge: Arc<LocalProxyBridge>,
     xray_slot: Arc<Mutex<Option<XraySupervisor>>>,
+    secondary_xrays: Arc<Mutex<HashMap<AiServiceGroup, XraySupervisor>>>,
+    last_network_fingerprint: Mutex<Option<String>>,
     sidecar_hash_cache: Mutex<HashMap<SidecarKind, SidecarHashCacheEntry>>,
+    antigravity_proc_cache: Mutex<Option<(Instant, AntigravityProcessStatus)>>,
     sidecar_download_locks: [AsyncMutex<()>; 3],
     route_op_lock: AsyncMutex<()>,
     elevated_client: AsyncMutex<Option<ElevatedClient>>,
@@ -261,6 +266,12 @@ impl AppCoordinator {
             bridge.set_kill_switch_tripped(true);
         }
 
+        let initial_net_fp = if is_test {
+            None
+        } else {
+            network_memory::detect_network_fingerprint()
+        };
+
         let coord = Self {
             paths,
             config_store,
@@ -272,7 +283,10 @@ impl AppCoordinator {
             dns_lookup,
             bridge: Arc::new(bridge),
             xray_slot: Arc::new(Mutex::new(initial_xray)),
+            secondary_xrays: Arc::new(Mutex::new(HashMap::new())),
+            last_network_fingerprint: Mutex::new(initial_net_fp),
             sidecar_hash_cache: Mutex::new(HashMap::new()),
+            antigravity_proc_cache: Mutex::new(None),
             sidecar_download_locks: [
                 AsyncMutex::new(()),
                 AsyncMutex::new(()),
@@ -316,6 +330,13 @@ impl AppCoordinator {
             }
         }
 
+        if !coord.is_test {
+            let init_cfg = coord.snapshot_config();
+            if !init_cfg.service_route_overrides.is_empty() {
+                let _ = coord.apply_service_route_overrides_locked(&init_cfg).await;
+            }
+        }
+
         if let Some(handle) = coord.current_app_handle() {
             coord.spawn_log_forwarder(handle.clone(), log_stop_rx.clone());
             coord.spawn_traffic_forwarder(handle, log_stop_rx);
@@ -353,6 +374,81 @@ impl AppCoordinator {
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                 }
                 tick_count = tick_count.wrapping_add(1);
+
+                // Every ~16 seconds, check whether the active OS network fingerprint changed
+                // (e.g. Wi-Fi -> mobile hotspot). Never logs raw SSID or MAC addresses.
+                if tick_count.is_multiple_of(8) {
+                    let current_fp =
+                        tokio::task::spawn_blocking(network_memory::detect_network_fingerprint)
+                            .await
+                            .ok()
+                            .flatten();
+                    let changed_fp = {
+                        let mut guard = coord
+                            .last_network_fingerprint
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if let Some(fp) = current_fp
+                            && guard.as_deref() != Some(fp.as_str())
+                        {
+                            let prev_was_some = guard.is_some();
+                            *guard = Some(fp.clone());
+                            prev_was_some.then_some(fp)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(new_fp) = changed_fp {
+                        let cfg = coord.snapshot_config();
+                        let paused = coord
+                            .flags
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .bridge_paused;
+                        if cfg.route_pinned {
+                            coord.logger.push(
+                                LogLevel::Warn,
+                                "Routing",
+                                format!(
+                                    "Сеть изменилась ({new_fp}) — маршрут закреплён, проверьте соединение или снимите закрепление."
+                                ),
+                            );
+                        } else if !paused {
+                            if let Some(mem) = cfg.recall_network_route(&new_fp)
+                                && let Some(remembered_id) = mem.last_profile_id.clone()
+                                && cfg.active_profile_id.as_deref() != Some(remembered_id.as_str())
+                                && cfg
+                                    .profiles
+                                    .iter()
+                                    .any(|p| p.id == remembered_id && p.enabled)
+                            {
+                                coord.logger.push(
+                                    LogLevel::Info,
+                                    "Routing",
+                                    format!(
+                                        "Сеть изменилась ({new_fp}): проверяем запомненный маршрут `{remembered_id}`"
+                                    ),
+                                );
+                                let c2 = Arc::clone(&coord);
+                                tauri::async_runtime::spawn(async move {
+                                    let _ = c2
+                                        .activate_and_verify_profile(
+                                            &remembered_id,
+                                            AiService::Antigravity,
+                                            false,
+                                        )
+                                        .await;
+                                });
+                            } else {
+                                coord.logger.push(
+                                    LogLevel::Info,
+                                    "Routing",
+                                    format!("Обнаружена смена сети ({new_fp}) — маршрут актуален или ожидает проверки"),
+                                );
+                            }
+                        }
+                    }
+                }
 
                 if !coord.bridge.kill_switch_enabled() {
                     consecutive_tcp_failures = 0;
@@ -434,16 +530,25 @@ impl AppCoordinator {
                         }
                         _ => false,
                     };
-                    if recovered && coord.route_op_lock.try_lock().is_ok() {
-                        consecutive_tcp_failures = 0;
-                        coord.bridge.set_kill_switch_tripped(false);
-                        last_emitted_tripped = false;
-                        coord.logger.push(
-                            LogLevel::Info,
-                            "KillSwitch",
-                            "Связь с туннелем восстановилась — Kill Switch снят",
-                        );
-                        coord.emit_route_state();
+                    if recovered && let Ok(_op_guard) = coord.route_op_lock.try_lock() {
+                        let still_same = coord.bridge.kill_switch_enabled()
+                            && coord.bridge.current_upstream() == upstream
+                            && !coord
+                                .flags
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .bridge_paused;
+                        if still_same {
+                            consecutive_tcp_failures = 0;
+                            coord.bridge.set_kill_switch_tripped(false);
+                            last_emitted_tripped = false;
+                            coord.logger.push(
+                                LogLevel::Info,
+                                "KillSwitch",
+                                "Связь с туннелем восстановилась — Kill Switch снят",
+                            );
+                            coord.emit_route_state();
+                        }
                     }
                     continue;
                 }
@@ -510,16 +615,26 @@ impl AppCoordinator {
                 };
 
                 if let Some(reason) = immediate_trip_reason.take()
-                    && coord.route_op_lock.try_lock().is_ok()
+                    && let Ok(_op_guard) = coord.route_op_lock.try_lock()
                 {
-                    coord.bridge.set_kill_switch_tripped(true);
-                    last_emitted_tripped = true;
-                    coord.logger.push(
-                        LogLevel::Warn,
-                        "KillSwitch",
-                        format!("Kill Switch сработал ({reason}) — запросы ИИ-агентов заблокированы без утечки IP"),
-                    );
-                    coord.emit_route_state();
+                    let still_same = coord.bridge.kill_switch_enabled()
+                        && coord.bridge.current_upstream() == upstream
+                        && coord
+                            .flags
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .bridge_paused
+                            == is_paused;
+                    if still_same {
+                        coord.bridge.set_kill_switch_tripped(true);
+                        last_emitted_tripped = true;
+                        coord.logger.push(
+                            LogLevel::Warn,
+                            "KillSwitch",
+                            format!("Kill Switch сработал ({reason}) — запросы ИИ-агентов заблокированы без утечки IP"),
+                        );
+                        coord.emit_route_state();
+                    }
                 }
             }
         });
@@ -618,15 +733,19 @@ impl AppCoordinator {
             .and_then(|u| u.latest_version.clone())
     }
 
-    pub(super) fn refresh_tray_now(&self) {
+    pub(super) fn refresh_tray_with_snapshot(&self, cfg: &AppConfig, snap: &RouteStateSnapshot) {
         if let Some(handle) = self.current_app_handle() {
-            let snap = self.route_state_snapshot();
-            let cfg = self.snapshot_config();
+            let active_id = snap.active_profile_id.as_deref();
+            let profiles: Vec<ProxyProfileView> = cfg
+                .profiles
+                .iter()
+                .map(|p| profile_to_view(p, active_id == Some(p.id.as_str())))
+                .collect();
             let update_ver = self.available_update_version();
             crate::tray::refresh_tray(
                 &handle,
-                &snap,
-                &self.list_profiles(),
+                snap,
+                &profiles,
                 &cfg.antigravity_accounts,
                 cfg.active_antigravity_account_id.as_deref(),
                 update_ver.as_deref(),
@@ -634,10 +753,19 @@ impl AppCoordinator {
         }
     }
 
+    pub(super) fn refresh_tray_now(&self) {
+        if self.current_app_handle().is_some() {
+            let cfg = self.snapshot_config();
+            let snap = self.route_state_snapshot_from_cfg(&cfg);
+            self.refresh_tray_with_snapshot(&cfg, &snap);
+        }
+    }
+
     pub(super) fn emit_route_state(&self) {
-        let snap = self.route_state_snapshot();
+        let cfg = self.snapshot_config();
+        let snap = self.route_state_snapshot_from_cfg(&cfg);
         self.emit_event(EVENT_ROUTE_STATE_CHANGED, &snap);
-        self.refresh_tray_now();
+        self.refresh_tray_with_snapshot(&cfg, &snap);
     }
 
     pub(super) fn persist_config(&self, cfg: &AppConfig) -> Result<()> {
@@ -717,6 +845,10 @@ impl AppCoordinator {
 
     pub fn route_state_snapshot(&self) -> RouteStateSnapshot {
         let cfg = self.snapshot_config();
+        self.route_state_snapshot_from_cfg(&cfg)
+    }
+
+    pub(super) fn route_state_snapshot_from_cfg(&self, cfg: &AppConfig) -> RouteStateSnapshot {
         let route_ready = self.is_route_ready();
         let flags = self.flags.read().unwrap_or_else(|p| p.into_inner());
         let active_id = flags.effective_active_profile_id.clone();
@@ -726,7 +858,7 @@ impl AppCoordinator {
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "Direct + DPI Desync".to_string());
         let target_label = if flags.target_label.is_empty() {
-            Self::label_for_profile_id(&cfg, active_id.as_deref())
+            Self::label_for_profile_id(cfg, active_id.as_deref())
         } else {
             flags.target_label.clone()
         };
@@ -755,9 +887,34 @@ impl AppCoordinator {
         }
     }
 
+    async fn cached_antigravity_process_status(&self) -> AntigravityProcessStatus {
+        const PROC_CACHE_TTL: Duration = Duration::from_secs(4);
+        if self.is_test {
+            return AntigravityProcessStatus::default();
+        }
+        let now = Instant::now();
+        if let Some((fetched_at, cached)) = self
+            .antigravity_proc_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            && now.duration_since(*fetched_at) < PROC_CACHE_TTL
+        {
+            return cached.clone();
+        }
+        let fresh = tokio::task::spawn_blocking(list_antigravity_process_status)
+            .await
+            .unwrap_or_default();
+        *self
+            .antigravity_proc_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), fresh.clone()));
+        fresh
+    }
+
     pub async fn get_app_state(&self) -> AppStateSnapshot {
         let cfg = self.snapshot_config();
-        let route = self.route_state_snapshot();
+        let route = self.route_state_snapshot_from_cfg(&cfg);
         let latest_update = self
             .flags
             .read()
@@ -765,13 +922,7 @@ impl AppCoordinator {
             .latest_update
             .clone();
         let sidecars = self.sidecar_statuses().await;
-        let proc_status = if self.is_test {
-            AntigravityProcessStatus::default()
-        } else {
-            tokio::task::spawn_blocking(list_antigravity_process_status)
-                .await
-                .unwrap_or_default()
-        };
+        let proc_status = self.cached_antigravity_process_status().await;
         let oauth_configured = self
             .secrets
             .get(ANTIGRAVITY_OAUTH_CLIENT_ID_KEY)
@@ -810,6 +961,7 @@ impl AppCoordinator {
             autostart_enabled,
             autostart_bypass_mode: cfg.autostart_bypass_mode,
             autostart_minimized: cfg.autostart_minimized,
+            service_route_overrides: cfg.service_route_overrides,
         }
     }
 
@@ -1100,6 +1252,8 @@ impl AppCoordinator {
     /// and halts the log event forwarder.
     pub async fn shutdown(&self) {
         let _ = self.log_forward_stop.send(true);
+        self.bridge.clear_service_upstreams();
+        self.stop_secondary_xrays().await;
         self.stop_xray_sidecar().await;
 
         let maybe_client = {
@@ -1176,6 +1330,8 @@ impl AppCoordinator {
             let _ = autostart::clear_boot_proxy_cleanup_guard();
         }
 
+        self.bridge.clear_service_upstreams();
+        self.stop_secondary_xrays().await;
         self.stop_xray_sidecar().await;
 
         let maybe_client = {

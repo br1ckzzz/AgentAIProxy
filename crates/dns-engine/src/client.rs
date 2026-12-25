@@ -3,7 +3,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use agent_ai_proxy_core::dpi::{DpiDesyncStream, pad_dns_edns0};
@@ -520,6 +520,41 @@ fn resolve_bootstrap_ips<'a>(
     })
 }
 
+type TlsConfigCacheMap = HashMap<Vec<Vec<u8>>, Arc<ClientConfig>>;
+static TLS_CONFIG_CACHE: OnceLock<Mutex<TlsConfigCacheMap>> = OnceLock::new();
+
+type H2Sender = hyper::client::conn::http2::SendRequest<Full<Bytes>>;
+type DohH2PoolKey = (String, u16, String);
+static DOH_H2_POOL: OnceLock<tokio::sync::Mutex<HashMap<DohH2PoolKey, H2Sender>>> = OnceLock::new();
+
+fn doh_h2_pool() -> &'static tokio::sync::Mutex<HashMap<DohH2PoolKey, H2Sender>> {
+    DOH_H2_POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn build_tls_config_arc(
+    alpn_protocols: Vec<Vec<u8>>,
+    custom_roots: Option<Arc<rustls::RootCertStore>>,
+) -> Result<Arc<ClientConfig>> {
+    if custom_roots.is_none() {
+        let cache = TLS_CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(existing) = cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&alpn_protocols)
+            .cloned()
+        {
+            return Ok(existing);
+        }
+        let cfg = Arc::new(build_tls_config(alpn_protocols.clone(), None)?);
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.len() < 16 {
+            guard.insert(alpn_protocols, Arc::clone(&cfg));
+        }
+        return Ok(cfg);
+    }
+    Ok(Arc::new(build_tls_config(alpn_protocols, custom_roots)?))
+}
+
 pub(crate) fn build_tls_config(
     alpn_protocols: Vec<Vec<u8>>,
     custom_roots: Option<Arc<rustls::RootCertStore>>,
@@ -570,7 +605,7 @@ async fn connect_tls_with_dpi(
 )> {
     let tcp = connect_tcp_ips(ips, port).await?;
     let desync = DpiDesyncStream::new(tcp, dpi.clone());
-    let tls_cfg = Arc::new(build_tls_config(alpn_protocols, custom_roots)?);
+    let tls_cfg = build_tls_config_arc(alpn_protocols, custom_roots)?;
     let server_name = ServerName::try_from(sni_host.trim_matches(['[', ']']).to_string())
         .map_err(|e| DnsError::Tls(format!("invalid TLS SNI `{sni_host}`: {e}")))?;
     let connector = TlsConnector::from(tls_cfg);
@@ -594,6 +629,65 @@ async fn exchange_doh(
     dpi: &DpiStrategy,
     custom_roots: Option<Arc<rustls::RootCertStore>>,
 ) -> Result<(Vec<u8>, Option<Duration>)> {
+    let host_hdr = if (host_header.contains(':') && !host_header.starts_with('[')) && port == 443 {
+        format!("[{host_header}]")
+    } else if port == 443 {
+        host_header.to_string()
+    } else if host_header.contains(':') && !host_header.starts_with('[') {
+        format!("[{host_header}]:{port}")
+    } else {
+        format!("{host_header}:{port}")
+    };
+
+    let build_h2_req = || {
+        let uri = format!("https://{host_hdr}{path_and_query}");
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(CONTENT_TYPE, "application/dns-message")
+            .header(ACCEPT, "application/dns-message")
+            .header(USER_AGENT, "AgentAIProxy")
+            .body(Full::new(Bytes::copy_from_slice(wire_payload)))
+            .map_err(|e| DnsError::Http(format!("failed to build DoH request: {e}")))
+    };
+
+    // Reuse pooled HTTP/2 connection for standard DoH endpoints (avoiding TCP+TLS handshake on
+    // every cache miss). If the pooled connection closed cleanly, transparently dial a fresh one.
+    let pool_key = custom_roots
+        .is_none()
+        .then(|| (sni_host.to_ascii_lowercase(), port, format!("{dpi:?}")));
+    if let Some(ref key) = pool_key {
+        let cached_sender = {
+            let mut pool = doh_h2_pool().lock().await;
+            pool.get(key)
+                .cloned()
+                .filter(|s| !s.is_closed())
+                .or_else(|| {
+                    pool.remove(key);
+                    None
+                })
+        };
+        if let Some(mut sender) = cached_sender
+            && sender.ready().await.is_ok()
+            && let Ok(req) = build_h2_req()
+            && let Ok(resp) = sender.send_request(req).await
+        {
+            if resp.status() == StatusCode::OK {
+                let collected = Limited::new(resp.into_body(), MAX_DNS_TCP_MSG_BYTES)
+                    .collect()
+                    .await
+                    .map_err(|e| {
+                        DnsError::Http(format!("failed to read DoH response body: {e}"))
+                    })?;
+                return Ok((collected.to_bytes().to_vec(), None));
+            }
+            return Err(DnsError::Http(format!(
+                "DoH endpoint returned HTTP {}",
+                resp.status()
+            )));
+        }
+    }
+
     let (tls_stream, hs_dur) = connect_tls_with_dpi(
         ips,
         port,
@@ -606,38 +700,8 @@ async fn exchange_doh(
 
     let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
 
-    let host_hdr = if (host_header.contains(':') && !host_header.starts_with('[')) && port == 443 {
-        format!("[{host_header}]")
-    } else if port == 443 {
-        host_header.to_string()
-    } else if host_header.contains(':') && !host_header.starts_with('[') {
-        format!("[{host_header}]:{port}")
-    } else {
-        format!("{host_header}:{port}")
-    };
-
-    let req = if is_h2 {
-        let uri = format!("https://{host_hdr}{path_and_query}");
-        Request::builder()
-            .method("POST")
-            .uri(uri)
-            .header(CONTENT_TYPE, "application/dns-message")
-            .header(ACCEPT, "application/dns-message")
-            .header(USER_AGENT, "AgentAIProxy")
-            .body(Full::new(Bytes::copy_from_slice(wire_payload)))
-    } else {
-        Request::builder()
-            .method("POST")
-            .uri(path_and_query)
-            .header(HOST, host_hdr)
-            .header(CONTENT_TYPE, "application/dns-message")
-            .header(ACCEPT, "application/dns-message")
-            .header(USER_AGENT, "AgentAIProxy")
-            .body(Full::new(Bytes::copy_from_slice(wire_payload)))
-    }
-    .map_err(|e| DnsError::Http(format!("failed to build DoH request: {e}")))?;
-
     let resp = if is_h2 {
+        let req = build_h2_req()?;
         let (mut sender, conn) =
             hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream))
                 .await
@@ -645,11 +709,29 @@ async fn exchange_doh(
         tokio::spawn(async move {
             let _ = conn.await;
         });
+        if let Some(key) = pool_key {
+            let mut pool = doh_h2_pool().lock().await;
+            if pool.len() >= 32 {
+                pool.retain(|_, s| !s.is_closed());
+            }
+            if pool.len() < 32 {
+                pool.insert(key, sender.clone());
+            }
+        }
         sender
             .send_request(req)
             .await
             .map_err(|e| DnsError::Http(format!("DoH HTTP/2 request failed: {e}")))?
     } else {
+        let req = Request::builder()
+            .method("POST")
+            .uri(path_and_query)
+            .header(HOST, host_hdr)
+            .header(CONTENT_TYPE, "application/dns-message")
+            .header(ACCEPT, "application/dns-message")
+            .header(USER_AGENT, "AgentAIProxy")
+            .body(Full::new(Bytes::copy_from_slice(wire_payload)))
+            .map_err(|e| DnsError::Http(format!("failed to build DoH request: {e}")))?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
             .await
             .map_err(|e| DnsError::Http(format!("HTTP/1.1 handshake failed: {e}")))?;

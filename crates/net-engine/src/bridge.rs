@@ -1,14 +1,14 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_ai_proxy_core::{
-    DpiStrategy, LogLevel, LogRingBuffer, RouteAction, RoutingConfig, is_local_or_private_host,
-    normalize_host, redact_secrets,
+    AiServiceGroup, DpiStrategy, LogLevel, LogRingBuffer, RouteAction, RoutingConfig,
+    is_local_or_private_host, normalize_host, redact_secrets, service_group_for_host,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,6 +24,8 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_TRAFFIC_RING: usize = 200;
 const TRAFFIC_BROADCAST_CAP: usize = 256;
+const FULL_PROXY_TTL_MS: u64 = 15 * 60 * 1000;
+const KILL_SWITCH_AMBIGUOUS_FAILURE_THRESHOLD: u32 = 3;
 
 /// Live connection routing event recorded by `LocalProxyBridge`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,15 +53,18 @@ struct BridgeState {
     bound_port: u16,
     socks_port: Option<u16>,
     upstream: RwLock<UpstreamTarget>,
+    service_upstreams: RwLock<HashMap<AiServiceGroup, UpstreamTarget>>,
     routing: Arc<RwLock<RoutingConfig>>,
     dpi: RwLock<DpiStrategy>,
     dns_lookup: Option<Arc<dyn AsyncDomainLookup>>,
     logger: Option<Arc<LogRingBuffer>>,
     active: AtomicUsize,
-    full_proxy_mode: AtomicBool,
+    started_at: Instant,
+    full_proxy_until_offset_ms: AtomicU64,
     paused: AtomicBool,
     kill_switch: AtomicBool,
     kill_switch_tripped: AtomicBool,
+    consecutive_upstream_failures: AtomicU32,
     probing: AtomicBool,
     traffic: Mutex<VecDeque<TrafficEvent>>,
     traffic_tx: broadcast::Sender<TrafficEvent>,
@@ -126,6 +131,21 @@ impl BridgeState {
             .clone()
     }
 
+    fn upstream_for_host(&self, host: &str) -> UpstreamTarget {
+        let normalized = normalize_host(host);
+        if let Some(group) = service_group_for_host(&normalized)
+            && let Some(override_target) = self
+                .service_upstreams
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&group)
+                .cloned()
+        {
+            return override_target;
+        }
+        self.current_upstream()
+    }
+
     fn current_dpi(&self) -> DpiStrategy {
         self.dpi.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
@@ -146,12 +166,51 @@ impl BridgeState {
             .any(|r| r.matches(normalized_host))
     }
 
+    fn monotonic_now_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1)
+    }
+
     fn set_full_proxy_mode(&self, enabled: bool) -> bool {
-        self.full_proxy_mode.swap(enabled, Ordering::AcqRel) != enabled
+        let now = self.monotonic_now_ms();
+        let was_active = self.full_proxy_until_offset_ms.load(Ordering::Acquire) > now;
+        if enabled {
+            let until = now.saturating_add(FULL_PROXY_TTL_MS);
+            self.full_proxy_until_offset_ms
+                .store(until, Ordering::Release);
+            !was_active
+        } else {
+            let prev = self.full_proxy_until_offset_ms.swap(0, Ordering::AcqRel);
+            prev > now
+        }
+    }
+
+    fn full_proxy_remaining_ms(&self) -> u64 {
+        let until = self.full_proxy_until_offset_ms.load(Ordering::Acquire);
+        if until == 0 {
+            return 0;
+        }
+        let now = self.monotonic_now_ms();
+        if until > now {
+            until - now
+        } else {
+            if self
+                .full_proxy_until_offset_ms
+                .compare_exchange(until, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.log(
+                    LogLevel::Info,
+                    "Temporary full-browser proxy mode expired (15 min TTL); restored selective AI-domain routing",
+                );
+            }
+            0
+        }
     }
 
     fn full_proxy_mode(&self) -> bool {
-        self.full_proxy_mode.load(Ordering::Acquire)
+        self.full_proxy_remaining_ms() > 0
     }
 
     fn set_paused(&self, paused: bool) {
@@ -259,7 +318,11 @@ impl BridgeState {
                     return ClientActionDecision::BlockKillSwitch(RouteAction::SmartDns);
                 }
                 RouteAction::Proxy => {
-                    if self.is_paused() || self.kill_switch_tripped() || self.is_direct_upstream() {
+                    let eff_direct = matches!(
+                        self.upstream_for_host(host),
+                        UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. }
+                    );
+                    if self.is_paused() || self.kill_switch_tripped() || eff_direct {
                         return ClientActionDecision::BlockKillSwitch(RouteAction::Proxy);
                     }
                     return ClientActionDecision::Allow(RouteAction::Proxy);
@@ -406,15 +469,18 @@ impl LocalProxyBridge {
             bound_port,
             socks_port: actual_socks_port,
             upstream: RwLock::new(upstream),
+            service_upstreams: RwLock::new(HashMap::new()),
             routing,
             dpi: RwLock::new(dpi),
             dns_lookup,
             logger,
             active: AtomicUsize::new(0),
-            full_proxy_mode: AtomicBool::new(false),
+            started_at: Instant::now(),
+            full_proxy_until_offset_ms: AtomicU64::new(0),
             paused: AtomicBool::new(false),
             kill_switch: AtomicBool::new(false),
             kill_switch_tripped: AtomicBool::new(false),
+            consecutive_upstream_failures: AtomicU32::new(0),
             probing: AtomicBool::new(false),
             traffic: Mutex::new(VecDeque::with_capacity(MAX_TRAFFIC_RING)),
             traffic_tx,
@@ -479,7 +545,41 @@ impl LocalProxyBridge {
             .write()
             .unwrap_or_else(|p| p.into_inner()) = target;
         self.state
+            .consecutive_upstream_failures
+            .store(0, Ordering::Release);
+        self.state
             .log(LogLevel::Info, "Updated active bridge upstream target");
+    }
+
+    /// Replaces the per-provider service route override map on the single local bridge port.
+    pub fn set_service_upstreams(&self, map: HashMap<AiServiceGroup, UpstreamTarget>) {
+        let count = map.len();
+        *self
+            .state
+            .service_upstreams
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = map;
+        self.state
+            .consecutive_upstream_failures
+            .store(0, Ordering::Release);
+        self.state.log(
+            LogLevel::Info,
+            format!("Updated per-service route overrides (active={count})"),
+        );
+    }
+
+    /// Clears all per-service route overrides so every AI host uses the main upstream target.
+    pub fn clear_service_upstreams(&self) {
+        let mut guard = self
+            .state
+            .service_upstreams
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if !guard.is_empty() {
+            guard.clear();
+            self.state
+                .log(LogLevel::Info, "Cleared per-service route overrides");
+        }
     }
 
     pub fn swap_dpi(&self, dpi: DpiStrategy) {
@@ -705,15 +805,13 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
             let paused = state.is_paused();
             let upstream_kind = state.upstream_kind_label();
             let upstream_ok = !tripped && !paused && !state.is_direct_upstream();
+            let full_rem_ms = state.full_proxy_remaining_ms();
+            let full_active = full_rem_ms > 0;
+            let full_rem_sec = full_rem_ms.div_ceil(1000);
             let body = format!(
-                "{{\"bridge_id\":\"agentaiproxy\",\"full_proxy\":{},\"proxy_all_foreign\":{},\"kill_switch\":{},\"paused\":{},\"tripped\":{},\"upstream_kind\":\"{}\",\"upstream_ok\":{}}}",
-                state.full_proxy_mode(),
+                "{{\"bridge_id\":\"agentaiproxy\",\"full_proxy\":{full_active},\"full_proxy_remaining_sec\":{full_rem_sec},\"proxy_all_foreign\":{},\"kill_switch\":{},\"paused\":{paused},\"tripped\":{tripped},\"upstream_kind\":\"{upstream_kind}\",\"upstream_ok\":{upstream_ok}}}",
                 state.proxy_all_foreign_enabled(),
                 state.kill_switch_enabled(),
-                paused,
-                tripped,
-                upstream_kind,
-                upstream_ok
             );
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
@@ -729,11 +827,14 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
                 send_http_error(&mut client, 403, "Forbidden").await;
                 return Ok(());
             }
-            let Some(enabled) = parse_extension_full_query(target) else {
+            let Some(requested_enabled) = parse_extension_full_query(target) else {
                 send_http_error(&mut client, 400, "Bad Request").await;
                 return Ok(());
             };
-            let changed = state.set_full_proxy_mode(enabled);
+            // Never allow a background browser extension to activate full-browser proxy mode
+            // while the bridge is paused (e.g. after autostart-without-bypass or Recover Internet).
+            let effective_enabled = requested_enabled && !state.is_paused();
+            let changed = state.set_full_proxy_mode(effective_enabled);
             if changed {
                 let caller = header_lines
                     .iter()
@@ -753,9 +854,9 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
                     .unwrap_or("-");
                 state.log(
                     LogLevel::Info,
-                    if enabled {
+                    if effective_enabled {
                         format!(
-                            "Browser extension enabled temporary full-browser proxy mode (origin={origin}, ua={caller})"
+                            "Browser extension enabled temporary full-browser proxy mode (15 min TTL, origin={origin}, ua={caller})"
                         )
                     } else {
                         format!(
@@ -764,7 +865,11 @@ async fn handle_http_client(mut client: TcpStream, state: &BridgeState) -> Resul
                     },
                 );
             }
-            let body = format!("{{\"ok\":true,\"full_proxy\":{enabled}}}");
+            let full_rem_sec = state.full_proxy_remaining_ms().div_ceil(1000);
+            let body = format!(
+                "{{\"ok\":true,\"full_proxy\":{effective_enabled},\"full_proxy_remaining_sec\":{full_rem_sec},\"paused\":{}}}",
+                state.is_paused()
+            );
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -1139,7 +1244,7 @@ async fn dial_for_action(
             .await
         }
         RouteAction::Proxy => {
-            let mut upstream = state.current_upstream();
+            let mut upstream = state.upstream_for_host(dest_host);
             let dpi = state.current_dpi();
             if let UpstreamTarget::SmartDnsDirect { resolved_ips } = &upstream
                 && resolved_ips.is_empty()
@@ -1149,8 +1254,39 @@ async fn dial_for_action(
             }
             let res =
                 dial_upstream(&upstream, dest_host, dest_port, &dpi, UPSTREAM_DIAL_TIMEOUT).await;
-            if res.is_err() && !state.is_probing() {
-                state.trip_kill_switch_if_enabled();
+            match &res {
+                Ok(_) => {
+                    state
+                        .consecutive_upstream_failures
+                        .store(0, Ordering::Release);
+                }
+                Err(err) if !state.is_probing() => {
+                    match err {
+                        // Target-level rejection / invalid target: upstream proxy itself is healthy.
+                        NetError::DestinationUnreachable(_) | NetError::InvalidTarget(_) => {}
+                        // Direct upstream transport/TLS/DNS/auth failure: trip Kill Switch immediately.
+                        NetError::Io(_)
+                        | NetError::TlsError(_)
+                        | NetError::DnsFailed(_)
+                        | NetError::Xray(_)
+                        | NetError::ProxyRejected { status: 407, .. } => {
+                            state.trip_kill_switch_if_enabled();
+                        }
+                        // Ambiguous errors (single-host timeout, SOCKS 0x01, proxy 502/504):
+                        // require consecutive failures without any successful dial so one broken
+                        // destination host does not trip global Kill Switch.
+                        _ => {
+                            let count = state
+                                .consecutive_upstream_failures
+                                .fetch_add(1, Ordering::AcqRel)
+                                + 1;
+                            if count >= KILL_SWITCH_AMBIGUOUS_FAILURE_THRESHOLD {
+                                state.trip_kill_switch_if_enabled();
+                            }
+                        }
+                    }
+                }
+                Err(_) => {}
             }
             res
         }

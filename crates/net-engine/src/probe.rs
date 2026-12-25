@@ -560,7 +560,7 @@ pub async fn verify_service_via_proxy(
     timeout: Duration,
 ) -> ServiceProbeResult {
     let specs = endpoint_specs_for_service(service);
-    verify_service_endpoints_via_proxy(
+    let mut verdict = verify_service_endpoints_via_proxy(
         bridge_port,
         &specs,
         CLOUDFLARE_TRACE_URL,
@@ -569,7 +569,59 @@ pub async fn verify_service_via_proxy(
         timeout,
         None,
     )
-    .await
+    .await;
+    if service == AiService::Codex {
+        apply_codex_chatgpt_fallback(&mut verdict, blocked_countries);
+    }
+    verdict
+}
+
+/// Aligns Codex Desktop reachability across auto-route, profile activation, and live model checks:
+/// if `api.openai.com` fails with a transport timeout/tunnel error (no HTTP status, no geo-block)
+/// while `chatgpt.com` responds cleanly and the exit country is allowed, mark Codex reachable.
+pub fn apply_codex_chatgpt_fallback(
+    verdict: &mut ServiceProbeResult,
+    blocked_countries: &[String],
+) {
+    if verdict.ok {
+        return;
+    }
+    let country_blocked = verdict.exit_country.as_deref().is_some_and(|c| {
+        blocked_countries
+            .iter()
+            .any(|b| b.trim().eq_ignore_ascii_case(c))
+    });
+    if country_blocked
+        || (verdict.exit_country.is_none() && !blocked_countries.is_empty())
+        || verdict
+            .details
+            .iter()
+            .any(|d| d.failure_kind == Some(ProbeFailureKind::GeoBlocked))
+    {
+        return;
+    }
+    let api_transport_fail = verdict.details.iter().any(|d| {
+        !d.ok
+            && d.required
+            && d.host.eq_ignore_ascii_case("api.openai.com")
+            && d.status.is_none()
+            && matches!(
+                d.failure_kind,
+                Some(ProbeFailureKind::Timeout | ProbeFailureKind::ProxyTunnel)
+            )
+    });
+    if !api_transport_fail {
+        return;
+    }
+    if let Some(chatgpt) = verdict
+        .details
+        .iter()
+        .find(|d| d.host.eq_ignore_ascii_case("chatgpt.com") && d.ok)
+    {
+        verdict.ok = true;
+        verdict.latency_ms = chatgpt.latency_ms;
+        verdict.failure = None;
+    }
 }
 
 /// Configurable variant of `verify_service_via_proxy` allowing test servers and custom root CAs.

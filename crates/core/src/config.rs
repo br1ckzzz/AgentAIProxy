@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
@@ -7,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::routing::{DomainRule, RoutingConfig};
+use crate::routing::{AiServiceGroup, DomainRule, RoutingConfig};
 use crate::{CoreError, Result};
 
 /// Current configuration schema version.
@@ -269,6 +270,19 @@ pub struct AntigravityAccount {
     pub quota: Option<AntigravityQuotaSnapshot>,
 }
 
+/// Maximum number of networks retained in `AppConfig::network_route_memory` (LRU).
+pub const MAX_NETWORK_ROUTE_MEMORY: usize = 12;
+
+/// Remembered last verified route/DNS for a hashed local network fingerprint (no raw SSID stored).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NetworkRouteMemoryEntry {
+    pub network_id: String,
+    pub last_profile_id: Option<String>,
+    pub last_dns_id: Option<String>,
+    pub verified_at_unix: u64,
+}
+
 /// Root persisted application configuration (`config.v1.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -309,6 +323,12 @@ pub struct AppConfig {
     pub subscriptions: Vec<ProfileSubscription>,
     pub antigravity_accounts: Vec<AntigravityAccount>,
     pub active_antigravity_account_id: Option<String>,
+    /// Per-provider independent profile overrides routed through the single local bridge port.
+    #[serde(default)]
+    pub service_route_overrides: BTreeMap<AiServiceGroup, String>,
+    /// LRU memory of last working profile/DNS keyed by SHA-256 network fingerprint.
+    #[serde(default)]
+    pub network_route_memory: Vec<NetworkRouteMemoryEntry>,
 }
 
 impl Default for AppConfig {
@@ -342,11 +362,47 @@ impl Default for AppConfig {
             subscriptions: Vec::new(),
             antigravity_accounts: Vec::new(),
             active_antigravity_account_id: None,
+            service_route_overrides: BTreeMap::new(),
+            network_route_memory: Vec::new(),
         }
     }
 }
 
 impl AppConfig {
+    /// Updates or inserts a network route memory entry (LRU, capped at `MAX_NETWORK_ROUTE_MEMORY`).
+    pub fn remember_network_route(
+        &mut self,
+        network_id: &str,
+        profile_id: Option<String>,
+        dns_id: Option<String>,
+        verified_at_unix: u64,
+    ) {
+        let net_id = network_id.trim();
+        if net_id.is_empty() {
+            return;
+        }
+        self.network_route_memory
+            .retain(|entry| entry.network_id != net_id);
+        self.network_route_memory.insert(
+            0,
+            NetworkRouteMemoryEntry {
+                network_id: net_id.to_string(),
+                last_profile_id: profile_id,
+                last_dns_id: dns_id,
+                verified_at_unix,
+            },
+        );
+        self.network_route_memory.truncate(MAX_NETWORK_ROUTE_MEMORY);
+    }
+
+    /// Looks up a previously verified route entry for `network_id`.
+    pub fn recall_network_route(&self, network_id: &str) -> Option<&NetworkRouteMemoryEntry> {
+        let net_id = network_id.trim();
+        self.network_route_memory
+            .iter()
+            .find(|entry| entry.network_id == net_id)
+    }
+
     /// Reconciles cross-field invariants after loading persisted JSON.
     pub fn sanitize(&mut self) {
         if self.route_pinned {
@@ -463,7 +519,18 @@ impl ConfigStore {
 }
 
 /// Writes `bytes` to `target` atomically via a unique temp file in the same directory.
-pub(crate) fn write_atomic_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
+pub fn write_atomic_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_bytes_with_mode(target, bytes, None)
+}
+
+/// Writes `bytes` to `target` atomically, applying `unix_mode` on Unix **before** renaming
+/// the temp file into place so secrets (`0o600`) or executables (`0o755`) are never exposed
+/// with default permissions even transiently.
+pub fn write_atomic_bytes_with_mode(
+    target: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> Result<()> {
     let parent = target.parent().ok_or_else(|| {
         CoreError::InvalidInput(format!(
             "Path has no parent directory: {}",
@@ -481,10 +548,21 @@ pub(crate) fn write_atomic_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
     let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
 
     {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = unix_mode;
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
     }

@@ -34,6 +34,7 @@ use crate::pid::{bind_ipv4_socket_to_physical_nic, resolve_tcp_v4_owner_exe};
 pub const TUN_MTU: usize = 1420;
 const TUN_GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 const TCP_RING_CAPACITY: usize = 256 * 1024;
+const DIRECT_BYPASS_RING_CAPACITY: usize = 64 * 1024;
 const CHANNEL_CAPACITY: usize = 128;
 const RELAY_CHUNK_BYTES: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -778,6 +779,14 @@ impl TunStack {
         self.device.tx_queue.drain(..).collect()
     }
 
+    /// Suggested wait duration (ms) until the next `smoltcp` timer/retransmit event.
+    pub fn poll_delay_ms(&mut self) -> Option<u32> {
+        let now = self.smol_now();
+        self.iface
+            .poll_delay(now, &self.sockets)
+            .map(|d| u32::try_from(d.total_millis()).unwrap_or(u32::MAX))
+    }
+
     fn smol_now(&self) -> SmolInstant {
         let ms = i64::try_from(self.start_instant.elapsed().as_millis()).unwrap_or(i64::MAX);
         SmolInstant::from_millis(ms)
@@ -789,8 +798,12 @@ impl TunStack {
         action: FlowAction,
         rt: &tokio::runtime::Handle,
     ) -> bool {
-        let rx_buf = TcpSocketBuffer::new(vec![0u8; TCP_RING_CAPACITY]);
-        let tx_buf = TcpSocketBuffer::new(vec![0u8; TCP_RING_CAPACITY]);
+        let ring_cap = match action {
+            FlowAction::DirectBypass { .. } => DIRECT_BYPASS_RING_CAPACITY,
+            FlowAction::ProxyConnect { .. } => TCP_RING_CAPACITY,
+        };
+        let rx_buf = TcpSocketBuffer::new(vec![0u8; ring_cap]);
+        let tx_buf = TcpSocketBuffer::new(vec![0u8; ring_cap]);
         let mut sock = TcpSocket::new(rx_buf, tx_buf);
         sock.set_timeout(Some(SmolDuration::from_secs(TCP_PEER_TIMEOUT_SECS)));
         let endpoint = IpListenEndpoint {

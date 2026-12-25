@@ -121,6 +121,7 @@ else {
 Write-Host "[3/5] Verifying required release artifacts and provisioning verified sidecars..."
 $RequiredBinaries = @(
     "AgentAIProxy.exe",
+    "AgentAIProxy-Recovery.exe",
     "agent-ai-shim.exe",
     "agent-ai-elevated-helper.exe"
 )

@@ -35,7 +35,38 @@ pub fn pipe_name(gui_pid: u32) -> String {
 
 #[cfg(not(windows))]
 pub fn pipe_name(gui_pid: u32) -> String {
-    format!("/tmp/agent-ai-proxy-elevated-{gui_pid}.sock")
+    #[cfg(unix)]
+    {
+        #[allow(unsafe_code)]
+        // SAFETY: `geteuid()` is always safe and infallible on Unix.
+        let uid = unsafe { libc::geteuid() };
+        pipe_name_for_caller(gui_pid, uid)
+    }
+    #[cfg(not(unix))]
+    {
+        format!("/tmp/agent-ai-proxy-elevated-{gui_pid}.sock")
+    }
+}
+
+/// Resolves the deterministic Unix socket path for `gui_pid` and `caller_uid`, preferring the
+/// private per-user runtime directory `/run/user/<uid>` (mode 0700) when available.
+#[cfg(not(windows))]
+pub fn pipe_name_for_caller(gui_pid: u32, caller_uid: u32) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let runtime_dir = PathBuf::from(format!("/run/user/{caller_uid}"));
+        if let Ok(meta) = std::fs::symlink_metadata(&runtime_dir)
+            && meta.is_dir()
+            && meta.uid() == caller_uid
+        {
+            return runtime_dir
+                .join(format!("agent-ai-proxy-elevated-{gui_pid}.sock"))
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    format!("/tmp/agent-ai-proxy-elevated-{caller_uid}-{gui_pid}.sock")
 }
 
 /// JSON-line RPC request sent from the unprivileged GUI/CLI to the resident elevated helper.
@@ -374,6 +405,7 @@ where
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code)]
 pub async fn serve_unix_socket_loop<F, Fut>(
     socket_path: String,
     caller_uid: u32,
@@ -385,12 +417,27 @@ where
     F: Fn(HelperRequest) -> Fut + Send + Sync + Clone + 'static,
     Fut: Future<Output = HelperResponse> + Send,
 {
+    if let Ok(meta) = std::fs::symlink_metadata(&socket_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(HelperError::Ipc(format!(
+            "refusing to replace symlink at Unix socket path `{socket_path}`"
+        )));
+    }
     let _ = std::fs::remove_file(&socket_path);
     let listener = UnixListener::bind(&socket_path)?;
     {
+        use std::ffi::CString;
         use std::os::unix::fs::PermissionsExt;
-        // Socket is readable/writable by owner; peer_cred() strictly verifies caller_uid or root.
-        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666));
+        // Restrict socket to owner only (`0o600`) and assign ownership to `caller_uid` so
+        // only `caller_uid` and `root` can connect (plus `peer_cred()` verification below).
+        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        if let Ok(c_path) = CString::new(socket_path.as_bytes()) {
+            // SAFETY: `c_path` is a valid NUL-terminated path; `u32::MAX` leaves GID unchanged.
+            unsafe {
+                let _ = libc::chown(c_path.as_ptr(), caller_uid, libc::gid_t::MAX);
+            }
+        }
     }
 
     loop {

@@ -58,6 +58,15 @@ test('All browser-extension JS files have valid syntax', () => {
   }
 });
 
+test('Temporary full-browser mode enforces 15-minute TTL and resets on browser startup', () => {
+  const bg = fs.readFileSync(path.join(extDir, 'background.js'), 'utf8');
+  assert.ok(bg.includes('FULL_PROXY_TTL_MS = 15 * 60 * 1000'));
+  assert.ok(bg.includes('fullProxyExpiresAt'));
+  assert.ok(bg.includes('chrome.runtime.onStartup.addListener'));
+  assert.ok(bg.includes('bridgeMode.paused && wantFull'));
+  assert.ok(bg.includes('/proxy.pac?probe=1&fallback=1'));
+});
+
 test('Flow: patches cPZSdc flag and recalculates chunk prefix', () => {
   const raw = buildFlowBatch(makeFlowPayload(false, 30), { unit: 'bytes', delta: 1 });
   const result = hook.patch(raw);

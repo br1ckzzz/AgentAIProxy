@@ -55,6 +55,16 @@ impl AppCoordinator {
         }
     }
 
+    pub fn set_check_prereleases(&self, enabled: bool) -> Result<bool> {
+        let updated = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.check_prereleases = enabled;
+            cfg.clone()
+        };
+        self.persist_config(&updated)?;
+        Ok(enabled)
+    }
+
     pub fn save_github_pat(&self, pat: Option<String>) -> Result<bool> {
         let cleaned = pat
             .as_deref()
@@ -466,6 +476,8 @@ impl AppCoordinator {
                 let mut client_guard = self.elevated_client.lock().await;
                 *client_guard = None;
             }
+            self.bridge.clear_service_upstreams();
+            self.stop_secondary_xrays().await;
             let updated = {
                 let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
                 cfg.wintun_enabled = false;

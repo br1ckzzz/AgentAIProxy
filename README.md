@@ -103,6 +103,7 @@ Google позволяет официально проверить и запро�
 | `crates/wintun-engine` | Опциональный Split-Tunnel драйвер Wintun (`198.18.0.0/15`, без захвата `0.0.0.0/0`) с фильтрацией процессов и исключениями по умолчанию. |
 | `crates/elevated-helper` | Изолированный elevated-помощник (`agent-ai-elevated-helper.exe`) по аутентифицированному Named Pipe для Split-TUN и NRPT. |
 | `crates/shim` | Легковесный лаунчер (`agent-ai-shim.exe`) для изолированного запуска IDE/CLI и атомарного применения обновлений (`--apply-update`). |
+| `crates/recovery` | Автономная мини-утилита аварийного восстановления (`AgentAIProxy-Recovery.exe` / `AgentAIProxy-Recovery`) без WebView/Tauri для безопасного отката сети и чистого удаления (`--full-uninstall`). |
 | `crates/app-manager` | Сканер приложений, обратимая настройка с SHA-256 бэкапами, автозапуск, экспорт PAC и расширения, диагностика, офлайн-восстановление и клиент GitHub Releases. |
 | `crates/desktop` | Tauri v2 бэкенд (`AgentAIProxy.exe`), системный трей, фоновый проверщик обновлений, перехватчик завершения ОС (`RunOnce`) и `--recover`. |
 
@@ -170,9 +171,9 @@ powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1
 
 ---
 
-## Офлайн-восстановление (`--recover`)
+## Офлайн-восстановление (`AgentAIProxy-Recovery` и `--recover`)
 
-Если нужно быстро вернуть сетевые настройки и конфиги приложений без запуска интерфейса (либо используйте `Восстановить интернет.cmd` из архива):
+Если нужно быстро вернуть сетевые настройки и конфиги приложений без запуска интерфейса (в том числе при сбое WebView или перед удалением программы), запустите автономную мини-утилиту **`AgentAIProxy-Recovery.exe`** (в Linux — **`./AgentAIProxy-Recovery`** или `./restore-internet.sh`, флаг `--full-uninstall` дополнительно убирает автозапуск), либо используйте `Восстановить интернет.cmd` / `--recover`:
 
 ```powershell
 # Посмотреть план восстановления без изменений

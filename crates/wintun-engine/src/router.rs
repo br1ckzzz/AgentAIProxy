@@ -343,7 +343,11 @@ fn run_router_loop(
         }
 
         if processed == 0 && sent_count == 0 {
-            let _ = session.wait_read_event(5);
+            let wait_ms = stack
+                .poll_delay_ms()
+                .map(|ms| ms.clamp(1, 20))
+                .unwrap_or(20);
+            let _ = session.wait_read_event(wait_ms);
         }
     }
 }

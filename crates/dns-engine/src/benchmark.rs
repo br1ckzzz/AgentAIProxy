@@ -94,6 +94,8 @@ async fn probe_single_server(
     let mut bogus_detected = false;
     let mut last_error: Option<String> = None;
 
+    let mut tls_failed = false;
+
     for &domain in BENCH_PROBE_DOMAINS {
         let query = match build_query(domain, RecordType::A) {
             Ok(q) => q,
@@ -105,7 +107,21 @@ async fn probe_single_server(
 
         match exchange_dns_with_metrics(server, &query, dpi, PROBE_TIMEOUT).await {
             Ok(res) => match parse_response_details(&res.wire_response) {
-                Ok((rcode, ips, _)) if rcode == ResponseCode::NoError && !ips.is_empty() => {
+                Ok((ResponseCode::NoError, mut ips, _)) => {
+                    // If A returned NOERROR with zero records, try AAAA once before rejecting empty response.
+                    if ips.is_empty()
+                        && let Ok(q6) = build_query(domain, RecordType::AAAA)
+                        && let Ok(res6) =
+                            exchange_dns_with_metrics(server, &q6, dpi, PROBE_TIMEOUT).await
+                        && let Ok((rc6, ips6, _)) = parse_response_details(&res6.wire_response)
+                        && rc6 == ResponseCode::NoError
+                    {
+                        ips = ips6;
+                    }
+                    if ips.is_empty() {
+                        last_error = Some(format!("Пустой ответ DNS для {domain}"));
+                        continue;
+                    }
                     let rtt = u32::try_from(res.rtt.as_millis()).unwrap_or(u32::MAX);
                     rtts_ms.push(rtt);
                     if let Some(hs) = res.handshake_time {
@@ -128,13 +144,16 @@ async fn probe_single_server(
                     }
                 }
                 Ok((rcode, _, _)) => {
-                    last_error = Some(format!("DNS error response {rcode:?} for {domain}"));
+                    last_error = Some(format!("Ответ {rcode:?} для {domain}"));
                 }
                 Err(err) => {
                     last_error = Some(err.to_string());
                 }
             },
             Err(err) => {
+                if matches!(err, crate::DnsError::Tls(_)) {
+                    tls_failed = true;
+                }
                 last_error = Some(err.to_string());
             }
         }
@@ -170,27 +189,36 @@ async fn probe_single_server(
 
     let resolved_sample: Vec<String> = sample_ips.iter().map(ToString::to_string).collect();
     let detail = match verdict {
-        DnsVerdict::Dead => last_error.unwrap_or_else(|| "All probes timed out or failed".into()),
+        DnsVerdict::Dead => {
+            if tls_failed {
+                format!(
+                    "Ошибка TLS: {}",
+                    last_error.unwrap_or_else(|| "сбой проверки сертификата".into())
+                )
+            } else {
+                format!(
+                    "Нет ответа / сбой: {}",
+                    last_error.unwrap_or_else(|| "таймаут".into())
+                )
+            }
+        }
         DnsVerdict::Bogus => {
-            format!(
-                "Sinkhole/private IP returned: {}",
-                resolved_sample.join(", ")
-            )
+            format!("Подмена IP / заглушка: {}", resolved_sample.join(", "))
         }
         DnsVerdict::Flaky => {
             if api_ok == Some(false) {
-                "DNS answered but TLS API reachability check failed".to_string()
+                "DNS отвечает, но TLS-проверка ИИ-API не прошла".to_string()
             } else {
                 format!(
-                    "Partial availability ({}/{}): {}",
+                    "Частичный ответ ({}/{}): {}",
                     rtts_ms.len(),
                     BENCH_PROBE_DOMAINS.len(),
                     last_error.unwrap_or_default()
                 )
             }
         }
-        DnsVerdict::Slow => format!("Median RTT {} ms", rtt_median_ms.unwrap_or(0)),
-        DnsVerdict::Good => format!("OK ({} ms)", rtt_median_ms.unwrap_or(0)),
+        DnsVerdict::Slow => format!("Медленно ({} мс)", rtt_median_ms.unwrap_or(0)),
+        DnsVerdict::Good => format!("Проверен ({} мс)", rtt_median_ms.unwrap_or(0)),
     };
 
     DnsBenchRow {

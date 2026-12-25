@@ -261,6 +261,7 @@ async function renderState(overrideState, feedbackMessage, feedbackKind) {
     (await chrome.storage.local.get({
       enabled: true,
       fullProxyMode: false,
+      fullProxyExpiresAt: null,
       status: "unknown",
       bridgePort: 18080,
       bridgeReachable: null,
@@ -368,9 +369,17 @@ async function renderState(overrideState, feedbackMessage, feedbackKind) {
       fullModeBox.classList.toggle("is-active", fullActive);
     }
     if (fullModeSub) {
-      fullModeSub.textContent = fullActive
-        ? "Включён · сайты .ru и localhost напрямую"
-        : "Для смены Google-аккаунта (.ru напрямую)";
+      if (fullActive) {
+        const remMin =
+          typeof state.fullProxyExpiresAt === "number"
+            ? Math.max(1, Math.ceil((state.fullProxyExpiresAt - Date.now()) / 60000))
+            : null;
+        fullModeSub.textContent = remMin
+          ? `Включён · автосброс через ${remMin} мин · .ru напрямую`
+          : "Включён · сайты .ru и localhost напрямую";
+      } else {
+        fullModeSub.textContent = "Для смены Google-аккаунта (автосброс 15 мин)";
+      }
     }
   }
 

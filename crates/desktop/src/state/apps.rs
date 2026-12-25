@@ -207,9 +207,7 @@ impl AppCoordinator {
             .join(&id)
             .join("manifest.json")
             .is_file();
-        let is_builtin_collision = scan_installed_apps(&[])
-            .into_iter()
-            .any(|a| a.id.eq_ignore_ascii_case(&id));
+        let is_builtin_collision = agent_ai_proxy_app_manager::scanner::is_builtin_app_id(&id);
         if is_builtin_collision {
             return Err(DesktopError::InvalidInput(format!(
                 "идентификатор `{id}` занят встроенным приложением"
@@ -437,6 +435,7 @@ impl AppCoordinator {
         self.dns_router.clear_cache();
         self.persist_config(&updated)?;
         self.sync_elevated_runtime_if_active().await;
+        let _ = self.export_browser_extension_cmd(None);
         self.logger.push(
             LogLevel::Info,
             "Routing",

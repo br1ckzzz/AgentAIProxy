@@ -482,9 +482,27 @@ export function DnsPage({
                     </td>
                     <td>
                       {row ? (
-                        <span className={verdictPillClass(row.verdict)} title={row.detail}>
-                          {formatDnsVerdict(row.verdict)}
-                        </span>
+                        <div>
+                          <span className={verdictPillClass(row.verdict)} title={row.detail}>
+                            {formatDnsVerdict(row.verdict)}
+                          </span>
+                          {row.detail && (
+                            <div
+                              style={{
+                                fontSize: 11,
+                                color: "var(--muted)",
+                                marginTop: 3,
+                                maxWidth: 210,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                              title={row.detail}
+                            >
+                              {row.detail}
+                            </div>
+                          )}
+                        </div>
                       ) : (
                         <span className="pill">Не проверен</span>
                       )}
@@ -511,18 +529,36 @@ export function DnsPage({
                         {!isActive && (
                           <button
                             type="button"
-                            className="btn btn-sm"
+                            className={`btn btn-sm${
+                              row && !row.bogus && (row.verdict === "good" || row.verdict === "slow")
+                                ? " btn-primary"
+                                : ""
+                            }`}
+                            disabled={
+                              busyKey !== null ||
+                              (row !== undefined && (row.bogus || row.verdict === "dead"))
+                            }
+                            title={
+                              row?.bogus
+                                ? "Сервер возвращает подменный/заглушечный IP"
+                                : row?.verdict === "dead"
+                                  ? "Сервер не отвечает"
+                                  : `Применить ${srv.name} как активный DNS`
+                            }
                             onClick={async () => {
+                              setBusyKey(`apply_${srv.id}`);
                               try {
                                 await selectActiveDns(srv.id);
                                 await onRefreshState();
-                                onNotify("success", `Выбран DNS: ${srv.name}`);
+                                onNotify("success", `Применён DNS: ${srv.name}`);
                               } catch (err) {
                                 onNotify("error", String(err));
+                              } finally {
+                                setBusyKey(null);
                               }
                             }}
                           >
-                            Выбрать
+                            Применить
                           </button>
                         )}
                         {!srv.built_in && (

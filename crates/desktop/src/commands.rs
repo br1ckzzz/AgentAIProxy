@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,8 +9,8 @@ use agent_ai_proxy_app_manager::recovery::RecoveryReport;
 use agent_ai_proxy_app_manager::updater::UpdateStatus;
 use agent_ai_proxy_app_manager::{AppEntry, RollbackReport, SetupReport, VerifyReport};
 use agent_ai_proxy_core::{
-    AiService, AntigravityAccount, AutostartBypassMode, DnsServerConfig, DpiStrategy, LogEntry,
-    RoutingConfig, SidecarKind, ThemeMode, UiMode, redact_secrets,
+    AiService, AiServiceGroup, AntigravityAccount, AutostartBypassMode, DnsServerConfig,
+    DpiStrategy, LogEntry, RoutingConfig, SidecarKind, ThemeMode, UiMode, redact_secrets,
 };
 use agent_ai_proxy_dns_engine::DnsBenchRow;
 use agent_ai_proxy_net_engine::TrafficEvent;
@@ -117,6 +118,14 @@ pub async fn set_autostart_settings(
     state
         .set_autostart_settings(enabled, bypass_mode, minimized)
         .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn set_check_prereleases(
+    state: State<'_, Arc<AppCoordinator>>,
+    enabled: bool,
+) -> CmdResult<bool> {
+    state.set_check_prereleases(enabled).map_err(map_err)
 }
 
 #[tauri::command]
@@ -507,6 +516,18 @@ pub async fn set_route_pinned(
     pinned: bool,
 ) -> CmdResult<RouteStateSnapshot> {
     state.set_route_pinned(pinned).await.map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn set_service_route_override(
+    state: State<'_, Arc<AppCoordinator>>,
+    group: AiServiceGroup,
+    profile_id: Option<String>,
+) -> CmdResult<BTreeMap<AiServiceGroup, String>> {
+    state
+        .set_service_route_override(group, profile_id)
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]

@@ -4,7 +4,9 @@ mod imp {
 
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
     use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::System::Threading::{CreateMutexW, OpenMutexW};
+
+    const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
 
     use crate::{DesktopError, Result};
 
@@ -25,6 +27,28 @@ mod imp {
     unsafe impl Sync for SingleInstanceGuard {}
 
     impl SingleInstanceGuard {
+        /// Non-destructively checks whether another GUI instance already holds the single-instance
+        /// mutex without creating or claiming ownership of it (safe for `--recover-proxy-on-boot`
+        /// racing with `--autostart`).
+        #[allow(unsafe_code)]
+        pub fn is_another_instance_running() -> bool {
+            let wide: Vec<u16> = SINGLE_INSTANCE_MUTEX_NAME
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: `wide` is a valid null-terminated UTF-16 string.
+            let handle = unsafe { OpenMutexW(SYNCHRONIZE_ACCESS, 0, wide.as_ptr()) };
+            if handle.is_null() {
+                false
+            } else {
+                // SAFETY: `handle` is a valid handle returned by `OpenMutexW`.
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                true
+            }
+        }
+
         /// Attempts to acquire the default `Local\AgentAIProxy.SingleInstance` mutex.
         ///
         /// Returns `Ok(Some(guard))` if this process is the primary instance, or `Ok(None)` if
@@ -144,6 +168,10 @@ mod imp {
     }
 
     impl SingleInstanceGuard {
+        pub fn is_another_instance_running() -> bool {
+            matches!(Self::acquire(), Ok(None))
+        }
+
         pub fn acquire() -> Result<Option<Self>> {
             Self::acquire_named(SINGLE_INSTANCE_MUTEX_NAME)
         }

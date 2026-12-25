@@ -40,9 +40,10 @@ rm -rf "$STAGE_ROOT"
 mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/icons" "$STAGE_DIR/browser-extension" "$DIST_DIR"
 
 cp target/release/AgentAIProxy "$STAGE_DIR/AgentAIProxy"
+cp target/release/AgentAIProxy-Recovery "$STAGE_DIR/AgentAIProxy-Recovery"
 cp target/release/agent-ai-elevated-helper "$STAGE_DIR/agent-ai-elevated-helper"
 cp target/release/agent-ai-shim "$STAGE_DIR/agent-ai-shim"
-chmod 755 "$STAGE_DIR/AgentAIProxy" "$STAGE_DIR/agent-ai-elevated-helper" "$STAGE_DIR/agent-ai-shim"
+chmod 755 "$STAGE_DIR/AgentAIProxy" "$STAGE_DIR/AgentAIProxy-Recovery" "$STAGE_DIR/agent-ai-elevated-helper" "$STAGE_DIR/agent-ai-shim"
 
 cp crates/desktop/icons/icon.png "$STAGE_DIR/icons/icon.png"
 cp -r browser-extension/* "$STAGE_DIR/browser-extension/"

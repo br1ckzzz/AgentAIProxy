@@ -1279,23 +1279,18 @@ pub(crate) fn remove_owned_linux_split_dns_sync(flush_cache: bool) -> bool {
             }
             LinuxDnsMode::ResolvedLink => {
                 if let Some(iface) = st.iface.as_deref() {
-                    if st.prev_dns.is_empty() && st.prev_domains.is_empty() {
-                        run_sync(&["revert", iface]);
-                    } else {
-                        if !st.prev_dns.is_empty() {
-                            let mut args: Vec<&str> = vec!["dns", iface];
-                            args.extend(st.prev_dns.iter().map(String::as_str));
-                            run_sync(&args);
-                        } else {
-                            run_sync(&["dns", iface, ""]);
-                        }
-                        if !st.prev_domains.is_empty() {
-                            let mut args: Vec<&str> = vec!["domain", iface];
-                            args.extend(st.prev_domains.iter().map(String::as_str));
-                            run_sync(&args);
-                        } else {
-                            run_sync(&["domain", iface, ""]);
-                        }
+                    // Always revert first so `systemd-resolved` cleanly clears any empty DNS/domain
+                    // lists without passing invalid `""` arguments to `resolvectl`.
+                    run_sync(&["revert", iface]);
+                    if !st.prev_dns.is_empty() {
+                        let mut args: Vec<&str> = vec!["dns", iface];
+                        args.extend(st.prev_dns.iter().map(String::as_str));
+                        run_sync(&args);
+                    }
+                    if !st.prev_domains.is_empty() {
+                        let mut args: Vec<&str> = vec!["domain", iface];
+                        args.extend(st.prev_domains.iter().map(String::as_str));
+                        run_sync(&args);
                     }
                 }
             }

@@ -406,7 +406,10 @@ pub fn derive_release_asset_name(
         .and_then(|u| u.rsplit('/').next())
         .filter(|s| {
             let lower = s.to_ascii_lowercase();
-            (lower.ends_with(".zip") || lower.ends_with(".msi") || lower.ends_with(".exe"))
+            (lower.ends_with(".zip")
+                || lower.ends_with(".tar.gz")
+                || lower.ends_with(".msi")
+                || lower.ends_with(".exe"))
                 && !s.contains("..")
         })
     {
@@ -417,9 +420,16 @@ pub fn derive_release_asset_name(
             .strip_prefix('v')
             .or_else(|| ver.strip_prefix('V'))
             .unwrap_or(ver);
-        return format!("AgentAIProxy-v{stripped}-windows-x64.zip");
+        if cfg!(windows) {
+            return format!("AgentAIProxy-v{stripped}-windows-x64.zip");
+        }
+        return format!("AgentAIProxy-v{stripped}-linux-x64.tar.gz");
     }
-    "AgentAIProxy-windows-x64.zip".to_string()
+    if cfg!(windows) {
+        "AgentAIProxy-windows-x64.zip".to_string()
+    } else {
+        "AgentAIProxy-linux-x64.tar.gz".to_string()
+    }
 }
 
 pub(super) fn extract_sidecar_binary_from_zip(
@@ -556,8 +566,24 @@ pub(super) fn extract_sidecar_binary_from_zip(
     )))
 }
 
-pub(super) fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<()> {
-    let file = std::fs::File::open(zip_path)?;
+pub(super) fn extract_zip_safely(archive_path: &Path, dest_dir: &Path) -> Result<()> {
+    let is_tar_gz = archive_path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(".tar.gz")
+        || {
+            let mut magic = [0u8; 2];
+            std::fs::File::open(archive_path)
+                .and_then(|mut f| f.read_exact(&mut magic))
+                .is_ok()
+                && magic == [0x1f, 0x8b]
+        };
+
+    if is_tar_gz {
+        return extract_tar_gz_safely(archive_path, dest_dir);
+    }
+
+    let file = std::fs::File::open(archive_path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| DesktopError::Archive(format!("failed to open update zip: {e}")))?;
 
@@ -616,6 +642,125 @@ pub(super) fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<()>
             out.write_all(&buf[..n])?;
         }
         out.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Some(mode) = entry.unix_mode() {
+                let perms = mode & 0o777;
+                if perms != 0 {
+                    let _ =
+                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(perms));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_tar_gz_safely(tar_gz_path: &Path, dest_dir: &Path) -> Result<()> {
+    let file = std::fs::File::open(tar_gz_path)?;
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|e| DesktopError::Archive(format!("failed to open update tar.gz: {e}")))?;
+
+    std::fs::create_dir_all(dest_dir)?;
+    let mut total_bytes = 0u64;
+    let mut count = 0usize;
+
+    for entry_res in entries {
+        count += 1;
+        if count > MAX_ZIP_ENTRIES {
+            return Err(DesktopError::Archive(format!(
+                "update archive has too many entries (>{MAX_ZIP_ENTRIES})"
+            )));
+        }
+        let mut entry =
+            entry_res.map_err(|e| DesktopError::Archive(format!("tar.gz entry error: {e}")))?;
+        let entry_type = entry.header().entry_type();
+        if !entry_type.is_file() && !entry_type.is_dir() {
+            continue;
+        }
+        let rel_path = entry
+            .path()
+            .map_err(|e| DesktopError::Archive(format!("invalid tar.gz entry path: {e}")))?
+            .into_owned();
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return Err(DesktopError::Archive(
+                "update archive contains unsafe path traversal entry".to_string(),
+            ));
+        }
+
+        let clean_rel: PathBuf = rel_path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        if clean_rel.as_os_str().is_empty() {
+            continue;
+        }
+
+        let target = dest_dir.join(&clean_rel);
+        if entry_type.is_dir() {
+            std::fs::create_dir_all(&target)?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        let header_mode = entry.header().mode().ok();
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&target)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = entry.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(n as u64);
+            if total_bytes > MAX_EXTRACTED_UPDATE_BYTES {
+                return Err(DesktopError::Archive(
+                    "extracted update exceeded maximum size limit".to_string(),
+                ));
+            }
+            out.write_all(&buf[..n])?;
+        }
+        out.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let is_known_bin = matches!(
+                file_name,
+                "agent-ai-proxy"
+                    | "AgentAIProxy"
+                    | "agent-ai-shim"
+                    | "agent-ai-elevated-helper"
+                    | "agent-ai-recovery"
+                    | "xray"
+                    | "wireproxy"
+            ) || file_name.ends_with(".sh");
+            let mode = if is_known_bin {
+                0o755
+            } else if let Some(m) = header_mode {
+                let masked = m & 0o777;
+                if masked != 0 { masked } else { 0o644 }
+            } else {
+                0o644
+            };
+            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode));
+        }
     }
     Ok(())
 }
@@ -683,28 +828,7 @@ pub(super) fn validate_user_path_input(
 }
 
 pub(super) fn write_atomic_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = target.parent().ok_or_else(|| {
-        DesktopError::InvalidInput(format!("target path has no parent: {}", target.display()))
-    })?;
-    std::fs::create_dir_all(parent)?;
-
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file.tmp");
-    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-
-    {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-
-    if let Err(err) = std::fs::rename(&tmp, target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(DesktopError::Io(err));
-    }
+    agent_ai_proxy_core::write_atomic_bytes(target, bytes)?;
     Ok(())
 }
 

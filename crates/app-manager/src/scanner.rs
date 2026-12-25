@@ -142,6 +142,38 @@ impl ScanRoots {
     }
 }
 
+/// Returns `true` if `id` matches one of the built-in application IDs without touching disk.
+pub fn is_builtin_app_id(id: &str) -> bool {
+    const BUILTIN_IDS: &[&str] = &[
+        "google-antigravity",
+        "antigravity",
+        "antigravity-ide",
+        "cursor",
+        "vscode",
+        "windsurf",
+        "claude-desktop",
+        "codex-desktop",
+        "codex-cli",
+        "claude-code",
+        "gemini-cli",
+        "aider",
+        "opencode",
+        "jetbrains-idea",
+        "jetbrains-pycharm",
+        "jetbrains-webstorm",
+        "jetbrains-goland",
+        "jetbrains-rustrover",
+        "jetbrains-rider",
+        "jetbrains-clion",
+        "jetbrains-phpstorm",
+        "jetbrains-datagrip",
+        "jetbrains-rubymine",
+    ];
+    BUILTIN_IDS
+        .iter()
+        .any(|builtin| builtin.eq_ignore_ascii_case(id.trim()))
+}
+
 /// Scans for official AI desktop apps, MSIX packages, CLI tools, JetBrains IDEs,
 /// and merges user-defined `custom_apps`.
 pub fn scan_installed_apps(custom_apps: &[AppEntry]) -> Vec<AppEntry> {

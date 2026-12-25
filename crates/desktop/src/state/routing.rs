@@ -459,15 +459,31 @@ impl AppCoordinator {
             if let Some(mut sup) = prev_xray {
                 let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
             }
+            let net_fp = if self.is_test {
+                None
+            } else {
+                tokio::task::spawn_blocking(super::network_memory::detect_network_fingerprint)
+                    .await
+                    .ok()
+                    .flatten()
+            };
+            let now_unix = unix_millis_u64() / 1000;
             let updated_cfg = {
                 let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
                 if let Some(p) = c.profiles.iter_mut().find(|p| p.id == profile_id) {
                     p.last_latency_ms = Some(probe.latency_ms);
                     p.last_country = probe.exit_country.clone();
                 }
+                if let Some(ref fp) = net_fp {
+                    let dns_id = c.active_dns_id.clone();
+                    c.remember_network_route(fp, Some(profile_id.to_string()), dns_id, now_unix);
+                }
                 c.clone()
             };
             self.persist_config(&updated_cfg)?;
+            let _ = self
+                .apply_service_route_overrides_locked(&updated_cfg)
+                .await;
 
             {
                 let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
@@ -920,9 +936,37 @@ impl AppCoordinator {
                     cfg.kill_switch_enabled,
                 )
             };
+        let current_net_fp = if self.is_test {
+            None
+        } else {
+            tokio::task::spawn_blocking(super::network_memory::detect_network_fingerprint)
+                .await
+                .ok()
+                .flatten()
+        };
+        let preferred_current_id = if !cfg.route_pinned
+            && let Some(ref fp) = current_net_fp
+            && let Some(mem) = cfg.recall_network_route(fp)
+            && let Some(ref mem_pid) = mem.last_profile_id
+            && scoped_profiles
+                .iter()
+                .any(|p| p.id == *mem_pid && p.enabled)
+        {
+            self.logger.push(
+                LogLevel::Info,
+                "AutoRoute",
+                format!(
+                    "Память сети ({fp}): сначала проверяем последний рабочий профиль `{mem_pid}`"
+                ),
+            );
+            Some(mem_pid.clone())
+        } else {
+            cfg.active_profile_id.clone()
+        };
+
         let req = AutoRouteRequest {
             service,
-            current_profile_id: cfg.active_profile_id.clone(),
+            current_profile_id: preferred_current_id,
             profiles: scoped_profiles,
             dpi_strategy: cfg.dpi_strategy.clone(),
             blocked_countries: cfg.blocked_countries.clone(),
@@ -981,6 +1025,7 @@ impl AppCoordinator {
                 tunnel.uri = redact_secrets(&tunnel.uri);
             }
 
+            let now_unix = unix_millis_u64() / 1000;
             let updated_cfg = {
                 let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
                 if let Some(sel_id) = &res.selected_profile_id {
@@ -989,10 +1034,17 @@ impl AppCoordinator {
                         p.last_latency_ms = Some(res.probe.latency_ms);
                         p.last_country = res.probe.exit_country.clone();
                     }
+                    if let Some(ref fp) = current_net_fp {
+                        let dns_id = c.active_dns_id.clone();
+                        c.remember_network_route(fp, Some(sel_id.clone()), dns_id, now_unix);
+                    }
                 }
                 c.clone()
             };
             self.persist_config(&updated_cfg)?;
+            let _ = self
+                .apply_service_route_overrides_locked(&updated_cfg)
+                .await;
 
             {
                 let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
@@ -1489,7 +1541,9 @@ impl AppCoordinator {
             let kill_switch = self.bridge.kill_switch_enabled();
             self.bridge.set_full_proxy_mode(false);
             self.bridge.set_paused(true);
+            self.bridge.clear_service_upstreams();
             self.bridge.disconnect_active_connections();
+            self.stop_secondary_xrays().await;
             self.stop_xray_sidecar().await;
 
             if kill_switch {
@@ -1577,6 +1631,10 @@ impl AppCoordinator {
         if let Some(mut sup) = old_xray {
             let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
         }
+        let resumed_cfg = self.snapshot_config();
+        let _ = self
+            .apply_service_route_overrides_locked(&resumed_cfg)
+            .await;
 
         let verified_ok = if self.is_test {
             let has_prior_latency = self
@@ -1785,10 +1843,13 @@ impl AppCoordinator {
             set.spawn(async move {
                 let mut probe =
                     verify_service_via_proxy(port, svc, &blocked_ref, probe_timeout).await;
-                if should_retry_model_probe(&probe, &blocked_ref) {
+                if should_retry_model_probe(svc, &probe, &blocked_ref) {
                     let retry =
                         verify_service_via_proxy(port, svc, &blocked_ref, probe_timeout).await;
-                    if retry.ok || retry.exit_country.is_some() || !retry.details.is_empty() {
+                    let retry_improved = retry.ok
+                        || (probe.details.is_empty() && !retry.details.is_empty())
+                        || (probe.exit_country.is_none() && retry.exit_country.is_some());
+                    if retry_improved {
                         probe = retry;
                     }
                 }
@@ -1873,7 +1934,38 @@ fn model_service_label(service: AiService) -> &'static str {
     }
 }
 
-fn should_retry_model_probe(probe: &ServiceProbeResult, blocked_countries: &[String]) -> bool {
+fn codex_chatgpt_fallback_detail(
+    service: AiService,
+    probe: &ServiceProbeResult,
+    geo_blocked: bool,
+) -> Option<(
+    &agent_ai_proxy_net_engine::probe::EndpointProbeDetail,
+    Option<ProbeFailureKind>,
+)> {
+    if service != AiService::Codex || geo_blocked {
+        return None;
+    }
+    let failed_api = probe.details.iter().find(|d| {
+        !d.ok
+            && d.host.eq_ignore_ascii_case("api.openai.com")
+            && d.status.is_none()
+            && matches!(
+                d.failure_kind,
+                Some(ProbeFailureKind::Timeout | ProbeFailureKind::ProxyTunnel)
+            )
+    })?;
+    let chatgpt = probe
+        .details
+        .iter()
+        .find(|d| d.host.eq_ignore_ascii_case("chatgpt.com") && d.ok)?;
+    Some((chatgpt, failed_api.failure_kind))
+}
+
+fn should_retry_model_probe(
+    service: AiService,
+    probe: &ServiceProbeResult,
+    blocked_countries: &[String],
+) -> bool {
     if probe.ok {
         return false;
     }
@@ -1882,13 +1974,13 @@ fn should_retry_model_probe(probe: &ServiceProbeResult, blocked_countries: &[Str
             .iter()
             .any(|b| b.trim().eq_ignore_ascii_case(c))
     });
-    if country_blocked
+    let geo_blocked = country_blocked
         || probe.classify_failure() == Some(ProbeFailureKind::GeoBlocked)
         || probe
             .details
             .iter()
-            .any(|d| d.failure_kind == Some(ProbeFailureKind::GeoBlocked))
-    {
+            .any(|d| d.failure_kind == Some(ProbeFailureKind::GeoBlocked));
+    if geo_blocked || codex_chatgpt_fallback_detail(service, probe, geo_blocked).is_some() {
         return false;
     }
     let failed_req = probe.details.iter().find(|d| !d.ok && d.required);
@@ -1917,19 +2009,6 @@ fn build_model_check_item(
     let primary_host = primary_target_host(service);
 
     let failed_req = probe.details.iter().find(|d| !d.ok && d.required);
-    let http_status = if probe.ok {
-        probe
-            .details
-            .iter()
-            .find(|d| d.host.eq_ignore_ascii_case(primary_host))
-            .and_then(|d| d.status)
-            .or_else(|| probe.details.iter().find_map(|d| d.status))
-    } else {
-        failed_req
-            .and_then(|d| d.status)
-            .or_else(|| probe.details.iter().find(|d| !d.ok).and_then(|d| d.status))
-    };
-
     let country_blocked = probe.exit_country.as_deref().is_some_and(|c| {
         blocked_countries
             .iter()
@@ -1945,6 +2024,32 @@ fn build_model_check_item(
             .failure
             .as_deref()
             .is_some_and(|f| contains_geo_block_marker(f).is_some());
+
+    // Codex Desktop (ChatGPT subscription) uses chatgpt.com / codex-cloud-backend.chatgpt.com,
+    // not api.openai.com. If api.openai.com hits a transient transport failure with no geo-block,
+    // while chatgpt.com responds cleanly (HTTP 2xx/401), treat Codex as reachable and mention the
+    // slow/failing API endpoint transparently instead of showing a false failure.
+    let codex_chatgpt_fallback = codex_chatgpt_fallback_detail(service, probe, geo_blocked);
+
+    let ok = (probe.ok || codex_chatgpt_fallback.is_some()) && !geo_blocked;
+    let effective_latency_ms = codex_chatgpt_fallback
+        .map(|(d, _)| d.latency_ms)
+        .unwrap_or(probe.latency_ms);
+
+    let http_status = if let Some((fb, _)) = codex_chatgpt_fallback {
+        fb.status
+    } else if probe.ok {
+        probe
+            .details
+            .iter()
+            .find(|d| d.host.eq_ignore_ascii_case(primary_host))
+            .and_then(|d| d.status)
+            .or_else(|| probe.details.iter().find_map(|d| d.status))
+    } else {
+        failed_req
+            .and_then(|d| d.status)
+            .or_else(|| probe.details.iter().find(|d| !d.ok).and_then(|d| d.status))
+    };
 
     let detail_parts: Vec<String> = probe
         .details
@@ -1968,7 +2073,6 @@ fn build_model_check_item(
     };
     let technical_detail = redact_secrets(&raw_tech);
 
-    let ok = probe.ok && !geo_blocked;
     let summary_ru = if geo_blocked {
         if country_blocked && let Some(country) = &probe.exit_country {
             format!(
@@ -1978,6 +2082,21 @@ fn build_model_check_item(
             format!(
                 "Гео-блок: {label} отклонил запрос по региону. Выберите другой сервер или запустите автоподбор."
             )
+        }
+    } else if let Some((fb, api_failure)) = codex_chatgpt_fallback {
+        let api_note = match api_failure {
+            Some(ProbeFailureKind::ProxyTunnel) => "api.openai.com сбой туннеля",
+            _ => "api.openai.com таймаут",
+        };
+        match fb.status {
+            Some(code) => format!(
+                "{label} отвечает (chatgpt.com HTTP {code}, {} мс; {api_note})",
+                fb.latency_ms
+            ),
+            None => format!(
+                "{label} отвечает (chatgpt.com {} мс; {api_note})",
+                fb.latency_ms
+            ),
         }
     } else if ok {
         match http_status {
@@ -2010,7 +2129,7 @@ fn build_model_check_item(
         label,
         ok,
         http_status,
-        latency_ms: probe.latency_ms,
+        latency_ms: effective_latency_ms,
         geo_blocked,
         summary_ru,
         technical_detail,
@@ -2023,7 +2142,7 @@ mod model_probe_tests {
     use agent_ai_proxy_net_engine::probe::EndpointProbeDetail;
 
     #[test]
-    fn failed_codex_timeout_does_not_borrow_http_200_from_optional_chatgpt_host() {
+    fn codex_succeeds_via_chatgpt_when_api_openai_times_out_without_geoblock() {
         let probe = ServiceProbeResult {
             ok: false,
             latency_ms: 2650,
@@ -2044,8 +2163,53 @@ mod model_probe_tests {
         };
 
         let blocked = vec!["RU".to_string()];
-        assert!(should_retry_model_probe(&probe, &blocked));
+        // Since chatgpt.com already responded 200 without geo-block, Codex fallback applies
+        // immediately and must NOT waste a second 5-second retry timeout.
+        assert!(!should_retry_model_probe(
+            AiService::Codex,
+            &probe,
+            &blocked
+        ));
 
+        let item = build_model_check_item(AiService::Codex, &probe, &blocked);
+        assert!(item.ok);
+        assert!(!item.geo_blocked);
+        assert_eq!(item.http_status, Some(200));
+        assert_eq!(item.latency_ms, 300);
+        assert!(item.summary_ru.contains("chatgpt.com HTTP 200"));
+        assert!(item.summary_ru.contains("api.openai.com таймаут"));
+    }
+
+    #[test]
+    fn failed_codex_timeout_without_chatgpt_ok_reports_timeout_and_no_borrowed_status() {
+        let probe = ServiceProbeResult {
+            ok: false,
+            latency_ms: 5000,
+            exit_ip: Some("203.0.113.5".to_string()),
+            exit_country: Some("DE".to_string()),
+            details: vec![
+                EndpointProbeDetail::failed(
+                    "api.openai.com",
+                    None,
+                    5000,
+                    "request timed out: operation timed out",
+                )
+                .with_required(true)
+                .with_failure_kind(ProbeFailureKind::Timeout),
+                EndpointProbeDetail::failed(
+                    "chatgpt.com",
+                    None,
+                    5000,
+                    "request timed out: operation timed out",
+                )
+                .with_required(false)
+                .with_failure_kind(ProbeFailureKind::Timeout),
+            ],
+            failure: Some("api.openai.com: request timed out: operation timed out".to_string()),
+        };
+
+        let blocked = vec!["RU".to_string()];
+        assert!(should_retry_model_probe(AiService::Codex, &probe, &blocked));
         let item = build_model_check_item(AiService::Codex, &probe, &blocked);
         assert!(!item.ok);
         assert_eq!(item.http_status, None);
@@ -2071,6 +2235,10 @@ mod model_probe_tests {
             ],
             failure: Some("api.openai.com: Geo-blocked response".to_string()),
         };
-        assert!(!should_retry_model_probe(&probe, &["RU".to_string()]));
+        assert!(!should_retry_model_probe(
+            AiService::Codex,
+            &probe,
+            &["RU".to_string()]
+        ));
     }
 }

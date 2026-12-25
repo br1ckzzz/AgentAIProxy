@@ -474,7 +474,11 @@ pub fn verify_and_repair_app(
                 shim_rec.target_path.display()
             ));
             if repair {
-                write_atomic_bytes(&shim_rec.target_path, expected_script.as_bytes())?;
+                agent_ai_proxy_core::write_atomic_bytes_with_mode(
+                    &shim_rec.target_path,
+                    expected_script.as_bytes(),
+                    Some(0o755),
+                )?;
                 repaired = true;
             }
         }
@@ -1846,13 +1850,25 @@ fn ensure_shims_dir_in_user_path(shims_dir: &Path) -> Result<()> {
 fn remove_shims_dir_from_user_path_if_empty(shims_dir: &Path) -> Result<()> {
     let has_remaining_shims = std::fs::read_dir(shims_dir).is_ok_and(|rd| {
         rd.flatten().any(|entry| {
-            entry
-                .path()
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
-                })
+            let path = entry.path();
+            if !path.is_file() {
+                return false;
+            }
+            #[cfg(windows)]
+            {
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
+                    })
+            }
+            #[cfg(not(windows))]
+            {
+                // Linux CLI shims are extensionless POSIX scripts (`claude`, `codex`, `gemini`, ...).
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.'))
+            }
         })
     });
     if has_remaining_shims {

@@ -13,6 +13,115 @@ pub enum AiService {
     Cursor,
 }
 
+/// Provider-level service groups for independent per-service route overrides over one local bridge.
+///
+/// Auth/login domains (`accounts.google.com`, `auth.openai.com`, etc.) are pinned to the same
+/// provider group as their API endpoints so sessions and API requests share one exit IP/country.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiServiceGroup {
+    Google,
+    OpenAi,
+    Anthropic,
+    Cursor,
+}
+
+impl AiServiceGroup {
+    pub const fn all() -> &'static [Self] {
+        &[Self::Google, Self::OpenAi, Self::Anthropic, Self::Cursor]
+    }
+}
+
+/// Maps an already-normalized lowercase hostname to its provider `AiServiceGroup` for
+/// per-service route overrides. Returns `None` for non-grouped / generic domains.
+pub fn service_group_for_host(normalized_host: &str) -> Option<AiServiceGroup> {
+    let h = normalized_host.trim().trim_end_matches('.');
+    if h.is_empty() {
+        return None;
+    }
+    let has_suffix = |suffix: &str| {
+        h.eq_ignore_ascii_case(suffix)
+            || (h.len() > suffix.len()
+                && h.as_bytes()[h.len() - suffix.len() - 1] == b'.'
+                && h[h.len() - suffix.len()..].eq_ignore_ascii_case(suffix))
+    };
+
+    if has_suffix("openai.com")
+        || has_suffix("chatgpt.com")
+        || has_suffix("oaistatic.com")
+        || has_suffix("oaiusercontent.com")
+    {
+        return Some(AiServiceGroup::OpenAi);
+    }
+
+    if has_suffix("anthropic.com") || has_suffix("claude.ai") || has_suffix("claude.com") {
+        return Some(AiServiceGroup::Anthropic);
+    }
+
+    if has_suffix("cursor.sh") || has_suffix("cursor.com") || has_suffix("cursorapi.com") {
+        return Some(AiServiceGroup::Cursor);
+    }
+
+    if has_suffix("antigravity.google")
+        || has_suffix("antigravity-unleash.goog")
+        || has_suffix("aistudio.google.com")
+        || has_suffix("ai.studio")
+        || has_suffix("gemini.google.com")
+        || has_suffix("gemini.google")
+        || has_suffix("generativeai.google")
+        || has_suffix("labs.google")
+        || has_suffix("flow.google")
+        || has_suffix("flow.google.com")
+        || has_suffix("flowmusic.app")
+        || has_suffix("flowmusic.google")
+        || has_suffix("notebooklm.google")
+        || has_suffix("notebooklm.google.com")
+        || has_suffix("jules.google")
+        || has_suffix("jules.google.com")
+        || has_suffix("accounts.google.com")
+        || has_suffix("accounts.gstatic.com")
+        || has_suffix("signin.google.com")
+        || has_suffix("myaccount.google.com")
+        || has_suffix("ogs.google.com")
+        || has_suffix("accounts.youtube.com")
+        || has_suffix("gds.google.com")
+        || has_suffix("oauth2.googleapis.com")
+        || has_suffix("identitytoolkit.googleapis.com")
+        || has_suffix("securetoken.googleapis.com")
+        || has_suffix("www.googleapis.com")
+        || has_suffix("people.googleapis.com")
+        || has_suffix("antigravity-pa.googleapis.com")
+        || has_suffix("antigravity.googleapis.com")
+        || has_suffix("jetski-webchannel.googleapis.com")
+        || has_suffix("generativelanguage.googleapis.com")
+        || has_suffix("cloudcode-pa.googleapis.com")
+        || has_suffix("daily-cloudcode-pa.googleapis.com")
+        || has_suffix("daily-cloudcode-pa.sandbox.googleapis.com")
+        || has_suffix("autopush-cloudcode-pa.googleapis.com")
+        || has_suffix("alkalimakersuite-pa.googleapis.com")
+        || has_suffix("alkalimakersuiteapplets.pa.googleapis.com")
+        || has_suffix("alkalicore-pa.clients6.google.com")
+        || has_suffix("alkalimakersuite-pa.clients6.google.com")
+        || has_suffix("webchannel-alkalimakersuite-pa.clients6.google.com")
+        || has_suffix("geminiweb-pa.clients6.google.com")
+        || has_suffix("labs-pa.clients6.google.com")
+        || has_suffix("notebooklm-pa.clients6.google.com")
+        || has_suffix("notebooklm-pa.googleapis.com")
+        || has_suffix("aicode.googleapis.com")
+        || has_suffix("aida.googleapis.com")
+        || has_suffix("robinfrontend-pa.googleapis.com")
+        || has_suffix("aiplatform.googleapis.com")
+        || has_suffix("cloudaicompanion.googleapis.com")
+        || has_suffix("cloudaicompanion.sandbox.googleapis.com")
+        || has_suffix("aisandbox-pa.googleapis.com")
+        || has_suffix("jules-pa.googleapis.com")
+    {
+        return Some(AiServiceGroup::Google);
+    }
+
+    None
+}
+
 impl AiService {
     /// Returns all supported services in deterministic UI order.
     pub const fn all() -> &'static [Self] {
@@ -75,26 +184,50 @@ impl DomainRule {
     }
 
     /// Evaluates the rule against an already-normalized lowercase host (without port).
+    /// Zero heap allocations for ASCII patterns.
     pub fn matches(&self, normalized_host: &str) -> bool {
-        let pat = self
+        let raw_pat = self
             .pattern
             .trim()
             .trim_start_matches('.')
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if pat.is_empty() || normalized_host.is_empty() {
+            .trim_end_matches('.');
+        if raw_pat.is_empty() || normalized_host.is_empty() {
             return false;
         }
-        match self.kind {
-            DomainMatchKind::Exact => normalized_host == pat,
-            DomainMatchKind::Suffix => {
-                normalized_host == pat
-                    || (normalized_host.len() > pat.len()
-                        && normalized_host.ends_with(&pat)
-                        && normalized_host.as_bytes()[normalized_host.len() - pat.len() - 1]
-                            == b'.')
+        if raw_pat.is_ascii() {
+            match self.kind {
+                DomainMatchKind::Exact => normalized_host.eq_ignore_ascii_case(raw_pat),
+                DomainMatchKind::Suffix => {
+                    if normalized_host.len() == raw_pat.len() {
+                        normalized_host.eq_ignore_ascii_case(raw_pat)
+                    } else if normalized_host.len() > raw_pat.len() {
+                        let boundary = normalized_host.len() - raw_pat.len();
+                        normalized_host.as_bytes()[boundary - 1] == b'.'
+                            && normalized_host[boundary..].eq_ignore_ascii_case(raw_pat)
+                    } else {
+                        false
+                    }
+                }
+                DomainMatchKind::Keyword => {
+                    let needle = raw_pat.as_bytes();
+                    let hay = normalized_host.as_bytes();
+                    hay.windows(needle.len())
+                        .any(|w| w.eq_ignore_ascii_case(needle))
+                }
             }
-            DomainMatchKind::Keyword => normalized_host.contains(&pat),
+        } else {
+            let pat = raw_pat.to_lowercase();
+            match self.kind {
+                DomainMatchKind::Exact => normalized_host == pat,
+                DomainMatchKind::Suffix => {
+                    normalized_host == pat
+                        || (normalized_host.len() > pat.len()
+                            && normalized_host.ends_with(&pat)
+                            && normalized_host.as_bytes()[normalized_host.len() - pat.len() - 1]
+                                == b'.')
+                }
+                DomainMatchKind::Keyword => normalized_host.contains(&pat),
+            }
         }
     }
 }
@@ -496,4 +629,46 @@ fn default_updater_domains() -> Vec<DomainRule> {
     .into_iter()
     .map(DomainRule::suffix)
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_group_pins_auth_domains_to_provider() {
+        assert_eq!(
+            service_group_for_host("cloudcode-pa.googleapis.com"),
+            Some(AiServiceGroup::Google)
+        );
+        assert_eq!(
+            service_group_for_host("accounts.google.com"),
+            Some(AiServiceGroup::Google)
+        );
+        assert_eq!(
+            service_group_for_host("oauth2.googleapis.com"),
+            Some(AiServiceGroup::Google)
+        );
+        assert_eq!(
+            service_group_for_host("api.openai.com"),
+            Some(AiServiceGroup::OpenAi)
+        );
+        assert_eq!(
+            service_group_for_host("auth.openai.com"),
+            Some(AiServiceGroup::OpenAi)
+        );
+        assert_eq!(
+            service_group_for_host("chatgpt.com"),
+            Some(AiServiceGroup::OpenAi)
+        );
+        assert_eq!(
+            service_group_for_host("api.anthropic.com"),
+            Some(AiServiceGroup::Anthropic)
+        );
+        assert_eq!(
+            service_group_for_host("api2.cursor.sh"),
+            Some(AiServiceGroup::Cursor)
+        );
+        assert_eq!(service_group_for_host("example.com"), None);
+    }
 }
