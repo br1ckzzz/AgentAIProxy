@@ -4,7 +4,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::io::AsFd;
 #[cfg(windows)]
 use std::os::windows::io::AsSocket;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -298,15 +297,18 @@ fn should_relay_owner_exe(owner: Option<&str>, allowed_exes: Option<&[String]>) 
     owner.is_some_and(|exe| includes.iter().any(|pat| exe_name_matches(exe, pat)))
 }
 
+fn exe_basename_lower(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+    trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
 fn exe_name_matches(actual_exe: &str, configured: &str) -> bool {
-    let actual_base = Path::new(actual_exe.trim())
-        .file_name()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_else(|| actual_exe.trim().to_ascii_lowercase());
-    let cfg_base = Path::new(configured.trim())
-        .file_name()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_else(|| configured.trim().to_ascii_lowercase());
+    let actual_base = exe_basename_lower(actual_exe);
+    let cfg_base = exe_basename_lower(configured);
     if actual_base.is_empty() || cfg_base.is_empty() {
         return false;
     }
