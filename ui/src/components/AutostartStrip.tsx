@@ -46,7 +46,7 @@ export function AutostartStrip({
           />
           <span className="autostart-strip-label">Автозапуск с системой</span>
         </label>
-        <HelpTip label="Как работает автозапуск" text={helpText} />
+        <HelpTip label="Как работает автозапуск" text={helpText} placement="top" />
       </div>
 
       {enabled ? (

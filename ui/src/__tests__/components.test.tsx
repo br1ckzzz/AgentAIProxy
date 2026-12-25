@@ -1075,6 +1075,33 @@ describe("Minimalist UI redesign, HelpTip, OnboardingModal, quick modes & profil
     expect(screen.queryByRole("tooltip")).toBeNull();
   });
 
+  it("flips HelpTip upward when trigger is near the bottom of the viewport", () => {
+    const origInnerHeight = window.innerHeight;
+    Object.defineProperty(window, "innerHeight", { value: 600, configurable: true });
+    try {
+      render(<HelpTip label="Нижняя подсказка" text="Не обрезается у нижнего края" />);
+      const trigger = screen.getByRole("button", { name: "Нижняя подсказка" });
+      vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue({
+        top: 560,
+        bottom: 578,
+        left: 120,
+        right: 138,
+        width: 18,
+        height: 18,
+        x: 120,
+        y: 560,
+        toJSON: () => ({}),
+      });
+
+      fireEvent.click(trigger);
+      const tooltip = screen.getByRole("tooltip");
+      expect(tooltip.getAttribute("data-placement")).toBe("top");
+      expect(parseFloat(tooltip.style.top)).toBeLessThan(560);
+    } finally {
+      Object.defineProperty(window, "innerHeight", { value: origInnerHeight, configurable: true });
+    }
+  });
+
   it("renders mode cards and 3 hints in OnboardingModal and invokes onSelectMode & onClose(true)", () => {
     const onClose = vi.fn();
     const onOpenConnection = vi.fn();
