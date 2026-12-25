@@ -113,7 +113,7 @@ jobs:
       - name: Run Clippy (Linux)
         run: |
           set +e
-          cargo clippy --workspace --all-targets --message-format=short -- -D warnings > /tmp/clippy.log 2>&1
+          cargo clippy --workspace --all-targets --keep-going --message-format=short -- -D warnings > /tmp/clippy.log 2>&1
           RC=$?
           cat /tmp/clippy.log
           if [ "$RC" -ne 0 ]; then
