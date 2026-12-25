@@ -32,13 +32,40 @@ use crate::pid::{bind_ipv4_socket_to_physical_nic, resolve_tcp_v4_owner_exe};
 /// Shared MTU for the Wintun virtual adapter and `smoltcp` IP interface.
 pub const TUN_MTU: usize = 1420;
 const TUN_GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
-const TCP_RING_CAPACITY: usize = 64 * 1024;
-const CHANNEL_CAPACITY: usize = 64;
-const RELAY_CHUNK_BYTES: usize = 16 * 1024;
+const TCP_RING_CAPACITY: usize = 256 * 1024;
+const CHANNEL_CAPACITY: usize = 128;
+const RELAY_CHUNK_BYTES: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DNS_BYPASS_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_CONNECT_HEADER_BYTES: usize = 16 * 1024;
 const MAX_ACTIVE_FLOWS: usize = 4096;
+
+/// Browsers and heavy non-AI desktop apps automatically bypassed out the physical NIC
+/// when `allowed_exes` is `None` (browsers use the extension / selective PAC instead).
+pub const DEFAULT_TUN_EXCLUDED_EXES: &[&str] = &[
+    "chrome.exe",
+    "opera.exe",
+    "opera_gx.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "vivaldi.exe",
+    "browser.exe",
+    "arc.exe",
+    "waterfox.exe",
+    "librewolf.exe",
+    "steam.exe",
+    "steamwebhelper.exe",
+    "discord.exe",
+    "telegram.exe",
+    "qbittorrent.exe",
+    "utorrent.exe",
+    "onedrive.exe",
+    "dropbox.exe",
+    "googledrivesync.exe",
+    "googleupdate.exe",
+    "microsoftedgeupdate.exe",
+];
 
 /// Packet-level routing decision for an inbound IPv4 packet on the TUN interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,27 +143,16 @@ where
             let src_port = u16::from_be_bytes([parsed.payload[0], parsed.payload[1]]);
             let dst_port = u16::from_be_bytes([parsed.payload[2], parsed.payload[3]]);
 
-            match allowed_exes {
-                None => PacketDecision::RelayTcp {
+            let owner = lookup_owner(parsed.src_ip, src_port, parsed.dst_ip, dst_port);
+            if should_relay_owner_exe(owner.as_deref(), allowed_exes) {
+                PacketDecision::RelayTcp {
                     domain,
                     port: dst_port,
-                },
-                Some(allowed) => {
-                    let owner = lookup_owner(parsed.src_ip, src_port, parsed.dst_ip, dst_port);
-                    if owner
-                        .as_deref()
-                        .is_some_and(|exe| allowed.iter().any(|entry| exe_name_matches(exe, entry)))
-                    {
-                        PacketDecision::RelayTcp {
-                            domain,
-                            port: dst_port,
-                        }
-                    } else {
-                        PacketDecision::BypassDirect {
-                            domain,
-                            port: dst_port,
-                        }
-                    }
+                }
+            } else {
+                PacketDecision::BypassDirect {
+                    domain,
+                    port: dst_port,
                 }
             }
         }
@@ -213,16 +229,94 @@ fn parse_ipv4_packet(pkt: &[u8]) -> Option<ParsedIpv4<'_>> {
     })
 }
 
+fn should_relay_owner_exe(owner: Option<&str>, allowed_exes: Option<&[String]>) -> bool {
+    let Some(entries) = allowed_exes else {
+        // Default mode: relay all AI-domain flows except known browsers & heavy non-AI apps.
+        return !owner.is_some_and(|exe| {
+            DEFAULT_TUN_EXCLUDED_EXES
+                .iter()
+                .any(|excluded| exe_name_matches(exe, excluded))
+        });
+    };
+
+    let mut includes = Vec::new();
+    let mut excludes = Vec::new();
+    for raw in entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(neg) = trimmed.strip_prefix('!') {
+            let neg = neg.trim();
+            if !neg.is_empty() {
+                excludes.push(neg);
+            }
+        } else {
+            includes.push(trimmed);
+        }
+    }
+
+    if owner.is_some_and(|exe| excludes.iter().any(|pat| exe_name_matches(exe, pat))) {
+        return false;
+    }
+
+    if includes.is_empty() {
+        return !owner.is_some_and(|exe| {
+            DEFAULT_TUN_EXCLUDED_EXES
+                .iter()
+                .any(|excluded| exe_name_matches(exe, excluded))
+        });
+    }
+
+    owner.is_some_and(|exe| includes.iter().any(|pat| exe_name_matches(exe, pat)))
+}
+
 fn exe_name_matches(actual_exe: &str, configured: &str) -> bool {
     let actual_base = Path::new(actual_exe.trim())
         .file_name()
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_else(|| actual_exe.trim().into());
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_else(|| actual_exe.trim().to_ascii_lowercase());
     let cfg_base = Path::new(configured.trim())
         .file_name()
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_else(|| configured.trim().into());
-    !actual_base.is_empty() && actual_base.eq_ignore_ascii_case(&cfg_base)
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_else(|| configured.trim().to_ascii_lowercase());
+    if actual_base.is_empty() || cfg_base.is_empty() {
+        return false;
+    }
+    if cfg_base.contains('*') {
+        wildcard_match_ascii(&actual_base, &cfg_base)
+    } else {
+        actual_base == cfg_base
+    }
+}
+
+fn wildcard_match_ascii(text: &str, pattern: &str) -> bool {
+    let t = text.as_bytes();
+    let p = pattern.as_bytes();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut match_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            ti += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            match_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn internet_checksum(data: &[u8]) -> u16 {

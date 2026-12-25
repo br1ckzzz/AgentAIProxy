@@ -8,7 +8,7 @@ use agent_ai_proxy_core::{
 };
 use agent_ai_proxy_desktop::state::{
     CustomAppInput, SaveProfileInput, derive_release_asset_name, is_trusted_release_url,
-    ordered_dns_servers_for_helper, run_cli_recover,
+    ordered_dns_servers_for_helper, run_cli_recover, should_run_background_update_check,
 };
 use agent_ai_proxy_desktop::{AppCoordinator, CliCommand, parse_cli_args};
 
@@ -909,7 +909,7 @@ async fn update_app_paths_persists_overrides_and_resets_cleanly() {
             .launch_prep
             .expect("launch_prep expected when auto_apply_launch=true");
         assert!(lp.pac_enabled);
-        assert!(lp.proxy_env_enabled);
+        assert!(!lp.proxy_env_enabled);
         assert!(lp.extension_synced);
         assert!(lp.configured_apps.is_empty());
         assert!(
@@ -965,7 +965,7 @@ async fn update_app_paths_persists_overrides_and_resets_cleanly() {
         let resumed_snap = coord.set_bridge_connected(true).await.unwrap();
         assert!(!resumed_snap.bridge_paused);
         assert!(resumed_snap.windows_pac_enabled);
-        assert!(resumed_snap.windows_proxy_env_enabled);
+        assert!(!resumed_snap.windows_proxy_env_enabled);
         assert!(resumed_snap.split_wintun_enabled);
 
         // Disconnecting again and running apply_strategy_and_scan(..., true) auto-resumes bridge & Wintun
@@ -981,7 +981,7 @@ async fn update_app_paths_persists_overrides_and_resets_cleanly() {
             .unwrap();
         assert!(!auto_restarted.route.bridge_paused);
         assert!(auto_restarted.route.windows_pac_enabled);
-        assert!(auto_restarted.route.windows_proxy_env_enabled);
+        assert!(!auto_restarted.route.windows_proxy_env_enabled);
         assert!(auto_restarted.route.split_wintun_enabled);
         let lp_resumed = auto_restarted.launch_prep.unwrap();
         assert!(lp_resumed.wintun_enabled);
@@ -1722,6 +1722,110 @@ async fn window_size_persists_per_mode_clamps_suppresses_and_roundtrips_bundle()
             }
         );
         coord_dst.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn recover_internet_pauses_bridge_and_resets_full_foreign_mode() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let coord = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        let _ = coord.set_proxy_all_foreign(true).await.unwrap();
+        let _ = coord.set_kill_switch(true).await.unwrap();
+        let before = coord.get_app_state().await;
+        assert!(before.route.proxy_all_foreign);
+        assert!(before.route.kill_switch_enabled);
+        assert!(!before.route.bridge_paused);
+
+        let report = coord.recover_internet_cmd(false).await.unwrap();
+        assert!(!report.dry_run);
+
+        let after = coord.get_app_state().await;
+        assert!(
+            after.route.bridge_paused,
+            "recover_internet must pause the local bridge so /proxy.pac serves DIRECT"
+        );
+        assert!(!after.route.proxy_all_foreign);
+        assert!(!after.routing.proxy_all_foreign);
+        assert!(!after.route.kill_switch_enabled);
+        assert!(!after.route.windows_pac_enabled);
+        assert!(!after.route.windows_proxy_env_enabled);
+        assert!(!after.route.split_wintun_enabled);
+        assert!(!after.route.route_ready);
+
+        coord.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn background_update_check_respects_cooldown_and_test_isolation() {
+    assert!(should_run_background_update_check(None, 1_000, 1_800));
+    assert!(should_run_background_update_check(Some(0), 1_000, 1_800));
+    assert!(!should_run_background_update_check(
+        Some(1_000),
+        1_500,
+        1_800
+    ));
+    assert!(should_run_background_update_check(
+        Some(1_000),
+        2_800,
+        1_800
+    ));
+    assert!(should_run_background_update_check(
+        Some(5_000),
+        1_000,
+        1_800
+    ));
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let coord = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        // Test coordinator must never perform network calls in background update checks.
+        assert!(coord.check_updates_background().await.is_none());
+        assert_eq!(coord.available_update_version(), None);
+
+        coord.seed_update_status_for_test(UpdateStatus {
+            current_version: "0.6.2".to_string(),
+            latest_version: Some("v0.6.3".to_string()),
+            update_available: true,
+            release_url: Some(
+                "https://github.com/br1ckzzz/AgentAIProxy/releases/tag/v0.6.3".to_string(),
+            ),
+            asset_url: None,
+            asset_name: None,
+            checksums_url: None,
+            release_notes: None,
+            checked_at_unix: 1_700_000_000,
+            error: None,
+        });
+        assert_eq!(coord.available_update_version().as_deref(), Some("v0.6.3"));
+
+        // Errored status must not be surfaced as an available update.
+        coord.seed_update_status_for_test(UpdateStatus {
+            current_version: "0.6.2".to_string(),
+            latest_version: Some("v0.6.3".to_string()),
+            update_available: true,
+            release_url: None,
+            asset_url: None,
+            asset_name: None,
+            checksums_url: None,
+            release_notes: None,
+            checked_at_unix: 1_700_000_100,
+            error: Some("offline".to_string()),
+        });
+        assert_eq!(coord.available_update_version(), None);
+
+        coord.shutdown().await;
     })
     .await
     .expect("test timed out");

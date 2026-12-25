@@ -102,7 +102,7 @@ impl ScanRoots {
     }
 }
 
-/// Scans for supported AI desktop apps, MSIX packages, CLI tools, JetBrains IDEs, Git,
+/// Scans for official AI desktop apps, MSIX packages, CLI tools, JetBrains IDEs,
 /// and merges user-defined `custom_apps`.
 pub fn scan_installed_apps(custom_apps: &[AppEntry]) -> Vec<AppEntry> {
     let roots = ScanRoots::from_env();
@@ -180,10 +180,9 @@ pub fn scan_installed_apps_in(
     let mut entries = Vec::new();
     let mut seen_ids = HashSet::new();
 
-    // 1. Electron / Chromium AI editors & desktop clients
+    // 1. Official Electron / Chromium AI editors & desktop clients
     push_unique(&mut entries, &mut seen_ids, scan_google_antigravity(roots));
     push_unique(&mut entries, &mut seen_ids, scan_antigravity_ide(roots));
-    push_unique(&mut entries, &mut seen_ids, scan_antigravity_manager(roots));
     push_unique(&mut entries, &mut seen_ids, scan_cursor(roots));
     push_unique(&mut entries, &mut seen_ids, scan_vscode(roots));
     push_unique(&mut entries, &mut seen_ids, scan_windsurf(roots));
@@ -196,12 +195,11 @@ pub fn scan_installed_apps_in(
     push_unique(&mut entries, &mut seen_ids, scan_claude_desktop(roots));
     push_unique(&mut entries, &mut seen_ids, scan_gemini_desktop(roots));
 
-    // 2. CLI tools + Git
+    // 2. Official AI CLI tools
     push_unique(&mut entries, &mut seen_ids, scan_codex_cli(roots));
     push_unique(&mut entries, &mut seen_ids, scan_claude_code(roots));
     push_unique(&mut entries, &mut seen_ids, scan_gemini_cli(roots));
     push_unique(&mut entries, &mut seen_ids, scan_opencode(roots));
-    push_unique(&mut entries, &mut seen_ids, scan_git(roots));
 
     // 3. JetBrains IDEs discovered via `product-info.json`
     for jb in scan_jetbrains_ides(roots) {
@@ -437,47 +435,6 @@ fn scan_antigravity_ide(roots: &ScanRoots) -> AppEntry {
         family: AppFamily::Antigravity,
         exe_path,
         config_path,
-        is_cli: false,
-        is_msix: false,
-        installed,
-        configured,
-        custom: false,
-        chromium_flag_only: false,
-    }
-}
-
-fn scan_antigravity_manager(roots: &ScanRoots) -> AppEntry {
-    let exe_path = first_existing_file(&candidate_paths(
-        roots,
-        &[
-            (
-                RootKind::LocalAppData,
-                r"antigravity_manager\antigravity-manager.exe",
-            ),
-            (
-                RootKind::LocalAppData,
-                r"Programs\Antigravity Manager\Antigravity Manager.exe",
-            ),
-            (
-                RootKind::LocalAppData,
-                r"Programs\antigravity-manager\antigravity-manager.exe",
-            ),
-            (
-                RootKind::ProgramFiles,
-                r"Antigravity Manager\Antigravity Manager.exe",
-            ),
-        ],
-    ));
-    let installed = exe_path.is_some();
-    let id = "antigravity-manager".to_string();
-    let configured = is_configured_in_backups(roots, &id);
-
-    AppEntry {
-        id,
-        display_name: "Antigravity Manager".to_string(),
-        family: AppFamily::Antigravity,
-        exe_path,
-        config_path: None,
         is_cli: false,
         is_msix: false,
         installed,
@@ -951,44 +908,6 @@ fn scan_opencode(roots: &ScanRoots) -> AppEntry {
     }
 }
 
-fn scan_git(roots: &ScanRoots) -> AppEntry {
-    let mut candidates = find_in_path(roots, &["git.exe"]);
-    if let Some(pf) = &roots.program_files {
-        candidates.push(pf.join("Git").join("cmd").join("git.exe"));
-        candidates.push(pf.join("Git").join("bin").join("git.exe"));
-    }
-    if let Some(pf86) = &roots.program_files_x86 {
-        candidates.push(pf86.join("Git").join("cmd").join("git.exe"));
-    }
-    if let Some(local) = &roots.local_appdata {
-        candidates.push(
-            local
-                .join("Programs")
-                .join("Git")
-                .join("cmd")
-                .join("git.exe"),
-        );
-    }
-    let exe_path = first_existing_file(&candidates);
-    let installed = exe_path.is_some();
-    let id = "agent-git".to_string();
-    let configured = is_configured_in_backups(roots, &id);
-
-    AppEntry {
-        id,
-        display_name: "Git (agent-git)".to_string(),
-        family: AppFamily::Git,
-        exe_path,
-        config_path: None,
-        is_cli: true,
-        is_msix: false,
-        installed,
-        configured,
-        custom: false,
-        chromium_flag_only: false,
-    }
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JetBrainsLaunchEntry {
@@ -1229,8 +1148,21 @@ fn normalize_dir_for_compare(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+fn is_third_party_bypass_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.contains("antigravity-bypass")
+        || lower.contains("antigravity_bypass")
+        || lower.contains("antigravity-manager")
+        || lower.contains("antigravity_manager")
+        || lower.contains("antigravity manager")
+        || lower.contains("bypass-russia")
+}
+
 fn first_existing_file(paths: &[PathBuf]) -> Option<PathBuf> {
-    paths.iter().find(|p| p.is_file()).cloned()
+    paths
+        .iter()
+        .find(|p| p.is_file() && !is_third_party_bypass_path(p))
+        .cloned()
 }
 
 fn env_dir(name: &str) -> Option<PathBuf> {

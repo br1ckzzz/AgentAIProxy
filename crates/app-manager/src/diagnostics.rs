@@ -1,9 +1,12 @@
 use std::fmt::Write as _;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_ai_proxy_core::{AiService, redact_secrets};
+use agent_ai_proxy_dns_engine::nrpt_native::{
+    ForeignNrptRule, list_foreign_nrpt_rules, nrpt_namespace_overlaps_domain,
+};
 use agent_ai_proxy_net_engine::probe::{ServiceProbeResult, verify_service_via_proxy};
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +17,16 @@ use crate::{AppEntry, VerifyReport, verify_and_repair_app};
 
 const SERVICE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const LOCAL_PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+const FOREIGN_NRPT_UDP_TIMEOUT: Duration = Duration::from_millis(650);
+const CORE_AI_NRPT_CHECK_DOMAINS: &[&str] = &[
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "generativelanguage.googleapis.com",
+    "api.openai.com",
+    "api.anthropic.com",
+    "gemini.google.com",
+    "aistudio.google.com",
+];
 const MAX_LOCAL_STATE_BYTES: u64 = 16 * 1024 * 1024;
 const INTERNET_SETTINGS_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
@@ -286,6 +299,10 @@ pub fn run_system_conflict_scan(bridge_port: u16) -> SystemConflictReport {
     }
 
     let browser_doh_notes = scan_browser_doh_notes();
+    let foreign_nrpt_warnings =
+        assess_foreign_nrpt_rules(&list_foreign_nrpt_rules(), probe_udp_dns_server_alive);
+    scan_warnings.extend(foreign_nrpt_warnings);
+
     match inspect_hosts_file(&default_windows_hosts_path()) {
         HostsStatus::Clean => {}
         HostsStatus::ExtraEntries(n) => {
@@ -712,5 +729,94 @@ fn build_conflict_summary(
         "No host conflicts detected".to_string()
     } else {
         issues.join("; ")
+    }
+}
+
+/// Evaluates third-party Windows NRPT rules against core AI domains and probes whether their
+/// configured DNS servers respond over UDP/53 (detecting stale/dead VPN NRPT rules).
+pub fn assess_foreign_nrpt_rules<F>(rules: &[ForeignNrptRule], probe_dns: F) -> Vec<String>
+where
+    F: Fn(&str) -> bool,
+{
+    let mut warnings = Vec::new();
+    for rule in rules {
+        let mut overlapped: Vec<&str> = CORE_AI_NRPT_CHECK_DOMAINS
+            .iter()
+            .copied()
+            .filter(|dom| {
+                rule.namespaces
+                    .iter()
+                    .any(|ns| nrpt_namespace_overlaps_domain(ns, dom))
+            })
+            .collect();
+        if overlapped.is_empty() {
+            continue;
+        }
+        overlapped.truncate(3);
+        let dom_preview = overlapped.join(", ");
+        let label = rule
+            .comment
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .unwrap_or(&rule.key_name);
+
+        if rule.is_group_policy {
+            warnings.push(format!(
+                "Корпоративное правило DNS (Group Policy NRPT) «{label}» перекрывает ИИ-домены ({dom_preview}) — оно имеет приоритет над локальными правилами"
+            ));
+            continue;
+        }
+
+        if rule.dns_servers.is_empty() {
+            continue;
+        }
+
+        let any_alive = rule.dns_servers.iter().any(|srv| probe_dns(srv));
+        let servers = rule.dns_servers.join(", ");
+        if !any_alive {
+            warnings.push(format!(
+                "Стороннее правило DNS (NRPT) «{label}» перекрывает ИИ-домены ({dom_preview}), но его DNS-серверы ({servers}) не отвечают — это может блокировать ИИ"
+            ));
+        } else {
+            warnings.push(format!(
+                "Стороннее правило DNS (NRPT) «{label}» перенаправляет ИИ-домены ({dom_preview}) на {servers}"
+            ));
+        }
+    }
+    warnings
+}
+
+fn probe_udp_dns_server_alive(server: &str) -> bool {
+    let trimmed = server.trim().trim_matches(['[', ']']);
+    let addr: SocketAddr = if let Ok(sa) = server.trim().parse::<SocketAddr>() {
+        sa
+    } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        SocketAddr::new(ip, 53)
+    } else {
+        return false;
+    };
+
+    let bind_addr: SocketAddr = match addr {
+        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
+    };
+    let Ok(sock) = UdpSocket::bind(bind_addr) else {
+        return false;
+    };
+    let _ = sock.set_read_timeout(Some(FOREIGN_NRPT_UDP_TIMEOUT));
+    let _ = sock.set_write_timeout(Some(FOREIGN_NRPT_UDP_TIMEOUT));
+
+    // Minimal DNS A query for `google.com` (standard header + QNAME + QTYPE=A + QCLASS=IN)
+    const QUERY: &[u8] = &[
+        0x42, 0x24, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, b'g', b'o',
+        b'o', b'g', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00, 0x01,
+    ];
+    if sock.send_to(QUERY, addr).is_err() {
+        return false;
+    }
+    let mut resp = [0u8; 512];
+    match sock.recv_from(&mut resp) {
+        Ok((n, _)) => n >= 12 && resp[0] == 0x42 && resp[1] == 0x24,
+        Err(_) => false,
     }
 }

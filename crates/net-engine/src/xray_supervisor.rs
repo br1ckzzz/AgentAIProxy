@@ -429,15 +429,17 @@ fn emit_pipe_line(bytes: &[u8], level: LogLevel, logger: Option<&Arc<LogRingBuff
 
 fn log_line(logger: Option<&Arc<LogRingBuffer>>, level: LogLevel, raw_msg: &str) {
     let redacted = redact_secrets(raw_msg);
+    if let Some(buf) = logger {
+        // Avoid double-logging when `RedactingLogLayer` forwards `tracing::*` into the same ring buffer.
+        buf.push(level, "Xray", &redacted);
+        return;
+    }
     match level {
         LogLevel::Error => tracing::error!(subsystem = "Xray", "{redacted}"),
         LogLevel::Warn => tracing::warn!(subsystem = "Xray", "{redacted}"),
         LogLevel::Debug => tracing::debug!(subsystem = "Xray", "{redacted}"),
         LogLevel::Trace => tracing::trace!(subsystem = "Xray", "{redacted}"),
         LogLevel::Info => tracing::info!(subsystem = "Xray", "{redacted}"),
-    }
-    if let Some(buf) = logger {
-        buf.push(level, "Xray", &redacted);
     }
 }
 

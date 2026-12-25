@@ -324,7 +324,7 @@ fn scanner_discovers_jetbrains_cli_and_custom_apps_and_parses_appx_manifest() {
 
     let apps = scan_installed_apps_in(&roots, &[custom], false);
     assert!(apps.iter().any(|a| a.id == "codex-cli" && a.installed));
-    assert!(apps.iter().any(|a| a.id == "agent-git" && a.installed));
+    assert!(!apps.iter().any(|a| a.id == "agent-git"));
     assert!(apps.iter().any(|a| {
         a.family == AppFamily::JetBrains
             && a.installed
@@ -701,12 +701,10 @@ fn scanner_distinguishes_google_antigravity_antigravity_ide_and_manager_and_appl
     assert_eq!(ide.exe_path.as_deref(), Some(ide_exe.as_path()));
     assert_eq!(ide.config_path.as_deref(), Some(ide_cfg.as_path()));
 
-    let mgr = scanned
-        .iter()
-        .find(|a| a.id == "antigravity-manager")
-        .unwrap();
-    assert!(mgr.installed);
-    assert_eq!(mgr.exe_path.as_deref(), Some(mgr_exe.as_path()));
+    assert!(
+        !scanned.iter().any(|a| a.id == "antigravity-manager"),
+        "third-party Antigravity Manager must not be listed in official apps"
+    );
 
     // Overriding an unfound app marks it installed once the chosen exe exists on disk.
     let custom_cursor_exe = tmp.path().join("PortableCursor").join("Cursor.exe");

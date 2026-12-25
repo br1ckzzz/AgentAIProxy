@@ -26,6 +26,7 @@ pub const EVENT_TUNNEL_SCAN_PROGRESS: &str = "tunnel-scan-progress";
 pub const EVENT_DNS_BENCH_PROGRESS: &str = "dns-bench-progress";
 pub const EVENT_ROUTE_STATE_CHANGED: &str = "route-state-changed";
 pub const EVENT_UPDATE_STATUS: &str = "update-status";
+pub const EVENT_OPEN_UPDATE_MODAL: &str = "open-update-modal";
 pub const EVENT_TRAFFIC_EVENT: &str = "traffic-event";
 
 /// Parsed startup CLI mode handled before constructing the Tauri GUI window.

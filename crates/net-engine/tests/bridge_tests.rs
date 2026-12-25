@@ -1206,7 +1206,8 @@ async fn bridge_extension_mode_requires_header_and_toggles_full_proxy_for_non_ai
     );
     assert!(bridge.full_proxy_mode());
 
-    // Live /proxy.pac also switches its fallback return to _PROXY_DIRECTIVE when full mode is active
+    // System /proxy.pac must STAY selective (return "DIRECT") when only a browser extension
+    // enables its local full_proxy_mode, so unrelated OS apps/browsers never enter the tunnel.
     let mut pac_req = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     pac_req
         .write_all(b"GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
@@ -1215,8 +1216,8 @@ async fn bridge_extension_mode_requires_header_and_toggles_full_proxy_for_non_ai
     let mut pac_resp = String::new();
     pac_req.read_to_string(&mut pac_resp).await.unwrap();
     assert!(
-        pac_resp.contains("return _PROXY_DIRECTIVE;"),
-        "got: {pac_resp}"
+        pac_resp.contains("return \"DIRECT\";"),
+        "expected OS /proxy.pac to remain selective during extension full_proxy_mode, got: {pac_resp}"
     );
 
     // 3. Connect through upstream mock SOCKS5 for a normally Direct host (`example.org`) and confirm it is routed via Proxy when full_proxy_mode is on
@@ -1530,4 +1531,72 @@ async fn extension_mode_endpoint_reports_bridge_id_and_upstream_health() {
 
     drop(live_up);
     bridge.shutdown();
+}
+
+#[tokio::test]
+async fn bridge_disconnect_active_connections_aborts_open_tunnel() {
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = echo_listener.accept().await {
+            let mut buf = [0u8; 64];
+            loop {
+                match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let routing = Arc::new(RwLock::new(RoutingConfig::default()));
+    let bridge = LocalProxyBridge::start(
+        0,
+        None,
+        UpstreamTarget::Direct,
+        routing,
+        DpiStrategy::Off,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let port = bridge.bound_port();
+
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let req =
+        format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n");
+    client.write_all(req.as_bytes()).await.unwrap();
+
+    let mut hdr = [0u8; 64];
+    let n = client.read(&mut hdr).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&hdr[..n]).contains("200 Connection Established"),
+        "expected 200 Connection Established"
+    );
+
+    // Tunnel is alive and echoing
+    client.write_all(b"ping").await.unwrap();
+    let mut reply = [0u8; 4];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"ping");
+
+    // Force-disconnecting active bridge connections must immediately terminate the open tunnel
+    bridge.disconnect_active_connections();
+    let mut eof_buf = [0u8; 16];
+    let read_res =
+        tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut eof_buf))
+            .await
+            .expect("open CONNECT tunnel did not close after disconnect_active_connections");
+    assert!(
+        matches!(read_res, Ok(0) | Err(_)),
+        "expected EOF or closed socket after disconnect, got {read_res:?}"
+    );
+
+    bridge.shutdown();
+    let _ = echo_task.await;
 }

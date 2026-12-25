@@ -407,7 +407,7 @@ impl ConfigStore {
 
         match serde_json::from_str::<AppConfig>(&raw) {
             Ok(mut cfg) if cfg.version == CONFIG_VERSION => {
-                ensure_google_flow_domains(&mut cfg.routing);
+                migrate_routing_domains(&mut cfg.routing);
                 ensure_builtin_dns_servers(&mut cfg.dns_servers);
                 cfg.sanitize();
                 Ok(cfg)
@@ -603,7 +603,37 @@ fn default_dns_servers() -> Vec<DnsServerConfig> {
             name: "MagicDNS".to_string(),
             protocol: DnsProtocol::Doh,
             endpoint: "https://api.magicinfo.art/rpc".to_string(),
-            bootstrap_ips: Vec::new(),
+            bootstrap_ips: vec![
+                IpAddr::V4(Ipv4Addr::new(217, 144, 190, 216)),
+                IpAddr::V4(Ipv4Addr::new(109, 120, 187, 249)),
+            ],
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: true,
+            routing_scope: DnsRoutingScope::GlobalAiDomains,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "magicdns-alt".to_string(),
+            name: "MagicDNS (резерв :8443)".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://dns.magicdns.ru:8443/dns-query".to_string(),
+            bootstrap_ips: vec![
+                IpAddr::V4(Ipv4Addr::new(217, 144, 190, 216)),
+                IpAddr::V4(Ipv4Addr::new(109, 120, 187, 249)),
+            ],
+            port: Some(8443),
+            sni_override: None,
+            use_dpi_desync: true,
+            routing_scope: DnsRoutingScope::GlobalAiDomains,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "pereval".to_string(),
+            name: "Pereval SmartDNS".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://free.pereval.top/dns-query".to_string(),
+            bootstrap_ips: vec![IpAddr::V4(Ipv4Addr::new(153, 80, 200, 170))],
             port: Some(443),
             sni_override: None,
             use_dpi_desync: true,
@@ -727,21 +757,73 @@ fn default_blocked_countries() -> Vec<String> {
         .collect()
 }
 
-/// Ensures existing `config.v1.json` installs pick up newly added Google Flow & account-switcher
-/// domains unless explicitly overridden in `direct_bypass_domains`.
-fn ensure_google_flow_domains(routing: &mut RoutingConfig) {
-    const ADDED_DOMAINS: &[&str] = &[
+/// Migrates existing `config.v1.json` installs away from overly broad legacy Google wildcards
+/// (`googleapis.com`, `clients6.google.com`) that pulled YouTube/Chrome/Drive traffic into the
+/// AI tunnel, and ensures targeted Google AI & Flow endpoints are present unless explicitly
+/// bypassed in `direct_bypass_domains`.
+fn migrate_routing_domains(routing: &mut RoutingConfig) {
+    routing.ai_domains.retain(|rule| {
+        let pat = rule
+            .pattern
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        pat != "googleapis.com" && pat != "clients6.google.com"
+    });
+
+    const TARGETED_DOMAINS: &[&str] = &[
+        "antigravity-pa.googleapis.com",
+        "antigravity.googleapis.com",
+        "antigravity-unleash.goog",
+        "jetski-webchannel.googleapis.com",
+        "generativelanguage.googleapis.com",
+        "cloudcode-pa.googleapis.com",
+        "daily-cloudcode-pa.googleapis.com",
+        "daily-cloudcode-pa.sandbox.googleapis.com",
+        "autopush-cloudcode-pa.googleapis.com",
         "alkalimakersuite-pa.googleapis.com",
+        "alkalimakersuiteapplets.pa.googleapis.com",
+        "alkalicore-pa.clients6.google.com",
+        "alkalimakersuite-pa.clients6.google.com",
+        "webchannel-alkalimakersuite-pa.clients6.google.com",
+        "geminiweb-pa.clients6.google.com",
+        "labs-pa.clients6.google.com",
+        "notebooklm-pa.clients6.google.com",
+        "aicode.googleapis.com",
+        "aida.googleapis.com",
+        "robinfrontend-pa.googleapis.com",
+        "aiplatform.googleapis.com",
+        "cloudaicompanion.googleapis.com",
+        "cloudaicompanion.sandbox.googleapis.com",
+        "aisandbox-pa.googleapis.com",
+        "jules-pa.googleapis.com",
+        "notebooklm-pa.googleapis.com",
+        "oauth2.googleapis.com",
+        "identitytoolkit.googleapis.com",
+        "securetoken.googleapis.com",
+        "www.googleapis.com",
+        "people.googleapis.com",
+        "ai.studio",
+        "generativeai.google",
+        "gemini.google",
         "labs.google",
         "flow.google",
+        "flow.google.com",
+        "flowmusic.app",
+        "flowmusic.google",
+        "notebooklm.google",
         "notebooklm.google.com",
+        "jules.google",
         "jules.google.com",
+        "accounts.gstatic.com",
+        "signin.google.com",
         "myaccount.google.com",
         "ogs.google.com",
         "accounts.youtube.com",
         "gds.google.com",
     ];
-    for &domain in ADDED_DOMAINS {
+    for &domain in TARGETED_DOMAINS {
         let already_proxied = routing.ai_domains.iter().any(|r| r.matches(domain))
             || routing
                 .custom_proxy_domains
