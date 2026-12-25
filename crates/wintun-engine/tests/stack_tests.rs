@@ -896,4 +896,14 @@ Configuration for interface "AgentAIProxy TUN"
     // Must not falsely match a longer address sharing the same prefix
     let prefix_only = "    IP Address:                           198.18.0.10\n";
     assert!(!show_addresses_contains_ip(prefix_only, "198.18.0.1"));
+
+    #[cfg(not(windows))]
+    {
+        assert!(
+            !WINTUN_ADAPTER_NAME.is_empty()
+                && WINTUN_ADAPTER_NAME.len() < 16
+                && !WINTUN_ADAPTER_NAME.contains(' '),
+            "Linux TUN adapter name `{WINTUN_ADAPTER_NAME}` must satisfy IFNAMSIZ (<16) and contain no spaces"
+        );
+    }
 }

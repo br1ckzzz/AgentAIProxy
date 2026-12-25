@@ -14,6 +14,7 @@ import {
 
 export interface DpiBypassCardProps {
   selectedService: AiService;
+  platform?: string;
   activeStrategy: DpiStrategy;
   dpiMode: DpiStrategy["mode"];
   dpiChunkSize: number;
@@ -35,6 +36,7 @@ export interface DpiBypassCardProps {
 
 export function DpiBypassCard({
   selectedService,
+  platform,
   activeStrategy,
   dpiMode,
   dpiChunkSize,
@@ -94,9 +96,11 @@ export function DpiBypassCard({
             <option value="tls_record_multi_chunk">TLS Multi-Chunk</option>
             <option value="tcp_multi_split">TCP Multi-Split</option>
             <option value="off">Выкл</option>
-            <option value="external_packet_engine" disabled>
-              External Packet Engine (WinDivert — недоступно в v1)
-            </option>
+            {platform !== "linux" && (
+              <option value="external_packet_engine" disabled>
+                External Packet Engine (WinDivert — недоступно в v1)
+              </option>
+            )}
           </select>
         </div>
 

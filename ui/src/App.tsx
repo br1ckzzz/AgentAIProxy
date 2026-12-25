@@ -22,6 +22,7 @@ import {
   saveGithubPat,
   saveRoutingRules,
   scanApps,
+  setAutostartSettings,
   setBridgeConnected,
   setKillSwitch,
   setProxyAllForeign,
@@ -44,6 +45,7 @@ import type {
   AppEntry,
   AppStateSnapshot,
   AutoRouteProgress,
+  AutostartBypassMode,
   DnsBenchRow,
   DnsServerConfig,
   LogEntry,
@@ -189,6 +191,7 @@ export function App() {
   const [includePrereleases, setIncludePrereleases] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [autostartBusy, setAutostartBusy] = useState(false);
   const notifiedUpdateVersionRef = useRef<string | null>(readNotifiedUpdateVersion());
   const manualUpdateCheckInFlightRef = useRef(false);
 
@@ -447,6 +450,41 @@ export function App() {
       await setTheme(theme);
     } catch (err) {
       notify("error", String(err));
+    }
+  };
+
+  const handleUpdateAutostart = async (next: {
+    enabled: boolean;
+    bypassMode: AutostartBypassMode;
+    minimized: boolean;
+  }) => {
+    setAutostartBusy(true);
+    try {
+      const saved = await setAutostartSettings(next);
+      setState((prev) =>
+        prev
+          ? {
+              ...prev,
+              autostart_enabled: saved.enabled,
+              autostart_bypass_mode: saved.bypass_mode,
+              autostart_minimized: saved.minimized,
+            }
+          : prev,
+      );
+      if (saved.enabled) {
+        notify(
+          "success",
+          saved.bypass_mode === "with_bypass"
+            ? "Автозапуск включён: программа будет стартовать с автоматическим обходом."
+            : "Автозапуск включён: программа будет стартовать в режиме ожидания без обхода.",
+        );
+      } else {
+        notify("info", "Автозапуск с системой выключен.");
+      }
+    } catch (err) {
+      notify("error", `Не удалось обновить автозапуск: ${String(err)}`);
+    } finally {
+      setAutostartBusy(false);
     }
   };
 
@@ -1068,6 +1106,12 @@ export function App() {
             onScanApps={refreshApps}
             onRefreshState={refreshState}
             onNotify={notify}
+            platform={state.platform}
+            autostartEnabled={Boolean(state.autostart_enabled)}
+            autostartBypassMode={state.autostart_bypass_mode ?? "without_bypass"}
+            autostartMinimized={state.autostart_minimized ?? true}
+            autostartBusy={autostartBusy}
+            onUpdateAutostart={(next) => void handleUpdateAutostart(next)}
           />
         )}
 
@@ -1098,6 +1142,12 @@ export function App() {
             onScanApps={refreshApps}
             onRefreshState={refreshState}
             onNotify={notify}
+            platform={state.platform}
+            autostartEnabled={Boolean(state.autostart_enabled)}
+            autostartBypassMode={state.autostart_bypass_mode ?? "without_bypass"}
+            autostartMinimized={state.autostart_minimized ?? true}
+            autostartBusy={autostartBusy}
+            onUpdateAutostart={(next) => void handleUpdateAutostart(next)}
           />
         )}
 

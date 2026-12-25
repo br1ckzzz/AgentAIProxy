@@ -233,10 +233,27 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    use std::collections::HashMap;
     use std::net::Ipv4Addr;
+    #[cfg(unix)]
+    use std::os::unix::io::{AsRawFd, BorrowedFd};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use crate::router::WINTUN_ADAPTER_NAME;
+    use crate::{Result, WintunError};
+
+    const INODE_CACHE_TTL: Duration = Duration::from_secs(4);
+    const INODE_CACHE_MAX_ENTRIES: usize = 512;
+
+    fn inode_cache() -> &'static Mutex<HashMap<String, (String, Instant)>> {
+        static CACHE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
 
     /// Resolves the owning executable basename for an IPv4 TCP connection on Linux via
-    /// `/proc/net/tcp` and `/proc/<pid>/fd/*` -> `/proc/<pid>/exe`.
+    /// `/proc/net/tcp` and `/proc/<pid>/fd/*` -> `/proc/<pid>/exe`, with a short-lived
+    /// `inode -> exe_name` TTL cache to avoid repeated full `/proc` scans on active flows.
     pub fn resolve_tcp_v4_owner_exe(
         local_ip: Ipv4Addr,
         local_port: u16,
@@ -260,9 +277,20 @@ mod imp {
                 break;
             }
         }
-        let target_link = format!("socket:[{}]", inode?);
+        let inode = inode?;
+        let now = Instant::now();
+
+        if let Ok(cache) = inode_cache().lock()
+            && let Some((name, ts)) = cache.get(&inode)
+            && now.duration_since(*ts) <= INODE_CACHE_TTL
+        {
+            return Some(name.clone());
+        }
+
+        let target_link = format!("socket:[{inode}]");
         let proc_dir = std::fs::read_dir("/proc").ok()?;
-        for entry in proc_dir.flatten() {
+        let mut resolved: Option<String> = None;
+        'outer: for entry in proc_dir.flatten() {
             let fname = entry.file_name();
             let Some(pid_str) = fname.to_str() else {
                 continue;
@@ -281,19 +309,106 @@ mod imp {
                     if let Ok(exe) = std::fs::read_link(entry.path().join("exe"))
                         && let Some(name) = exe.file_name()
                     {
-                        return Some(name.to_string_lossy().into_owned());
-                    }
-                    if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
+                        resolved = Some(name.to_string_lossy().into_owned());
+                    } else if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
                         let trimmed = comm.trim();
                         if !trimmed.is_empty() {
-                            return Some(trimmed.to_string());
+                            resolved = Some(trimmed.to_string());
                         }
                     }
-                    return None;
+                    break 'outer;
                 }
             }
         }
-        None
+
+        if let Some(ref name) = resolved
+            && let Ok(mut cache) = inode_cache().lock()
+        {
+            if cache.len() >= INODE_CACHE_MAX_ENTRIES {
+                cache.retain(|_, (_, ts)| now.duration_since(*ts) <= INODE_CACHE_TTL);
+                if cache.len() >= INODE_CACHE_MAX_ENTRIES {
+                    cache.clear();
+                }
+            }
+            cache.insert(inode, (name.clone(), now));
+        }
+
+        resolved
+    }
+
+    /// Binds an outbound IPv4 socket to the primary physical network interface on Linux via
+    /// `SO_BINDTODEVICE` so direct-bypass traffic can never loop back into `agentaiproxy0`.
+    ///
+    /// When `tun_if_index` is `None` (e.g., unprivileged tests) or `SO_BINDTODEVICE` returns
+    /// `EPERM`/`EACCES` without `CAP_NET_ADMIN`, this degrades gracefully instead of blocking bypass.
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    pub fn bind_ipv4_socket_to_physical_nic(
+        socket: BorrowedFd<'_>,
+        _dest_ip: Ipv4Addr,
+        tun_if_index: Option<u32>,
+    ) -> Result<()> {
+        if tun_if_index.is_none() {
+            return Ok(());
+        }
+        let Some(iface) = detect_primary_physical_iface() else {
+            return Ok(());
+        };
+        let Ok(c_iface) = std::ffi::CString::new(iface.as_str()) else {
+            return Ok(());
+        };
+        let bytes = c_iface.as_bytes_with_nul();
+        let len = libc::socklen_t::try_from(bytes.len())
+            .map_err(|_| WintunError::Route("interface name too long".into()))?;
+        // SAFETY: `socket` is a live borrowed Unix fd and `bytes` is a valid NUL-terminated
+        // interface name buffer of length `len`.
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                bytes.as_ptr().cast::<libc::c_void>(),
+                len,
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES)) {
+                return Ok(());
+            }
+            return Err(WintunError::Route(format!(
+                "setsockopt(SO_BINDTODEVICE={iface}) failed: {err}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn detect_primary_physical_iface() -> Option<String> {
+        let route_table = std::fs::read_to_string("/proc/net/route").ok()?;
+        let mut best: Option<(u32, String)> = None;
+        for line in route_table.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 7 {
+                continue;
+            }
+            let iface = cols[0];
+            let dest = cols[1];
+            let flags = u32::from_str_radix(cols[3], 16).unwrap_or(0);
+            let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
+            // RTF_UP = 0x1, default route has Destination == 00000000
+            if dest != "00000000"
+                || (flags & 0x1) == 0
+                || iface == "lo"
+                || iface == WINTUN_ADAPTER_NAME
+            {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(m, _)| metric < *m) {
+                best = Some((metric, iface.to_string()));
+            }
+        }
+        best.map(|(_, iface)| iface)
     }
 
     fn format_proc_addr(ip: Ipv4Addr, port: u16) -> String {
@@ -302,6 +417,6 @@ mod imp {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 pub use imp::bind_ipv4_socket_to_physical_nic;
 pub use imp::resolve_tcp_v4_owner_exe;

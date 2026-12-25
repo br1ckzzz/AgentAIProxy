@@ -15,6 +15,7 @@ import {
   updateAppPaths,
   verifyRepairApp,
 } from "../api/tauri";
+import { AutostartStrip } from "../components/AutostartStrip";
 import { HelpTip } from "../components/HelpTip";
 import { ModelResponseCard } from "../components/ModelResponseCard";
 import { RouteBanner } from "../components/RouteBanner";
@@ -24,6 +25,7 @@ import type {
   AppEntry,
   AppFamily,
   AutoRouteProgress,
+  AutostartBypassMode,
   ModelResponseCheckResult,
   RecoveryReport,
   RouteStateSnapshot,
@@ -64,6 +66,16 @@ interface AppsPageProps {
   onScanApps: () => Promise<void>;
   onRefreshState: () => Promise<void>;
   onNotify: (kind: "info" | "success" | "warn" | "error", text: string) => void;
+  platform?: string;
+  autostartEnabled?: boolean;
+  autostartBypassMode?: AutostartBypassMode;
+  autostartMinimized?: boolean;
+  autostartBusy?: boolean;
+  onUpdateAutostart?: (next: {
+    enabled: boolean;
+    bypassMode: AutostartBypassMode;
+    minimized: boolean;
+  }) => void;
 }
 
 const APP_FAMILIES: AppFamily[] = [
@@ -138,7 +150,14 @@ export function AppsPage({
   onScanApps,
   onRefreshState,
   onNotify,
+  platform,
+  autostartEnabled = false,
+  autostartBypassMode = "without_bypass",
+  autostartMinimized = true,
+  autostartBusy = false,
+  onUpdateAutostart,
 }: AppsPageProps) {
+  const isLinux = platform === "linux";
   const [filter, setFilter] = useState<AppFilter>("all");
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -997,6 +1016,17 @@ export function AppsPage({
         }
       />
 
+      {onUpdateAutostart && (
+        <AutostartStrip
+          enabled={autostartEnabled}
+          bypassMode={autostartBypassMode}
+          minimized={autostartMinimized}
+          platform={platform}
+          disabled={autostartBusy}
+          onUpdate={onUpdateAutostart}
+        />
+      )}
+
       {/* Add Custom App Modal */}
       {addModalOpen && (
         <div
@@ -1150,9 +1180,9 @@ export function AppsPage({
             </div>
 
             <p className="card-subtitle">
-              Операция работает полностью офлайн: отключит селективный PAC Windows, очистит
-              переменные прокси AgentAIProxy, остановит Split-Tunnel Wintun / NRPT и откатит
-              настройки приложений из резервных копий SHA-256.
+              {isLinux
+                ? "Операция работает полностью офлайн: отключит системный PAC (GNOME/KDE), очистит переменные прокси (~/.config/environment.d), остановит Split-Tunnel TUN / systemd-resolved и откатит настройки приложений из резервных копий SHA-256."
+                : "Операция работает полностью офлайн: отключит селективный PAC Windows, очистит переменные прокси AgentAIProxy, остановит Split-Tunnel Wintun / NRPT и откатит настройки приложений из резервных копий SHA-256."}
             </p>
 
             {recoveryPreview.actions.length === 0 ? (

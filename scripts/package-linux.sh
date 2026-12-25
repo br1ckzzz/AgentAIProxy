@@ -111,6 +111,9 @@ echo "Run directly: $APP_DIR/AgentAIProxy"
 EOF
 chmod 755 "$STAGE_DIR/install.sh"
 
+cp "$ROOT_DIR/scripts/restore-internet.sh" "$STAGE_DIR/restore-internet.sh"
+chmod 755 "$STAGE_DIR/restore-internet.sh"
+
 cat > "$STAGE_DIR/README-LINUX.txt" <<EOF
 AgentAIProxy v${VERSION} (Linux x86_64 test build)
 
@@ -119,13 +122,18 @@ System dependencies (Debian / Ubuntu):
   sudo apt install -y libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 librsvg2-2 zenity
 
 Optional dependencies:
-  - polkit (pkexec) for Split-TUN (/dev/net/tun) and Split-DNS (systemd-resolved / resolvectl)
+  - polkit (pkexec) for Split-TUN (/dev/net/tun, interface agentaiproxy0) and Split-DNS (systemd-resolved / resolvectl)
   - iproute2 (ip) for Split-TUN interface routing
 
+Auto-discovery of AI apps:
+  AgentAIProxy automatically scans \$PATH, /usr/bin, /usr/local/bin, /snap/bin, Flatpak exports,
+  /opt, ~/Applications (*.AppImage), ~/.local/bin, nvm/fnm/pnpm CLI directories, and ~/.config/*.
+  If a custom or versioned binary is installed elsewhere, attach it manually in the Apps tab.
+
 Quick start:
-  1. Optional: ./install.sh (adds menu entry and icon)
+  1. Optional: ./install.sh          (adds desktop menu entry and icon)
   2. Run:      ./AgentAIProxy
-  3. Recovery: ./AgentAIProxy --recover --dry-run
+  3. Recovery: ./restore-internet.sh (or ./AgentAIProxy --recover --dry-run)
 EOF
 
 echo "==> Creating archive ${DIST_DIR}/${PKG_NAME}.tar.gz"

@@ -174,6 +174,7 @@ export interface AutostartSettingsView {
 
 export interface AppStateSnapshot {
   version: string;
+  platform?: "windows" | "linux" | "macos" | string;
   theme: ThemeMode;
   ui_mode?: UiMode;
   check_prereleases: boolean;

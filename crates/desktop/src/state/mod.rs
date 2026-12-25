@@ -787,6 +787,7 @@ impl AppCoordinator {
 
         AppStateSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
+            platform: current_platform(),
             theme: cfg.theme,
             ui_mode: cfg.ui_mode,
             check_prereleases: cfg.check_prereleases,

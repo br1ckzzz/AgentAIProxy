@@ -707,7 +707,7 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     use serde::{Deserialize, Serialize};
 
@@ -718,6 +718,12 @@ mod imp {
         owned_pac_url: Option<String>,
         owned_proxy_env: Option<String>,
         owned_gnome_mode: bool,
+        #[serde(default)]
+        prev_gnome_mode: Option<String>,
+        #[serde(default)]
+        prev_gnome_autoconfig_url: Option<String>,
+        #[serde(default)]
+        owned_kde_pac: bool,
     }
 
     fn state_path() -> Result<PathBuf> {
@@ -765,6 +771,35 @@ mod imp {
         Ok(root.join("environment.d"))
     }
 
+    fn gsettings_get(schema: &str, key: &str) -> Option<String> {
+        let out = Command::new("gsettings")
+            .args(["get", schema, key])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Some(raw.trim_matches('\'').to_string())
+    }
+
+    fn notify_kde_kio_reload() {
+        let _ = Command::new("dbus-send")
+            .args([
+                "--type=signal",
+                "/KIO/Scheduler",
+                "org.kde.KIO.Scheduler.reparseSlaveConfiguration",
+                "string:",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
     pub fn enable_selective_pac(port: u16) -> Result<()> {
         if port == 0 {
             return Err(AppManagerError::InvalidInput(
@@ -773,17 +808,28 @@ mod imp {
         }
         let url = format!("http://127.0.0.1:{port}/proxy.pac");
         let mut st = load_state();
+        if !st.owned_gnome_mode {
+            st.prev_gnome_mode = gsettings_get("org.gnome.system.proxy", "mode");
+            st.prev_gnome_autoconfig_url =
+                gsettings_get("org.gnome.system.proxy", "autoconfig-url");
+        }
         let gnome_ok = Command::new("gsettings")
             .args(["set", "org.gnome.system.proxy", "mode", "auto"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
         if gnome_ok {
             let _ = Command::new("gsettings")
                 .args(["set", "org.gnome.system.proxy", "autoconfig-url", &url])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status();
             st.owned_gnome_mode = true;
         }
-        // Best-effort KDE Plasma PAC config
+        // Best-effort KDE Plasma PAC config + DBus KIO reload
         for kw in ["kwriteconfig6", "kwriteconfig5"] {
             if Command::new(kw)
                 .args([
@@ -795,6 +841,9 @@ mod imp {
                     "ProxyType",
                     "2",
                 ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status()
                 .is_ok_and(|s| s.success())
             {
@@ -808,7 +857,12 @@ mod imp {
                         "Proxy Config Script",
                         &url,
                     ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .status();
+                st.owned_kde_pac = true;
+                notify_kde_kio_reload();
                 break;
             }
         }
@@ -822,17 +876,40 @@ mod imp {
 
     pub fn disable_owned_pac_no_notify() -> Result<bool> {
         let mut st = load_state();
-        let had = st.owned_pac_url.take().is_some();
+        let owned_url = st.owned_pac_url.take();
+        let had = owned_url.is_some();
         if st.owned_gnome_mode {
-            let _ = Command::new("gsettings")
-                .args(["set", "org.gnome.system.proxy", "mode", "none"])
-                .status();
-            let _ = Command::new("gsettings")
-                .args(["set", "org.gnome.system.proxy", "autoconfig-url", ""])
-                .status();
+            let current_url = gsettings_get("org.gnome.system.proxy", "autoconfig-url");
+            let still_ours = current_url.as_deref() == owned_url.as_deref()
+                || current_url.as_deref().is_some_and(|u| {
+                    u.starts_with("http://127.0.0.1:") && u.ends_with("/proxy.pac")
+                });
+            if still_ours {
+                let restore_mode = st.prev_gnome_mode.as_deref().unwrap_or("none");
+                let restore_url = st.prev_gnome_autoconfig_url.as_deref().unwrap_or("");
+                let _ = Command::new("gsettings")
+                    .args(["set", "org.gnome.system.proxy", "mode", restore_mode])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = Command::new("gsettings")
+                    .args([
+                        "set",
+                        "org.gnome.system.proxy",
+                        "autoconfig-url",
+                        restore_url,
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             st.owned_gnome_mode = false;
+            st.prev_gnome_mode = None;
+            st.prev_gnome_autoconfig_url = None;
         }
-        if had {
+        if had || st.owned_kde_pac {
             for kw in ["kwriteconfig6", "kwriteconfig5"] {
                 if Command::new(kw)
                     .args([
@@ -844,12 +921,17 @@ mod imp {
                         "ProxyType",
                         "0",
                     ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .status()
                     .is_ok_and(|s| s.success())
                 {
+                    notify_kde_kio_reload();
                     break;
                 }
             }
+            st.owned_kde_pac = false;
             let _ = save_state(&st);
         }
         Ok(had)
@@ -902,6 +984,24 @@ mod imp {
             }
         }
         if removed {
+            let _ = Command::new("systemctl")
+                .args([
+                    "--user",
+                    "unset-environment",
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                    "NO_PROXY",
+                    "no_proxy",
+                    "NODE_USE_ENV_PROXY",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
             let _ = save_state(&st);
         }
         Ok(removed)

@@ -193,10 +193,23 @@ pub struct AutostartSettingsView {
     pub minimized: bool,
 }
 
+/// Returns the compile-time OS platform identifier exposed to the UI (`"windows"`, `"linux"`, or `"macos"`).
+pub fn current_platform() -> String {
+    if cfg!(target_os = "linux") {
+        "linux".to_string()
+    } else if cfg!(target_os = "macos") {
+        "macos".to_string()
+    } else {
+        "windows".to_string()
+    }
+}
+
 /// Aggregate application state returned by `get_app_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppStateSnapshot {
     pub version: String,
+    #[serde(default = "current_platform")]
+    pub platform: String,
     pub theme: ThemeMode,
     #[serde(default)]
     pub ui_mode: UiMode,

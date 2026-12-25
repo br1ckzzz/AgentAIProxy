@@ -1,5 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(unix)]
+use std::os::unix::io::AsFd;
 #[cfg(windows)]
 use std::os::windows::io::AsSocket;
 use std::path::Path;
@@ -24,9 +26,9 @@ use tokio::net::{TcpSocket as TokioTcpSocket, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 use crate::pid::resolve_tcp_v4_owner_exe;
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 use crate::pid::{bind_ipv4_socket_to_physical_nic, resolve_tcp_v4_owner_exe};
 
 /// Shared MTU for the Wintun virtual adapter and `smoltcp` IP interface.
@@ -43,6 +45,7 @@ const MAX_ACTIVE_FLOWS: usize = 4096;
 /// Browsers and heavy non-AI desktop apps automatically bypassed out the physical NIC
 /// when `allowed_exes` is `None` (browsers use the extension / selective PAC instead).
 pub const DEFAULT_TUN_EXCLUDED_EXES: &[&str] = &[
+    // Windows binaries
     "chrome.exe",
     "opera.exe",
     "opera_gx.exe",
@@ -65,6 +68,30 @@ pub const DEFAULT_TUN_EXCLUDED_EXES: &[&str] = &[
     "googledrivesync.exe",
     "googleupdate.exe",
     "microsoftedgeupdate.exe",
+    // Linux binaries (no `.exe` suffix)
+    "chrome",
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "google-chrome-stable",
+    "opera",
+    "msedge",
+    "microsoft-edge",
+    "firefox",
+    "firefox-esr",
+    "firefox-bin",
+    "brave",
+    "brave-browser",
+    "vivaldi-bin",
+    "yandex-browser",
+    "waterfox",
+    "librewolf",
+    "steam",
+    "steamwebhelper",
+    "discord",
+    "telegram-desktop",
+    "telegram",
+    "qbittorrent",
 ];
 
 /// Packet-level routing decision for an inbound IPv4 packet on the TUN interface.
@@ -915,7 +942,10 @@ async fn run_direct_bypass_relay(
     #[cfg(windows)]
     bind_ipv4_socket_to_physical_nic(sock.as_socket(), real_ip, tun_if_index)
         .map_err(|e| format!("physical NIC socket bind failed: {e}"))?;
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    bind_ipv4_socket_to_physical_nic(sock.as_fd(), real_ip, tun_if_index)
+        .map_err(|e| format!("physical NIC socket bind failed: {e}"))?;
+    #[cfg(not(any(windows, unix)))]
     let _ = tun_if_index;
 
     let stream = timeout(

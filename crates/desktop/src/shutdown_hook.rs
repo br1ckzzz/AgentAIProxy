@@ -264,57 +264,150 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::thread::{self, JoinHandle};
 
-    struct HookSlot {
-        ran: AtomicBool,
-        callback: Box<dyn Fn() + Send + Sync>,
+    /// Write end of the async-signal-safe self-pipe (`-1` when no hook is installed).
+    static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
+
+    const SIGNAL_BYTE: u8 = b'S';
+    const STOP_BYTE: u8 = b'Q';
+
+    /// Async-signal-safe Unix shutdown hook using a self-pipe and a dedicated watcher thread.
+    ///
+    /// The C signal handler ONLY calls POSIX async-signal-safe `libc::write(fd, &SIGNAL_BYTE, 1)`
+    /// (zero locks, zero allocations, zero Rust callbacks in signal context). The watcher thread
+    /// wakes up on the read end and executes `on_session_end` safely in normal thread context.
+    pub struct ShutdownHookGuard {
+        write_fd: i32,
+        worker: Option<JoinHandle<()>>,
     }
-
-    static SLOT: OnceLock<Mutex<Option<Arc<HookSlot>>>> = OnceLock::new();
-
-    fn slot_mutex() -> &'static Mutex<Option<Arc<HookSlot>>> {
-        SLOT.get_or_init(|| Mutex::new(None))
-    }
-
-    pub struct ShutdownHookGuard;
 
     impl ShutdownHookGuard {
         #[allow(unsafe_code)]
         pub fn install(on_session_end: impl Fn() + Send + Sync + 'static) -> Option<Self> {
-            let slot = Arc::new(HookSlot {
-                ran: AtomicBool::new(false),
-                callback: Box::new(on_session_end),
-            });
-            {
-                let mut guard = slot_mutex().lock().unwrap_or_else(|p| p.into_inner());
-                *guard = Some(slot);
-            }
             #[cfg(unix)]
-            // SAFETY: Registering a C-ABI signal handler for SIGTERM/SIGINT/SIGHUP.
-            unsafe {
-                let _ = libc::signal(
-                    libc::SIGTERM,
-                    unix_shutdown_handler as *const () as libc::sighandler_t,
-                );
-                let _ = libc::signal(
-                    libc::SIGINT,
-                    unix_shutdown_handler as *const () as libc::sighandler_t,
-                );
-                let _ = libc::signal(
-                    libc::SIGHUP,
-                    unix_shutdown_handler as *const () as libc::sighandler_t,
-                );
+            {
+                let mut fds = [-1i32; 2];
+                // SAFETY: `fds` is a valid 2-element `c_int` array for `libc::pipe`.
+                if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                    return None;
+                }
+                let read_fd = fds[0];
+                let write_fd = fds[1];
+
+                // Set write end non-blocking so the signal handler can never block.
+                // SAFETY: `write_fd` is a valid pipe file descriptor owned by this guard.
+                unsafe {
+                    let flags = libc::fcntl(write_fd, libc::F_GETFL);
+                    if flags >= 0 {
+                        let _ = libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    }
+                    let _ = libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    let _ = libc::fcntl(write_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+
+                SIGNAL_PIPE_WR.store(write_fd, Ordering::SeqCst);
+
+                let worker = thread::Builder::new()
+                    .name("unix-shutdown-hook".into())
+                    .spawn(move || {
+                        let mut byte = 0u8;
+                        loop {
+                            // SAFETY: `read_fd` is owned exclusively by this worker thread until closed below.
+                            let n = unsafe {
+                                libc::read(read_fd, (&raw mut byte).cast::<libc::c_void>(), 1)
+                            };
+                            if n > 0 {
+                                if byte == SIGNAL_BYTE {
+                                    on_session_end();
+                                }
+                                break;
+                            }
+                            if n == 0 {
+                                break;
+                            }
+                            let err = std::io::Error::last_os_error();
+                            if err.raw_os_error() == Some(libc::EINTR) {
+                                continue;
+                            }
+                            break;
+                        }
+                        // SAFETY: Closing our owned read end before exiting the thread.
+                        unsafe {
+                            let _ = libc::close(read_fd);
+                        }
+                    })
+                    .ok()?;
+
+                // SAFETY: Installing a POSIX async-signal-safe C handler that only writes 1 byte to a non-blocking pipe.
+                unsafe {
+                    let _ = libc::signal(
+                        libc::SIGTERM,
+                        unix_shutdown_handler as *const () as libc::sighandler_t,
+                    );
+                    let _ = libc::signal(
+                        libc::SIGINT,
+                        unix_shutdown_handler as *const () as libc::sighandler_t,
+                    );
+                    let _ = libc::signal(
+                        libc::SIGHUP,
+                        unix_shutdown_handler as *const () as libc::sighandler_t,
+                    );
+                }
+
+                Some(Self {
+                    write_fd,
+                    worker: Some(worker),
+                })
             }
-            Some(Self)
+            #[cfg(not(unix))]
+            {
+                let _ = on_session_end;
+                Some(Self {
+                    write_fd: -1,
+                    worker: None,
+                })
+            }
         }
     }
 
     impl Drop for ShutdownHookGuard {
+        #[allow(unsafe_code)]
         fn drop(&mut self) {
-            if let Ok(mut guard) = slot_mutex().lock() {
-                *guard = None;
+            #[cfg(unix)]
+            {
+                // Restore default signal handlers and detach global pipe fd before waking worker.
+                let _ = SIGNAL_PIPE_WR.compare_exchange(
+                    self.write_fd,
+                    -1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                // SAFETY: Restoring `SIG_DFL` for signals previously registered by `install`.
+                unsafe {
+                    let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                    let _ = libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    let _ = libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                }
+                if self.write_fd >= 0 {
+                    let stop = STOP_BYTE;
+                    // SAFETY: `self.write_fd` is valid and owned by this guard; writing 1 byte wakes `read()`.
+                    unsafe {
+                        let _ =
+                            libc::write(self.write_fd, (&raw const stop).cast::<libc::c_void>(), 1);
+                    }
+                }
+                if let Some(worker) = self.worker.take() {
+                    let _ = worker.join();
+                }
+                if self.write_fd >= 0 {
+                    // SAFETY: Worker has exited and global fd is detached; closing write end once.
+                    unsafe {
+                        let _ = libc::close(self.write_fd);
+                    }
+                    self.write_fd = -1;
+                }
             }
         }
     }
@@ -322,11 +415,36 @@ mod imp {
     #[cfg(unix)]
     #[allow(unsafe_code)]
     extern "C" fn unix_shutdown_handler(_sig: libc::c_int) {
-        if let Ok(guard) = slot_mutex().try_lock()
-            && let Some(slot) = guard.as_ref()
-            && !slot.ran.swap(true, Ordering::SeqCst)
-        {
-            (slot.callback)();
+        let fd = SIGNAL_PIPE_WR.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let b = SIGNAL_BYTE;
+            // SAFETY: `libc::write` to a non-blocking pipe fd is POSIX async-signal-safe.
+            unsafe {
+                let _ = libc::write(fd, (&raw const b).cast::<libc::c_void>(), 1);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use super::*;
+
+        #[test]
+        fn shutdown_hook_installs_and_drops_cleanly() {
+            let called = Arc::new(AtomicBool::new(false));
+            let called_clone = Arc::clone(&called);
+            let guard = ShutdownHookGuard::install(move || {
+                called_clone.store(true, Ordering::SeqCst);
+            });
+            assert!(guard.is_some(), "shutdown hook pipe must initialize");
+            drop(guard);
+            assert!(
+                !called.load(Ordering::SeqCst),
+                "normal Drop must not fire shutdown callback"
+            );
         }
     }
 }

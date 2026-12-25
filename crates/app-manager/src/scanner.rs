@@ -81,9 +81,49 @@ impl ScanRoots {
             }
         }
         if let Some(ref home) = user_profile {
-            let local_bin = home.join(".local").join("bin");
-            if !path_dirs.contains(&local_bin) {
-                path_dirs.push(local_bin);
+            for rel in [
+                home.join(".local").join("bin"),
+                home.join(".local")
+                    .join("share")
+                    .join("flatpak")
+                    .join("exports")
+                    .join("bin"),
+                home.join(".local").join("share").join("pnpm"),
+                home.join(".npm-global").join("bin"),
+                home.join(".cargo").join("bin"),
+            ] {
+                if !path_dirs.contains(&rel) {
+                    path_dirs.push(rel);
+                }
+            }
+            // Add newest nvm / fnm Node bin directories so CLI tools installed under Node managers
+            // are discovered even when launched from a GUI desktop entry without shell rc PATH.
+            for nvm_root in [
+                home.join(".nvm").join("versions").join("node"),
+                home.join(".local")
+                    .join("share")
+                    .join("fnm")
+                    .join("node-versions"),
+            ] {
+                if let Ok(entries) = std::fs::read_dir(&nvm_root) {
+                    let mut versions: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir())
+                        .collect();
+                    versions.sort();
+                    versions.reverse();
+                    for ver_dir in versions.into_iter().take(2) {
+                        for candidate in [
+                            ver_dir.join("bin"),
+                            ver_dir.join("installation").join("bin"),
+                        ] {
+                            if candidate.is_dir() && !path_dirs.contains(&candidate) {
+                                path_dirs.push(candidate);
+                            }
+                        }
+                    }
+                }
             }
         }
         let backup_dir = appdata
@@ -225,58 +265,79 @@ pub fn scan_installed_apps_in(
 
 #[cfg(not(windows))]
 fn apply_linux_discovery_overrides(roots: &ScanRoots, entries: &mut [AppEntry]) {
-    let linux_specs: &[(&str, &[&str], Option<&str>)] = &[
+    // (app_id, binary/flatpak names, AppImage prefixes, relative config path under XDG_CONFIG_HOME)
+    let linux_specs: &[(&str, &[&str], &[&str], Option<&str>)] = &[
         (
             "google-antigravity",
             &["antigravity", "Antigravity"],
+            &["antigravity"],
             Some("Antigravity/User/settings.json"),
         ),
         (
             "antigravity-ide",
             &["antigravity-ide", "antigravity"],
+            &["antigravity-ide", "antigravity"],
             Some("Antigravity IDE/User/settings.json"),
         ),
-        ("antigravity-manager", &["antigravity-manager"], None),
         (
             "cursor",
-            &["cursor", "Cursor"],
+            &["cursor", "Cursor", "com.cursor.Cursor"],
+            &["cursor"],
             Some("Cursor/User/settings.json"),
         ),
         (
             "vscode",
-            &["code", "code-oss"],
+            &["code", "code-oss", "com.visualstudio.code"],
+            &["vscode", "code"],
             Some("Code/User/settings.json"),
         ),
         (
             "windsurf",
             &["windsurf", "Windsurf"],
+            &["windsurf"],
             Some("Windsurf/User/settings.json"),
         ),
         (
             "vscodium",
-            &["codium", "vscodium"],
+            &["codium", "vscodium", "com.vscodium.codium"],
+            &["vscodium", "codium"],
             Some("VSCodium/User/settings.json"),
         ),
-        ("codex-desktop", &["codex-desktop", "Codex"], None),
-        ("claude-desktop", &["claude-desktop", "Claude"], None),
-        ("gemini-desktop", &["gemini-desktop", "Gemini"], None),
-        ("codex-cli", &["codex"], None),
-        ("claude-code", &["claude"], None),
-        ("gemini-cli", &["gemini"], None),
-        ("opencode", &["opencode"], None),
-        ("git", &["git"], None),
+        (
+            "codex-desktop",
+            &["codex-desktop", "Codex"],
+            &["codex"],
+            None,
+        ),
+        (
+            "claude-desktop",
+            &["claude-desktop", "Claude"],
+            &["claude"],
+            None,
+        ),
+        (
+            "gemini-desktop",
+            &["gemini-desktop", "Gemini"],
+            &["gemini"],
+            None,
+        ),
+        ("codex-cli", &["codex"], &[], None),
+        ("claude-code", &["claude"], &[], None),
+        ("gemini-cli", &["gemini"], &[], None),
+        ("opencode", &["opencode"], &[], None),
     ];
 
     for entry in entries.iter_mut() {
         if entry.custom {
             continue;
         }
-        let Some((_, names, config_rel)) = linux_specs.iter().find(|(id, _, _)| *id == entry.id)
+        let Some((_, names, appimage_prefixes, config_rel)) =
+            linux_specs.iter().find(|(id, _, _, _)| *id == entry.id)
         else {
             continue;
         };
         if !entry.installed
-            && let Some(found) = find_linux_binary(roots, names)
+            && let Some(found) = find_linux_binary(roots, names, appimage_prefixes)
         {
             entry.exe_path = Some(found);
             entry.installed = true;
@@ -290,7 +351,11 @@ fn apply_linux_discovery_overrides(roots: &ScanRoots, entries: &mut [AppEntry]) 
 }
 
 #[cfg(not(windows))]
-fn find_linux_binary(roots: &ScanRoots, names: &[&str]) -> Option<PathBuf> {
+fn find_linux_binary(
+    roots: &ScanRoots,
+    names: &[&str],
+    appimage_prefixes: &[&str],
+) -> Option<PathBuf> {
     let found = find_in_path(roots, names);
     if let Some(first) = found.into_iter().next() {
         return Some(first);
@@ -300,10 +365,41 @@ fn find_linux_binary(roots: &ScanRoots, names: &[&str]) -> Option<PathBuf> {
             for candidate in [
                 opt.join(name).join(name),
                 opt.join(name.to_ascii_lowercase()).join(name),
+                opt.join(name.to_ascii_lowercase())
+                    .join(name.to_ascii_lowercase()),
             ] {
                 if candidate.is_file() {
                     return Some(candidate);
                 }
+            }
+        }
+    }
+    if !appimage_prefixes.is_empty()
+        && let Some(ref home) = roots.user_profile
+    {
+        for dir in [
+            home.join("Applications"),
+            home.join(".local").join("bin"),
+            home.join(".local").join("share").join("AppImage"),
+        ] {
+            let Ok(read_dir) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut matches: Vec<PathBuf> = read_dir
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name().and_then(|n| n.to_str()).is_some_and(|fname| {
+                            let lower = fname.to_ascii_lowercase();
+                            lower.ends_with(".appimage")
+                                && appimage_prefixes.iter().any(|pref| lower.starts_with(pref))
+                        })
+                })
+                .collect();
+            matches.sort();
+            if let Some(latest) = matches.pop() {
+                return Some(latest);
             }
         }
     }

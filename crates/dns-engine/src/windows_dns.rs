@@ -331,54 +331,101 @@ pub async fn apply_session_nrpt(domains: &[String], local_dns_port: u16) -> Resu
         return Ok(());
     }
 
-    // Prefer `systemd-resolved` (`resolvectl`) routing domains on the `AgentAIProxy` TUN link
-    // or default active link.
-    let link = detect_linux_dns_link().await;
-    if let Some(ref iface) = link {
-        let mut dns_cmd = Command::new("resolvectl");
-        dns_cmd
-            .args(["dns", iface, "127.0.0.1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let dns_ok = timeout(PS_TIMEOUT, dns_cmd.output())
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .is_some_and(|o| o.status.success());
-
-        if dns_ok {
-            let mut dom_cmd = Command::new("resolvectl");
-            dom_cmd.arg("domain").arg(iface);
-            for d in &clean_domains {
-                dom_cmd.arg(d);
+    // 1. Prefer `systemd-resolved` (`resolvectl`) bound ONLY to our TUN link (`agentaiproxy0`)
+    //    with `default-route false`, so the primary physical adapter (`eth0`/`wlan0`) and `~.` are
+    //    never disturbed.
+    if is_systemd_resolved_active() {
+        if Path::new("/sys/class/net").join(LINUX_TUN_IFACE).exists() {
+            let dns_ok = run_resolvectl_async(&["dns", LINUX_TUN_IFACE, "127.0.0.1"]).await;
+            if dns_ok {
+                let mut dom_args: Vec<String> = vec!["domain".into(), LINUX_TUN_IFACE.into()];
+                for d in &clean_domains {
+                    let trimmed = d.trim().trim_start_matches('.').trim_start_matches('~');
+                    if !trimmed.is_empty() {
+                        dom_args.push(format!("~{trimmed}"));
+                    }
+                }
+                let dom_refs: Vec<&str> = dom_args.iter().map(String::as_str).collect();
+                if run_resolvectl_async(&dom_refs).await {
+                    let _ =
+                        run_resolvectl_async(&["default-route", LINUX_TUN_IFACE, "false"]).await;
+                    let _ = run_resolvectl_async(&["flush-caches"]).await;
+                    save_linux_dns_state(&LinuxDnsState {
+                        mode: LinuxDnsMode::ResolvedTun,
+                        iface: Some(LINUX_TUN_IFACE.to_string()),
+                        prev_dns: Vec::new(),
+                        prev_domains: Vec::new(),
+                        resolv_written_sha256: None,
+                    });
+                    return Ok(());
+                }
             }
-            dom_cmd
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            let out = timeout(PS_TIMEOUT, dom_cmd.output())
+        } else if let Some(iface) = detect_linux_default_link().await {
+            // SmartDNS without TUN: preserve previous DNS/domains and keep `~.` default route.
+            let prev_dns = run_resolvectl_dns_for_link(&iface)
                 .await
-                .map_err(|_| DnsError::Timeout)?
-                .map_err(DnsError::Io)?;
-            if out.status.success() {
-                return Ok(());
+                .map(|(mut v4, v6)| {
+                    v4.extend(v6);
+                    v4
+                })
+                .unwrap_or_default();
+            let prev_domains = run_resolvectl_domains_for_link(&iface)
+                .await
+                .unwrap_or_default();
+
+            if run_resolvectl_async(&["dns", &iface, "127.0.0.1"]).await {
+                let mut dom_args: Vec<String> = vec!["domain".into(), iface.clone(), "~.".into()];
+                for d in &clean_domains {
+                    let trimmed = d.trim().trim_start_matches('.').trim_start_matches('~');
+                    if !trimmed.is_empty() {
+                        dom_args.push(format!("~{trimmed}"));
+                    }
+                }
+                let dom_refs: Vec<&str> = dom_args.iter().map(String::as_str).collect();
+                if run_resolvectl_async(&dom_refs).await {
+                    let _ = run_resolvectl_async(&["flush-caches"]).await;
+                    save_linux_dns_state(&LinuxDnsState {
+                        mode: LinuxDnsMode::ResolvedLink,
+                        iface: Some(iface),
+                        prev_dns,
+                        prev_domains,
+                        resolv_written_sha256: None,
+                    });
+                    return Ok(());
+                }
             }
         }
     }
 
-    // Fallback: backup `/etc/resolv.conf` and prepend `nameserver 127.0.0.1` with owner marker.
+    // 2. Fallback: `/etc/resolv.conf` — never silently clobber a symlink owned by an external manager.
     const RESOLV_CONF: &str = "/etc/resolv.conf";
     const BACKUP_CONF: &str = "/etc/resolv.conf.agentaiproxy.bak";
     const MARKER: &str = "# AgentAIProxy managed";
+    if let Ok(meta) = std::fs::symlink_metadata(RESOLV_CONF)
+        && meta.file_type().is_symlink()
+    {
+        return Err(DnsError::WindowsDns(
+            "/etc/resolv.conf is a symlink managed by an external DNS service (systemd-resolved / NetworkManager / openresolv); enable systemd-resolved or start Split-TUN so resolvectl can bind to agentaiproxy0".to_string(),
+        ));
+    }
     let current = std::fs::read_to_string(RESOLV_CONF).unwrap_or_default();
     if !current.contains(MARKER) && Path::new(RESOLV_CONF).is_file() {
         let _ = std::fs::copy(RESOLV_CONF, BACKUP_CONF);
     }
-    let updated = format!("{MARKER}\nnameserver 127.0.0.1\n{current}");
-    std::fs::write(RESOLV_CONF, updated)?;
+    let base_body = if current.contains(MARKER) {
+        std::fs::read_to_string(BACKUP_CONF).unwrap_or_default()
+    } else {
+        current
+    };
+    let updated = format!("{MARKER}\nnameserver 127.0.0.1\n{base_body}");
+    std::fs::write(RESOLV_CONF, &updated)?;
+    save_linux_dns_state(&LinuxDnsState {
+        mode: LinuxDnsMode::ResolvConf,
+        iface: None,
+        prev_dns: Vec::new(),
+        prev_domains: Vec::new(),
+        resolv_written_sha256: Some(simple_sha256_hex(updated.as_bytes())),
+    });
     Ok(())
 }
 
@@ -566,16 +613,7 @@ pub async fn remove_owned_nrpt() -> Result<()> {
 
 #[cfg(not(windows))]
 pub async fn remove_owned_nrpt() -> Result<()> {
-    if let Some(iface) = detect_linux_dns_link().await {
-        let mut cmd = Command::new("resolvectl");
-        cmd.args(["revert", &iface])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let _ = timeout(PS_TIMEOUT, cmd.output()).await;
-    }
-    restore_linux_resolv_conf_backup();
+    let _ = tokio::task::spawn_blocking(|| remove_owned_linux_split_dns_sync(true)).await;
     Ok(())
 }
 
@@ -1047,10 +1085,133 @@ async fn run_resolvectl_dns_for_link(iface: &str) -> Option<(Vec<String>, Vec<St
 }
 
 #[cfg(not(windows))]
-async fn detect_linux_dns_link() -> Option<String> {
-    if Path::new("/sys/class/net/AgentAIProxy").exists() {
-        return Some("AgentAIProxy".to_string());
+const LINUX_TUN_IFACE: &str = "agentaiproxy0";
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+enum LinuxDnsMode {
+    #[default]
+    None,
+    ResolvedTun,
+    ResolvedLink,
+    ResolvConf,
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct LinuxDnsState {
+    mode: LinuxDnsMode,
+    iface: Option<String>,
+    prev_dns: Vec<String>,
+    prev_domains: Vec<String>,
+    resolv_written_sha256: Option<String>,
+}
+
+#[cfg(not(windows))]
+fn linux_dns_state_paths() -> [PathBuf; 2] {
+    [
+        PathBuf::from("/var/lib/AgentAIProxy/linux-dns-state.json"),
+        PathBuf::from("/tmp/agentaiproxy-linux-dns-state.json"),
+    ]
+}
+
+#[cfg(not(windows))]
+fn load_linux_dns_state() -> Option<LinuxDnsState> {
+    for p in linux_dns_state_paths() {
+        if let Ok(raw) = std::fs::read_to_string(&p)
+            && let Ok(st) = serde_json::from_str::<LinuxDnsState>(&raw)
+            && st.mode != LinuxDnsMode::None
+        {
+            return Some(st);
+        }
     }
+    None
+}
+
+#[cfg(not(windows))]
+fn save_linux_dns_state(state: &LinuxDnsState) {
+    let Ok(bytes) = serde_json::to_vec_pretty(state) else {
+        return;
+    };
+    for p in linux_dns_state_paths() {
+        if let Some(parent) = p.parent()
+            && std::fs::create_dir_all(parent).is_ok()
+            && std::fs::write(&p, &bytes).is_ok()
+        {
+            return;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn clear_linux_dns_state() {
+    for p in linux_dns_state_paths() {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[cfg(not(windows))]
+fn simple_sha256_hex(data: &[u8]) -> String {
+    // Lightweight FNV-1a 128-bit fingerprint (avoids pulling sha2 into dns-engine) formatted as hex.
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in data {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= u64::from(b);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+#[cfg(not(windows))]
+fn is_systemd_resolved_active() -> bool {
+    std::process::Command::new("resolvectl")
+        .arg("status")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(windows))]
+async fn run_resolvectl_async(args: &[&str]) -> bool {
+    let mut cmd = Command::new("resolvectl");
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    timeout(PS_TIMEOUT, cmd.output())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_some_and(|o| o.status.success())
+}
+
+#[cfg(not(windows))]
+async fn run_resolvectl_domains_for_link(iface: &str) -> Option<Vec<String>> {
+    let mut cmd = Command::new("resolvectl");
+    cmd.args(["domain", iface])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let out = timeout(Duration::from_secs(3), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (_, rhs) = text.split_once(':')?;
+    Some(rhs.split_whitespace().map(ToString::to_string).collect())
+}
+
+#[cfg(not(windows))]
+async fn detect_linux_default_link() -> Option<String> {
     let mut cmd = Command::new("ip");
     cmd.args(["-o", "route", "show", "default"])
         .stdin(Stdio::null())
@@ -1068,14 +1229,103 @@ async fn detect_linux_dns_link() -> Option<String> {
     let mut parts = text.split_whitespace();
     while let Some(tok) = parts.next() {
         if tok == "dev" {
-            return parts.next().map(ToString::to_string);
+            let candidate = parts.next()?;
+            if candidate != LINUX_TUN_IFACE {
+                return Some(candidate.to_string());
+            }
         }
     }
     None
 }
 
 #[cfg(not(windows))]
+pub(crate) fn has_owned_linux_split_dns() -> bool {
+    if load_linux_dns_state().is_some() {
+        return true;
+    }
+    if Path::new("/sys/class/net").join(LINUX_TUN_IFACE).exists()
+        && let Ok(out) = std::process::Command::new("resolvectl")
+            .args(["status", LINUX_TUN_IFACE])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        && out.status.success()
+        && String::from_utf8_lossy(&out.stdout).contains("127.0.0.1")
+    {
+        return true;
+    }
+    std::fs::read_to_string("/etc/resolv.conf").is_ok_and(|c| c.contains("# AgentAIProxy managed"))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn remove_owned_linux_split_dns_sync(flush_cache: bool) -> bool {
+    let state = load_linux_dns_state();
+    let had = state.is_some() || has_owned_linux_split_dns();
+    let run_sync = |args: &[&str]| {
+        let _ = std::process::Command::new("resolvectl")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    };
+
+    if let Some(st) = &state {
+        match st.mode {
+            LinuxDnsMode::ResolvedTun => {
+                let iface = st.iface.as_deref().unwrap_or(LINUX_TUN_IFACE);
+                run_sync(&["revert", iface]);
+            }
+            LinuxDnsMode::ResolvedLink => {
+                if let Some(iface) = st.iface.as_deref() {
+                    if st.prev_dns.is_empty() && st.prev_domains.is_empty() {
+                        run_sync(&["revert", iface]);
+                    } else {
+                        if !st.prev_dns.is_empty() {
+                            let mut args: Vec<&str> = vec!["dns", iface];
+                            args.extend(st.prev_dns.iter().map(String::as_str));
+                            run_sync(&args);
+                        } else {
+                            run_sync(&["dns", iface, ""]);
+                        }
+                        if !st.prev_domains.is_empty() {
+                            let mut args: Vec<&str> = vec!["domain", iface];
+                            args.extend(st.prev_domains.iter().map(String::as_str));
+                            run_sync(&args);
+                        } else {
+                            run_sync(&["domain", iface, ""]);
+                        }
+                    }
+                }
+            }
+            LinuxDnsMode::ResolvConf => {
+                restore_linux_resolv_conf_backup_checked(st.resolv_written_sha256.as_deref());
+            }
+            LinuxDnsMode::None => {}
+        }
+    } else {
+        if Path::new("/sys/class/net").join(LINUX_TUN_IFACE).exists() {
+            run_sync(&["revert", LINUX_TUN_IFACE]);
+        }
+        restore_linux_resolv_conf_backup_checked(None);
+    }
+
+    clear_linux_dns_state();
+    if flush_cache || had {
+        run_sync(&["flush-caches"]);
+    }
+    had
+}
+
+#[cfg(not(windows))]
 fn restore_linux_resolv_conf_backup() {
+    let expected = load_linux_dns_state().and_then(|s| s.resolv_written_sha256);
+    restore_linux_resolv_conf_backup_checked(expected.as_deref());
+}
+
+#[cfg(not(windows))]
+fn restore_linux_resolv_conf_backup_checked(expected_hash: Option<&str>) {
     const RESOLV_CONF: &str = "/etc/resolv.conf";
     const BACKUP_CONF: &str = "/etc/resolv.conf.agentaiproxy.bak";
     const MARKER: &str = "# AgentAIProxy managed";
@@ -1083,6 +1333,12 @@ fn restore_linux_resolv_conf_backup() {
         && let Ok(current) = std::fs::read_to_string(RESOLV_CONF)
         && current.contains(MARKER)
     {
+        // Refuse to overwrite if user manually modified `/etc/resolv.conf` after we wrote it.
+        if let Some(hash) = expected_hash
+            && simple_sha256_hex(current.as_bytes()) != hash
+        {
+            return;
+        }
         let _ = std::fs::rename(BACKUP_CONF, RESOLV_CONF);
     }
 }

@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { launchApp, recoverInternet, setupApp, toggleSplitWintun } from "../api/tauri";
+import { AutostartStrip } from "../components/AutostartStrip";
 import { ModelResponseCard } from "../components/ModelResponseCard";
 import type {
   AppEntry,
+  AutostartBypassMode,
   ModelResponseCheckResult,
   RecoveryReport,
   RouteStateSnapshot,
@@ -25,6 +27,16 @@ interface SimpleHomePageProps {
   onScanApps: () => Promise<void>;
   onRefreshState: () => Promise<void>;
   onNotify: (kind: "info" | "success" | "warn" | "error", text: string) => void;
+  platform?: string;
+  autostartEnabled?: boolean;
+  autostartBypassMode?: AutostartBypassMode;
+  autostartMinimized?: boolean;
+  autostartBusy?: boolean;
+  onUpdateAutostart?: (next: {
+    enabled: boolean;
+    bypassMode: AutostartBypassMode;
+    minimized: boolean;
+  }) => void;
 }
 
 const PRIORITY_FAMILIES: Record<string, number> = {
@@ -71,7 +83,14 @@ export function SimpleHomePage({
   onScanApps,
   onRefreshState,
   onNotify,
+  platform,
+  autostartEnabled = false,
+  autostartBypassMode = "without_bypass",
+  autostartMinimized = true,
+  autostartBusy = false,
+  onUpdateAutostart,
 }: SimpleHomePageProps) {
+  const isLinux = platform === "linux";
   const [launchingId, setLaunchingId] = useState<string | null>(null);
   const [recoveryPreview, setRecoveryPreview] = useState<RecoveryReport | null>(null);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
@@ -382,31 +401,41 @@ export function SimpleHomePage({
         )}
       </section>
 
-      {/* Bottom info & emergency recovery strip */}
-      <footer className="simple-footer-strip">
-        <div className="simple-footer-text">
-          <svg
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="var(--success)"
-            strokeWidth="2.3"
-            aria-hidden="true"
+      {/* Bottom stack: Autostart strip + emergency recovery strip */}
+      <div className="simple-bottom-stack">
+        <AutostartStrip
+          enabled={autostartEnabled}
+          bypassMode={autostartBypassMode}
+          minimized={autostartMinimized}
+          platform={platform}
+          disabled={autostartBusy}
+          onUpdate={(next) => onUpdateAutostart?.(next)}
+        />
+        <footer className="simple-footer-strip">
+          <div className="simple-footer-text">
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="var(--success)"
+              strokeWidth="2.3"
+              aria-hidden="true"
+            >
+              <path d="M5 13l4 4L19 7" />
+            </svg>
+            <span>Kill Switch включается сам · Split-Tunnel TUN — только когда нужен программе</span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-warn btn-sm"
+            disabled={recoveryBusy}
+            onClick={() => void handleOpenRecoveryPreview()}
           >
-            <path d="M5 13l4 4L19 7" />
-          </svg>
-          <span>Kill Switch включается сам · Split-Tunnel TUN — только когда нужен программе</span>
-        </div>
-        <button
-          type="button"
-          className="btn btn-warn btn-sm"
-          disabled={recoveryBusy}
-          onClick={() => void handleOpenRecoveryPreview()}
-        >
-          {recoveryBusy ? "Подготовка…" : "Восстановить интернет"}
-        </button>
-      </footer>
+            {recoveryBusy ? "Подготовка…" : "Восстановить интернет"}
+          </button>
+        </footer>
+      </div>
 
       {recoveryPreview && (
         <div
@@ -435,8 +464,9 @@ export function SimpleHomePage({
               </button>
             </div>
             <p className="card-subtitle">
-              Отключит системный прокси (PAC), очистит переменные прокси, остановит Split-Tunnel
-              Wintun и вернёт обычные настройки Windows.
+              {isLinux
+                ? "Отключит системный прокси (PAC), очистит переменные прокси, остановит Split-Tunnel TUN и вернёт обычные настройки сети Linux."
+                : "Отключит системный прокси (PAC), очистит переменные прокси, остановит Split-Tunnel Wintun и вернёт обычные настройки Windows."}
             </p>
             {recoveryPreview.actions.length === 0 ? (
               <div className="inline-alert success">

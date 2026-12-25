@@ -20,7 +20,6 @@ import {
   saveRoutingRules,
   scanExternalVpnProxies,
   scanPublicTunnels,
-  setAutostartSettings,
   setBridgeConnected,
   setKillSwitch,
   setProxyAllForeign,
@@ -42,7 +41,6 @@ import type {
   AiService,
   AppStateSnapshot,
   AutoRouteProgress,
-  AutostartBypassMode,
   DpiProbeReportView,
   DpiStrategy,
   ProfilePingResult,
@@ -358,36 +356,7 @@ export function ConnectionPage({
     }
   };
 
-  const autostartEnabled = Boolean(state.autostart_enabled);
-  const autostartBypassMode: AutostartBypassMode =
-    state.autostart_bypass_mode ?? "without_bypass";
-  const autostartMinimized = state.autostart_minimized ?? true;
-
-  const handleUpdateAutostart = async (next: {
-    enabled: boolean;
-    bypassMode: AutostartBypassMode;
-    minimized: boolean;
-  }) => {
-    setBusyKey("autostart");
-    try {
-      const saved = await setAutostartSettings(next);
-      await onRefreshAll();
-      if (saved.enabled) {
-        onNotify(
-          "success",
-          saved.bypass_mode === "with_bypass"
-            ? "Автозапуск включён: программа будет стартовать с автоматическим обходом."
-            : "Автозапуск включён: программа будет стартовать в режиме ожидания без обхода.",
-        );
-      } else {
-        onNotify("info", "Автозапуск Windows выключен.");
-      }
-    } catch (err) {
-      onNotify("error", String(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
+  const isLinux = state.platform === "linux";
 
   const handleExportBundle = async (includeSecrets: boolean) => {
     setBusyKey(includeSecrets ? "export_secrets" : "export_safe");
@@ -1448,15 +1417,31 @@ export function ConnectionPage({
           <div className="switch-card">
             <div className="switch-card-info">
               <span className="switch-card-title toolbar-group" style={{ gap: 6 }}>
-                <span>Селективный PAC Windows</span>
+                <span>{isLinux ? "Системный PAC (GNOME / KDE)" : "Селективный PAC Windows"}</span>
                 <HelpTip
                   label="Когда нужно менять Селективный PAC"
                   text="Включается автоматически при подключении и автоподборе маршрута. Вручную требуется только для редкой отладки системного прокси."
                 />
               </span>
               <span className="switch-card-desc">
-                Записывает WinINET <span className="mono">AutoConfigURL</span> на локальный{" "}
-                <span className="mono">http://127.0.0.1:{state.route.bridge_port}/proxy.pac</span>.{" "}
+                {isLinux ? (
+                  <>
+                    Настраивает системный PAC в GNOME (<span className="mono">gsettings</span>) и
+                    KDE (<span className="mono">kioslaverc</span>) на локальный{" "}
+                    <span className="mono">
+                      http://127.0.0.1:{state.route.bridge_port}/proxy.pac
+                    </span>
+                    .{" "}
+                  </>
+                ) : (
+                  <>
+                    Записывает WinINET <span className="mono">AutoConfigURL</span> на локальный{" "}
+                    <span className="mono">
+                      http://127.0.0.1:{state.route.bridge_port}/proxy.pac
+                    </span>
+                    .{" "}
+                  </>
+                )}
                 {state.route.proxy_all_foreign
                   ? "Сейчас через мост идут все зарубежные сайты (кроме .ru и локальных)."
                   : "Браузеры и системные клиенты отправляют через прокси только ИИ-домены."}
@@ -1466,7 +1451,7 @@ export function ConnectionPage({
               type="button"
               role="switch"
               aria-checked={state.route.windows_pac_enabled}
-              aria-label="Селективный PAC Windows"
+              aria-label={isLinux ? "Системный PAC (GNOME / KDE)" : "Селективный PAC Windows"}
               className={`toggle${state.route.windows_pac_enabled ? " on" : ""}`}
               disabled={isBusy}
               onClick={async () => {
@@ -1477,8 +1462,12 @@ export function ConnectionPage({
                   onNotify(
                     "success",
                     enabled
-                      ? "Селективный PAC Windows включён."
-                      : "Селективный PAC Windows отключён.",
+                      ? isLinux
+                        ? "Системный PAC включён."
+                        : "Селективный PAC Windows включён."
+                      : isLinux
+                        ? "Системный PAC отключён."
+                        : "Селективный PAC Windows отключён.",
                   );
                 } catch (err) {
                   onNotify("error", String(err));
@@ -1492,23 +1481,32 @@ export function ConnectionPage({
           <div className="switch-card">
             <div className="switch-card-info">
               <span className="switch-card-title toolbar-group" style={{ gap: 6 }}>
-                <span>Split-Tunnel Wintun (Fake-IP 198.18.0.0/15 — остальной интернет напрямую)</span>
+                <span>
+                  {isLinux
+                    ? "Split-Tunnel TUN (agentaiproxy0, Fake-IP 198.18.0.0/15 — остальной интернет напрямую)"
+                    : "Split-Tunnel Wintun (Fake-IP 198.18.0.0/15 — остальной интернет напрямую)"}
+                </span>
                 <HelpTip
-                  label="Когда включать Split-Tunnel Wintun"
-                  text="Поднимает лёгкий виртуальный адаптер только для ИИ-доменов — помогает CLI-агентам и программам, которые игнорируют системный PAC."
+                  label={isLinux ? "Когда включать Split-Tunnel TUN" : "Когда включать Split-Tunnel Wintun"}
+                  text={
+                    isLinux
+                      ? "Поднимает ядерный /dev/net/tun интерфейс agentaiproxy0 через pkexec и настраивает Split-DNS (systemd-resolved) только для ИИ-доменов."
+                      : "Поднимает лёгкий виртуальный адаптер только для ИИ-доменов — помогает CLI-агентам и программам, которые игнорируют системный PAC."
+                  }
                 />
               </span>
               <span className="switch-card-desc">
                 Перехватывает только ИИ-домены через виртуальный адаптер (подходит для CLI, Go/Rust
-                и MSIX-приложений, игнорирующих системный прокси). Маршрут <span className="mono">0.0.0.0/0</span>{" "}
-                не создаётся — остальной интернет, игры и RU-сайты работают на 100% напрямую.
+                {isLinux ? " и Electron-приложений" : " и MSIX-приложений"}, игнорирующих системный
+                прокси). Маршрут <span className="mono">0.0.0.0/0</span> не создаётся — остальной
+                интернет, игры и RU-сайты работают на 100% напрямую.
               </span>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={state.route.split_wintun_enabled}
-              aria-label="Split-Tunnel Wintun"
+              aria-label={isLinux ? "Split-Tunnel TUN" : "Split-Tunnel Wintun"}
               className={`toggle${state.route.split_wintun_enabled ? " on" : ""}`}
               disabled={isBusy}
               onClick={async () => {
@@ -1519,8 +1517,12 @@ export function ConnectionPage({
                   onNotify(
                     "success",
                     enabled
-                      ? "Split-Tunnel Wintun (Fake-IP 198.18.0.0/15) включён."
-                      : "Split-Tunnel Wintun отключён.",
+                      ? isLinux
+                        ? "Split-Tunnel TUN (agentaiproxy0, Fake-IP 198.18.0.0/15) включён."
+                        : "Split-Tunnel Wintun (Fake-IP 198.18.0.0/15) включён."
+                      : isLinux
+                        ? "Split-Tunnel TUN отключён."
+                        : "Split-Tunnel Wintun отключён.",
                   );
                 } catch (err) {
                   onNotify("error", String(err));
@@ -1534,6 +1536,7 @@ export function ConnectionPage({
 
         <DpiBypassCard
           selectedService={selectedService}
+          platform={state.platform}
           activeStrategy={state.route.dpi_strategy}
           dpiMode={dpiMode}
           dpiChunkSize={dpiChunkSize}
@@ -1584,104 +1587,6 @@ export function ConnectionPage({
           })();
         }}
       />
-
-      {/* Autostart Settings */}
-      <section className="card">
-        <div className="switch-card" style={{ border: "none", padding: 0, background: "transparent" }}>
-          <div className="switch-card-info">
-            <span className="switch-card-title field-label-inline">
-              <span>Автозапуск Windows</span>
-              <HelpTip
-                label="Как работает автозапуск"
-                text="Добавляет AgentAIProxy в автозагрузку текущего пользователя (HKCU\...\Run) без прав администратора. Можно выбрать старт в режиме ожидания (без обхода) или автоматический запуск обхода сразу после входа в систему."
-              />
-            </span>
-            <span className="switch-card-desc">
-              {autostartEnabled
-                ? autostartBypassMode === "with_bypass"
-                  ? "Включён · старт сразу с автоподбором / закреплённым маршрутом и PAC"
-                  : "Включён · старт в режиме ожидания без обхода (мост на паузе)"
-                : "Выключен · запускайте программу вручную или включите автостарт с Windows"}
-            </span>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={autostartEnabled}
-            aria-label="Запускать вместе с Windows"
-            className={`toggle${autostartEnabled ? " on" : ""}`}
-            disabled={isBusy}
-            onClick={() =>
-              void handleUpdateAutostart({
-                enabled: !autostartEnabled,
-                bypassMode: autostartBypassMode,
-                minimized: autostartMinimized,
-              })
-            }
-          />
-        </div>
-
-        <div
-          style={{
-            marginTop: 12,
-            display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            opacity: autostartEnabled ? 1 : 0.72,
-          }}
-        >
-          <div className="segmented" role="group" aria-label="Режим обхода при автозапуске">
-            <button
-              type="button"
-              className={`segmented-btn${autostartBypassMode === "without_bypass" ? " active" : ""}`}
-              aria-pressed={autostartBypassMode === "without_bypass"}
-              disabled={isBusy}
-              onClick={() =>
-                void handleUpdateAutostart({
-                  enabled: autostartEnabled,
-                  bypassMode: "without_bypass",
-                  minimized: autostartMinimized,
-                })
-              }
-            >
-              Без обхода
-            </button>
-            <button
-              type="button"
-              className={`segmented-btn${autostartBypassMode === "with_bypass" ? " active" : ""}`}
-              aria-pressed={autostartBypassMode === "with_bypass"}
-              disabled={isBusy}
-              onClick={() =>
-                void handleUpdateAutostart({
-                  enabled: autostartEnabled,
-                  bypassMode: "with_bypass",
-                  minimized: autostartMinimized,
-                })
-              }
-            >
-              Сразу с обходом
-            </button>
-          </div>
-
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={autostartMinimized}
-              disabled={isBusy}
-              onChange={(e) =>
-                void handleUpdateAutostart({
-                  enabled: autostartEnabled,
-                  bypassMode: autostartBypassMode,
-                  minimized: e.target.checked,
-                })
-              }
-            />
-            <span>Запускать свёрнутым в трей</span>
-          </label>
-        </div>
-      </section>
 
       {/* Export / Import Settings Bundle */}
       <section className="card" aria-label="Экспорт и импорт настроек">

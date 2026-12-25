@@ -76,6 +76,7 @@ const mockApi = vi.hoisted(() => ({
 vi.mock("../api/tauri", () => mockApi);
 
 import { HelpTip } from "../components/HelpTip";
+import { AutostartStrip } from "../components/AutostartStrip";
 import { OnboardingModal } from "../components/OnboardingModal";
 import { RouteBanner } from "../components/RouteBanner";
 import { AccountsPage } from "../pages/AccountsPage";
@@ -1353,18 +1354,57 @@ describe("Minimalist UI redesign, HelpTip, OnboardingModal, quick modes & profil
     });
   });
 
-  it("toggles Windows autostart settings, bypass mode, and minimized option in ConnectionPage", async () => {
-    mockApi.setAutostartSettings.mockResolvedValue({
+  it("renders single AutostartStrip without duplicating it in ConnectionPage", () => {
+    const onUpdate = vi.fn();
+
+    const { rerender } = render(
+      <AutostartStrip
+        enabled={false}
+        bypassMode="without_bypass"
+        minimized={true}
+        platform="linux"
+        onUpdate={onUpdate}
+      />,
+    );
+
+    const checkbox = screen.getByRole("checkbox", { name: "Автозапуск с системой" });
+    expect((checkbox as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByText("Выключено")).toBeTruthy();
+
+    fireEvent.click(checkbox);
+    expect(onUpdate).toHaveBeenCalledWith({
       enabled: true,
-      bypass_mode: "with_bypass",
+      bypassMode: "without_bypass",
+      minimized: true,
+    });
+
+    rerender(
+      <AutostartStrip
+        enabled={true}
+        bypassMode="without_bypass"
+        minimized={true}
+        platform="linux"
+        onUpdate={onUpdate}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Сразу с обходом" }));
+    expect(onUpdate).toHaveBeenCalledWith({
+      enabled: true,
+      bypassMode: "with_bypass",
+      minimized: true,
+    });
+
+    fireEvent.click(screen.getByLabelText("В трей"));
+    expect(onUpdate).toHaveBeenCalledWith({
+      enabled: true,
+      bypassMode: "without_bypass",
       minimized: false,
     });
-    const onRefreshAll = vi.fn().mockResolvedValue(undefined);
-    const onNotify = vi.fn();
 
-    render(
+    const { unmount } = render(
       <ConnectionPage
-        state={BASE_STATE}
+        state={{ ...BASE_STATE, platform: "linux" }}
         profiles={[]}
         selectedService="antigravity"
         onSelectService={vi.fn()}
@@ -1374,37 +1414,13 @@ describe("Minimalist UI redesign, HelpTip, OnboardingModal, quick modes & profil
         onClearAutoRouteProgress={vi.fn()}
         tunnelScanProgress={null}
         onRefreshApps={vi.fn().mockResolvedValue(undefined)}
-        onRefreshAll={onRefreshAll}
-        onNotify={onNotify}
+        onRefreshAll={vi.fn().mockResolvedValue(undefined)}
+        onNotify={vi.fn()}
       />,
     );
-
-    fireEvent.click(screen.getByRole("switch", { name: "Запускать вместе с Windows" }));
-    await waitFor(() => {
-      expect(mockApi.setAutostartSettings).toHaveBeenCalledWith({
-        enabled: true,
-        bypassMode: "without_bypass",
-        minimized: true,
-      });
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Сразу с обходом" }));
-    await waitFor(() => {
-      expect(mockApi.setAutostartSettings).toHaveBeenCalledWith({
-        enabled: false,
-        bypassMode: "with_bypass",
-        minimized: true,
-      });
-    });
-
-    fireEvent.click(screen.getByLabelText("Запускать свёрнутым в трей"));
-    await waitFor(() => {
-      expect(mockApi.setAutostartSettings).toHaveBeenCalledWith({
-        enabled: false,
-        bypassMode: "without_bypass",
-        minimized: false,
-      });
-    });
+    expect(screen.queryByRole("switch", { name: "Запускать вместе с Windows" })).toBeNull();
+    expect(screen.getByText("Системный PAC (GNOME / KDE)")).toBeTruthy();
+    unmount();
   });
 
   it("renders all 6 sections in OnboardingModal and navigates on click", () => {

@@ -15,8 +15,11 @@ use crate::stack::{TUN_MTU, TunStack, TunStatsCounters};
 use crate::wintun_ffi::{WintunAdapter, WintunLibrary, WintunSession};
 use crate::{Result, WintunError};
 
-/// Virtual adapter name created by Wintun.
+/// Virtual adapter name created by Wintun (Windows) or `/dev/net/tun` (Linux, <= 15 bytes `IFNAMSIZ`).
+#[cfg(windows)]
 pub const WINTUN_ADAPTER_NAME: &str = "AgentAIProxy TUN";
+#[cfg(not(windows))]
+pub const WINTUN_ADAPTER_NAME: &str = "agentaiproxy0";
 /// Tunnel type reported to Windows Network Connections.
 pub const WINTUN_TUNNEL_TYPE: &str = "AgentAIProxy";
 /// Adapter unicast IPv4 inside `198.18.0.0/15`.
@@ -169,10 +172,7 @@ impl WintunRouter {
         }
 
         let lib = WintunLibrary::load_verified(&cfg.wintun_dll, cfg.expected_sha256.as_deref())?;
-        #[cfg(windows)]
         let adapter_name = WINTUN_ADAPTER_NAME;
-        #[cfg(not(windows))]
-        let adapter_name = WINTUN_TUNNEL_TYPE; // IFNAMSIZ <= 15 chars ("AgentAIProxy")
         let adapter = WintunAdapter::create(lib, adapter_name, WINTUN_TUNNEL_TYPE)?;
         let tun_if_index = adapter.interface_index().ok();
 
@@ -452,13 +452,13 @@ fn cleanup_routes_best_effort() {
         "del".into(),
         WINTUN_ROUTE_PREFIX.into(),
         "dev".into(),
-        WINTUN_TUNNEL_TYPE.into(),
+        WINTUN_ADAPTER_NAME.into(),
     ]);
     let _ = run_netsh(&[
         "link".into(),
         "set".into(),
         "dev".into(),
-        WINTUN_TUNNEL_TYPE.into(),
+        WINTUN_ADAPTER_NAME.into(),
         "down".into(),
     ]);
 }
