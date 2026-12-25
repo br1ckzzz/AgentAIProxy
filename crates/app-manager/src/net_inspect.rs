@@ -419,10 +419,13 @@ mod imp {
                 if is_tcp && cols[3] != "0A" {
                     continue;
                 }
-                let Some((_, port_hex)) = cols[1].rsplit_once(':') else {
+                let Some((addr_hex, port_hex)) = cols[1].rsplit_once(':') else {
                     continue;
                 };
-                if u16::from_str_radix(port_hex, 16).ok() == Some(53) {
+                let is_v6 = path.ends_with('6');
+                if u16::from_str_radix(port_hex, 16).ok() == Some(53)
+                    && is_port_53_conflict_addr(addr_hex, is_v6)
+                {
                     let inode = cols[9];
                     if let Some(&(pid, ref name)) = inode_map.get(inode) {
                         return Some(format!("{name} (PID {pid})"));
@@ -510,6 +513,32 @@ mod imp {
             }
             let ip = Ipv6Addr::from(bytes);
             ip.is_loopback() || ip.is_unspecified()
+        }
+    }
+
+    /// Returns `true` only when a Linux `/proc/net/*` port-53 bind address actually conflicts
+    /// with AgentAIProxy binding `127.0.0.1:53` / `::1:53` (i.e. `0.0.0.0`, `127.0.0.1`, `::`, `::1`).
+    /// `systemd-resolved`'s stub listener on `127.0.0.53:53` does NOT conflict with `127.0.0.1:53`.
+    fn is_port_53_conflict_addr(hex: &str, is_v6: bool) -> bool {
+        if !is_v6 {
+            let Ok(raw) = u32::from_str_radix(hex, 16) else {
+                return false;
+            };
+            let ip = Ipv4Addr::from(raw.to_ne_bytes());
+            ip.is_unspecified() || ip == Ipv4Addr::LOCALHOST
+        } else {
+            if hex.len() != 32 {
+                return false;
+            }
+            let mut bytes = [0u8; 16];
+            for (i, chunk) in (0..32).step_by(8).enumerate() {
+                let Ok(word) = u32::from_str_radix(&hex[chunk..chunk + 8], 16) else {
+                    return false;
+                };
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_ne_bytes());
+            }
+            let ip = Ipv6Addr::from(bytes);
+            ip.is_unspecified() || ip == Ipv6Addr::LOCALHOST
         }
     }
 

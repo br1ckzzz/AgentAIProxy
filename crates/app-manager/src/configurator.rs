@@ -227,12 +227,11 @@ pub fn setup_app_with_paths(
         };
 
         let script = build_cmd_shim_script(shim_exe, &app_id);
-        write_atomic_bytes(&shim_path, script.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&shim_path, std::fs::Permissions::from_mode(0o755));
-        }
+        agent_ai_proxy_core::write_atomic_bytes_with_mode(
+            &shim_path,
+            script.as_bytes(),
+            Some(0o755),
+        )?;
         if !manifest.shims.iter().any(|s| s.target_path == shim_path) {
             manifest.shims.push(rec);
         }
@@ -485,40 +484,62 @@ pub fn verify_and_repair_app(
     }
 
     if !manifest.shortcuts.is_empty() {
-        let existing_lnk: Vec<PathBuf> = manifest
-            .shortcuts
-            .iter()
-            .map(|s| s.lnk_path.clone())
-            .collect();
-        let inspected = inspect_shortcuts_via_powershell(&existing_lnk)?;
-        for sc in &manifest.shortcuts {
-            let matches_shim = inspected.iter().any(|info| {
-                paths_equal_ignore_case(&info.lnk_path, &sc.lnk_path)
-                    && paths_equal_ignore_case(&info.target_path, shim_exe)
-                    && args_contain_launch_id(&info.arguments, &app_id)
-            });
-            if !matches_shim {
-                drifted.push(format!("shortcut drift at {}", sc.lnk_path.display()));
-                if repair {
-                    let args = build_shortcut_args(&app_id, &sc.original_args);
-                    let icon = if sc.original_icon.trim().is_empty() {
-                        format!("{},0", sc.original_target)
-                    } else {
-                        sc.original_icon.clone()
-                    };
-                    let workdir = if sc.original_workdir.trim().is_empty() {
-                        Path::new(&sc.original_target)
-                            .parent()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default()
-                    } else {
-                        sc.original_workdir.clone()
-                    };
-                    if let Some(parent) = sc.lnk_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
+        #[cfg(windows)]
+        {
+            let existing_lnk: Vec<PathBuf> = manifest
+                .shortcuts
+                .iter()
+                .map(|s| s.lnk_path.clone())
+                .collect();
+            let inspected = inspect_shortcuts_via_powershell(&existing_lnk)?;
+            for sc in &manifest.shortcuts {
+                let matches_shim = inspected.iter().any(|info| {
+                    paths_equal_ignore_case(&info.lnk_path, &sc.lnk_path)
+                        && paths_equal_ignore_case(&info.target_path, shim_exe)
+                        && args_contain_launch_id(&info.arguments, &app_id)
+                });
+                if !matches_shim {
+                    drifted.push(format!("shortcut drift at {}", sc.lnk_path.display()));
+                    if repair {
+                        let args = build_shortcut_args(&app_id, &sc.original_args);
+                        let icon = if sc.original_icon.trim().is_empty() {
+                            format!("{},0", sc.original_target)
+                        } else {
+                            sc.original_icon.clone()
+                        };
+                        let workdir = if sc.original_workdir.trim().is_empty() {
+                            Path::new(&sc.original_target)
+                                .parent()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        } else {
+                            sc.original_workdir.clone()
+                        };
+                        if let Some(parent) = sc.lnk_path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        update_shortcut_via_powershell(
+                            &sc.lnk_path,
+                            shim_exe,
+                            &args,
+                            &workdir,
+                            &icon,
+                        )?;
+                        repaired = true;
                     }
-                    update_shortcut_via_powershell(&sc.lnk_path, shim_exe, &args, &workdir, &icon)?;
-                    repaired = true;
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            for sc in &manifest.shortcuts {
+                let ok = verify_desktop_shortcut_file(&sc.lnk_path, shim_exe, &app_id);
+                if !ok {
+                    drifted.push(format!("shortcut drift at {}", sc.lnk_path.display()));
+                    if repair {
+                        repair_desktop_shortcut_record(app, sc, shim_exe, &app_id)?;
+                        repaired = true;
+                    }
                 }
             }
         }
@@ -1165,6 +1186,7 @@ fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
     out
 }
 
+#[cfg(windows)]
 fn user_writable_shortcut_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
@@ -1186,6 +1208,23 @@ fn user_writable_shortcut_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(not(windows))]
+fn user_writable_shortcut_dirs() -> Vec<PathBuf> {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("share"))
+        });
+    match base {
+        Some(dir) => vec![dir.join("applications")],
+        None => Vec::new(),
+    }
+}
+
+#[cfg(windows)]
 fn collect_lnk_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for dir in dirs {
@@ -1194,6 +1233,7 @@ fn collect_lnk_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+#[cfg(windows)]
 fn collect_lnk_recursive(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
     if !dir.is_dir() || depth > max_depth {
         return;
@@ -1215,6 +1255,7 @@ fn collect_lnk_recursive(dir: &Path, depth: usize, max_depth: usize, out: &mut V
     }
 }
 
+#[cfg(windows)]
 #[derive(Debug, Deserialize)]
 struct ShortcutInfo {
     lnk_path: PathBuf,
@@ -1237,12 +1278,14 @@ pub fn is_unset_shortcut_icon(icon: &str) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn is_non_empty_file(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|m| m.is_file() && m.len() > 0)
         .unwrap_or(false)
 }
 
+#[cfg(windows)]
 fn find_first_exe_in_dir(dir: &Path) -> Option<PathBuf> {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?
@@ -1259,6 +1302,7 @@ fn find_first_exe_in_dir(dir: &Path) -> Option<PathBuf> {
     entries.into_iter().next()
 }
 
+#[cfg(windows)]
 fn resolve_msix_icon_exe_in_location(install_location: &Path, alias_name: &str) -> Option<PathBuf> {
     if !install_location.is_dir() {
         return None;
@@ -1293,6 +1337,7 @@ fn resolve_msix_icon_exe_in_location(install_location: &Path, alias_name: &str) 
     find_first_exe_in_dir(install_location)
 }
 
+#[cfg(windows)]
 fn resolve_msix_icon_exe(alias_exe: &Path) -> Option<PathBuf> {
     let alias_name = alias_exe.file_name()?.to_str()?.trim();
     if alias_name.is_empty() {
@@ -1362,6 +1407,7 @@ $locations -join "`n"
     None
 }
 
+#[cfg(windows)]
 fn apply_shortcut_setup(
     app_id: &str,
     target_exe: &Path,
@@ -1438,6 +1484,25 @@ fn apply_shortcut_setup(
     Ok(updated_records)
 }
 
+#[cfg(not(windows))]
+fn apply_shortcut_setup(
+    app_id: &str,
+    target_exe: &Path,
+    shim_exe: &Path,
+    shortcut_dirs: &[PathBuf],
+    app_backup_dir: &Path,
+    existing_shortcuts: &[ShortcutBackupRecord],
+) -> Result<Vec<ShortcutBackupRecord>> {
+    apply_desktop_shortcut_setup(
+        app_id,
+        target_exe,
+        shim_exe,
+        shortcut_dirs,
+        app_backup_dir,
+        existing_shortcuts,
+    )
+}
+
 fn sanitize_shortcut_name(display_name: &str, fallback_id: &str) -> String {
     let cleaned: String = display_name
         .chars()
@@ -1453,6 +1518,7 @@ fn sanitize_shortcut_name(display_name: &str, fallback_id: &str) -> String {
     }
 }
 
+#[cfg(windows)]
 fn preferred_launcher_shortcut_dir(shortcut_dirs: &[PathBuf]) -> Option<&Path> {
     shortcut_dirs
         .iter()
@@ -1465,6 +1531,7 @@ fn preferred_launcher_shortcut_dir(shortcut_dirs: &[PathBuf]) -> Option<&Path> {
         .map(PathBuf::as_path)
 }
 
+#[cfg(windows)]
 fn create_launcher_shortcut(
     app: &AppEntry,
     app_id: &str,
@@ -1539,6 +1606,546 @@ fn create_launcher_shortcut(
     )?;
 
     Ok(Some(record))
+}
+
+#[cfg(not(windows))]
+fn create_launcher_shortcut(
+    app: &AppEntry,
+    app_id: &str,
+    target_exe: &Path,
+    shim_exe: &Path,
+    shortcut_dirs: &[PathBuf],
+    app_backup_dir: &Path,
+    existing_shortcuts: &[ShortcutBackupRecord],
+) -> Result<Option<ShortcutBackupRecord>> {
+    create_desktop_launcher_shortcut(
+        app,
+        app_id,
+        target_exe,
+        shim_exe,
+        shortcut_dirs,
+        app_backup_dir,
+        existing_shortcuts,
+    )
+}
+
+#[cfg(any(not(windows), test))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DesktopEntryMeta {
+    name: Option<String>,
+    exec: Option<String>,
+    icon: Option<String>,
+    path: Option<String>,
+    categories: Option<String>,
+    startup_wm_class: Option<String>,
+}
+
+#[cfg(any(not(windows), test))]
+fn parse_desktop_entry(content: &str) -> Option<DesktopEntryMeta> {
+    let mut in_main_section = false;
+    let mut saw_main = false;
+    let mut meta = DesktopEntryMeta::default();
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_main_section = line == "[Desktop Entry]";
+            if in_main_section {
+                saw_main = true;
+            }
+            continue;
+        }
+        if !in_main_section {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "Name" if meta.name.is_none() => meta.name = Some(val.to_string()),
+            "Exec" if meta.exec.is_none() => meta.exec = Some(val.to_string()),
+            "Icon" if meta.icon.is_none() => meta.icon = Some(val.to_string()),
+            "Path" if meta.path.is_none() => meta.path = Some(val.to_string()),
+            "Categories" if meta.categories.is_none() => meta.categories = Some(val.to_string()),
+            "StartupWMClass" if meta.startup_wm_class.is_none() => {
+                meta.startup_wm_class = Some(val.to_string())
+            }
+            _ => {}
+        }
+    }
+
+    saw_main.then_some(meta)
+}
+
+#[cfg(any(not(windows), test))]
+fn split_desktop_exec(exec_line: &str) -> Option<(String, String)> {
+    let trimmed = exec_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes[0] == b'"' || bytes[0] == b'\'' {
+        let quote = bytes[0];
+        let mut out = String::new();
+        let mut escaped = false;
+        let mut end_idx = None;
+        for (i, ch) in trimmed[1..].char_indices() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' && quote == b'"' {
+                escaped = true;
+            } else if ch as u32 == u32::from(quote) {
+                end_idx = Some(1 + i + ch.len_utf8());
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+        let rest = end_idx
+            .map(|idx| trimmed[idx..].trim().to_string())
+            .unwrap_or_default();
+        if out.is_empty() {
+            None
+        } else {
+            Some((out, rest))
+        }
+    } else {
+        match trimmed.find(char::is_whitespace) {
+            Some(idx) => Some((
+                trimmed[..idx].to_string(),
+                trimmed[idx..].trim().to_string(),
+            )),
+            None => Some((trimmed.to_string(), String::new())),
+        }
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn format_desktop_exec_token(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '`'))
+    {
+        let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        raw.into_owned()
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn build_desktop_exec_line(shim_exe: &Path, app_id: &str, original_args: &str) -> String {
+    let shim_tok = format_desktop_exec_token(shim_exe);
+    let args = build_shortcut_args(app_id, original_args);
+    format!("{shim_tok} {args}")
+}
+
+#[cfg(any(not(windows), test))]
+fn rewrite_desktop_entry_exec(content: &str, new_exec: &str) -> String {
+    let mut out = Vec::new();
+    let mut in_main = false;
+    let mut replaced = false;
+    let mut inserted_after_header = false;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_main && !replaced && !inserted_after_header {
+                out.push(format!("Exec={new_exec}"));
+                inserted_after_header = true;
+            }
+            in_main = trimmed == "[Desktop Entry]";
+            out.push(line.to_string());
+            continue;
+        }
+        if in_main
+            && !replaced
+            && let Some((key, _)) = trimmed.split_once('=')
+            && key.trim() == "Exec"
+        {
+            out.push(format!("Exec={new_exec}"));
+            replaced = true;
+            continue;
+        }
+        out.push(line.to_string());
+    }
+
+    if in_main && !replaced && !inserted_after_header {
+        out.push(format!("Exec={new_exec}"));
+    }
+
+    let mut rendered = out.join("\n");
+    rendered.push('\n');
+    rendered
+}
+
+#[cfg(any(not(windows), test))]
+fn desktop_exec_matches_target(exec_bin: &str, target_exe: &Path) -> bool {
+    let bin_path = Path::new(exec_bin);
+    if paths_equal_ignore_case(bin_path, target_exe) {
+        return true;
+    }
+    // Match bare command names in `.desktop` (e.g. `Exec=cursor %F` vs `/usr/bin/cursor`)
+    if !exec_bin.contains('/') && !exec_bin.contains('\\') {
+        return target_exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(exec_bin));
+    }
+    false
+}
+
+#[cfg(any(not(windows), test))]
+fn collect_desktop_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("desktop"))
+            {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(not(windows))]
+fn readonly_system_desktop_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/usr/share/applications"),
+        PathBuf::from("/usr/local/share/applications"),
+        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        dirs.push(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("flatpak")
+                .join("exports")
+                .join("share")
+                .join("applications"),
+        );
+    }
+    dirs
+}
+
+#[cfg(any(not(windows), test))]
+fn find_readonly_system_desktop_meta(
+    target_exe: &Path,
+    search_dirs: &[PathBuf],
+) -> Option<DesktopEntryMeta> {
+    for path in collect_desktop_files(search_dirs) {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(meta) = parse_desktop_entry(&raw) else {
+            continue;
+        };
+        let Some(ref exec_line) = meta.exec else {
+            continue;
+        };
+        let Some((bin, _)) = split_desktop_exec(exec_line) else {
+            continue;
+        };
+        if desktop_exec_matches_target(&bin, target_exe) {
+            return Some(meta);
+        }
+    }
+    None
+}
+
+#[cfg(any(not(windows), test))]
+fn render_launcher_desktop_entry(
+    display_name: &str,
+    exec_line: &str,
+    icon: &str,
+    workdir: &str,
+    categories: Option<&str>,
+    startup_wm_class: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    out.push_str("[Desktop Entry]\n");
+    out.push_str("Type=Application\n");
+    out.push_str(&format!("Name={display_name} (AgentAIProxy)\n"));
+    out.push_str(&format!("Exec={exec_line}\n"));
+    if !icon.trim().is_empty() {
+        out.push_str(&format!("Icon={}\n", icon.trim()));
+    }
+    if !workdir.trim().is_empty() {
+        out.push_str(&format!("Path={}\n", workdir.trim()));
+    }
+    out.push_str("Terminal=false\n");
+    out.push_str(&format!(
+        "Categories={}\n",
+        categories
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Development;Utility;")
+    ));
+    if let Some(wm) = startup_wm_class.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("StartupWMClass={wm}\n"));
+    }
+    out
+}
+
+#[cfg(any(not(windows), test))]
+fn apply_desktop_shortcut_setup(
+    app_id: &str,
+    target_exe: &Path,
+    shim_exe: &Path,
+    shortcut_dirs: &[PathBuf],
+    app_backup_dir: &Path,
+    existing_shortcuts: &[ShortcutBackupRecord],
+) -> Result<Vec<ShortcutBackupRecord>> {
+    let desktop_files = collect_desktop_files(shortcut_dirs);
+    if desktop_files.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let shortcuts_backup_dir = app_backup_dir.join("shortcuts");
+    let mut updated_records = Vec::new();
+
+    for desktop_path in desktop_files {
+        let Ok(raw) = std::fs::read_to_string(&desktop_path) else {
+            continue;
+        };
+        let Some(meta) = parse_desktop_entry(&raw) else {
+            continue;
+        };
+        let Some(ref exec_line) = meta.exec else {
+            continue;
+        };
+        let Some((bin, args)) = split_desktop_exec(exec_line) else {
+            continue;
+        };
+
+        let points_to_target = desktop_exec_matches_target(&bin, target_exe);
+        let already_shimmed = paths_equal_ignore_case(Path::new(&bin), shim_exe)
+            && args_contain_launch_id(&args, app_id);
+        if !points_to_target && !already_shimmed {
+            continue;
+        }
+
+        let record = if let Some(prev) = existing_shortcuts
+            .iter()
+            .find(|s| s.lnk_path == desktop_path)
+        {
+            prev.clone()
+        } else {
+            std::fs::create_dir_all(&shortcuts_backup_dir)?;
+            let stem = desktop_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("app.desktop");
+            let path_hash = shortcut_path_hash8(&desktop_path);
+            let bak_path = shortcuts_backup_dir.join(format!("{path_hash}-{stem}.bak"));
+            let bytes = std::fs::read(&desktop_path)?;
+            write_atomic_bytes(&bak_path, &bytes)?;
+            let sha = file_sha256_hex(&bak_path)?;
+            ShortcutBackupRecord {
+                lnk_path: desktop_path.clone(),
+                existed_before: true,
+                backup_path: Some(bak_path),
+                backup_sha256: Some(sha),
+                original_target: bin,
+                original_args: args,
+                original_workdir: meta.path.unwrap_or_default(),
+                original_icon: meta.icon.unwrap_or_default(),
+            }
+        };
+
+        let new_exec = build_desktop_exec_line(shim_exe, app_id, &record.original_args);
+        let rewritten = rewrite_desktop_entry_exec(&raw, &new_exec);
+        write_atomic_bytes(&record.lnk_path, rewritten.as_bytes())?;
+        updated_records.push(record);
+    }
+
+    Ok(updated_records)
+}
+
+#[cfg(not(windows))]
+fn create_desktop_launcher_shortcut(
+    app: &AppEntry,
+    app_id: &str,
+    target_exe: &Path,
+    shim_exe: &Path,
+    shortcut_dirs: &[PathBuf],
+    app_backup_dir: &Path,
+    existing_shortcuts: &[ShortcutBackupRecord],
+) -> Result<Option<ShortcutBackupRecord>> {
+    create_desktop_launcher_shortcut_with_system_dirs(
+        app,
+        app_id,
+        target_exe,
+        shim_exe,
+        shortcut_dirs,
+        &readonly_system_desktop_dirs(),
+        app_backup_dir,
+        existing_shortcuts,
+    )
+}
+
+#[cfg(any(not(windows), test))]
+#[allow(clippy::too_many_arguments)]
+fn create_desktop_launcher_shortcut_with_system_dirs(
+    app: &AppEntry,
+    app_id: &str,
+    target_exe: &Path,
+    shim_exe: &Path,
+    shortcut_dirs: &[PathBuf],
+    system_desktop_dirs: &[PathBuf],
+    app_backup_dir: &Path,
+    existing_shortcuts: &[ShortcutBackupRecord],
+) -> Result<Option<ShortcutBackupRecord>> {
+    let Some(dir) = shortcut_dirs.first() else {
+        return Ok(None);
+    };
+    let desktop_path = dir.join(format!("{app_id}-agentaiproxy.desktop"));
+
+    let sys_meta = find_readonly_system_desktop_meta(target_exe, system_desktop_dirs);
+    let record = if let Some(prev) = existing_shortcuts
+        .iter()
+        .find(|s| s.lnk_path == desktop_path)
+    {
+        prev.clone()
+    } else {
+        let (existed_before, backup_path, backup_sha256) = if desktop_path.is_file() {
+            let shortcuts_backup_dir = app_backup_dir.join("shortcuts");
+            std::fs::create_dir_all(&shortcuts_backup_dir)?;
+            let stem = desktop_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("launcher.desktop");
+            let bak_path = shortcuts_backup_dir.join(format!("launcher-{stem}.bak"));
+            let bytes = std::fs::read(&desktop_path)?;
+            write_atomic_bytes(&bak_path, &bytes)?;
+            let sha = file_sha256_hex(&bak_path)?;
+            (true, Some(bak_path), Some(sha))
+        } else {
+            (false, None, None)
+        };
+        let workdir = sys_meta
+            .as_ref()
+            .and_then(|m| m.path.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                target_exe
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        let icon = sys_meta
+            .as_ref()
+            .and_then(|m| m.icon.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| app_id.to_string());
+        let orig_args = sys_meta
+            .as_ref()
+            .and_then(|m| m.exec.as_deref())
+            .and_then(split_desktop_exec)
+            .map(|(_, args)| args)
+            .unwrap_or_default();
+        ShortcutBackupRecord {
+            lnk_path: desktop_path.clone(),
+            existed_before,
+            backup_path,
+            backup_sha256,
+            original_target: target_exe.to_string_lossy().into_owned(),
+            original_args: orig_args,
+            original_workdir: workdir,
+            original_icon: icon,
+        }
+    };
+
+    let display_name = sanitize_shortcut_name(&app.display_name, app_id);
+    let exec_line = build_desktop_exec_line(shim_exe, app_id, &record.original_args);
+    let rendered = render_launcher_desktop_entry(
+        &display_name,
+        &exec_line,
+        &record.original_icon,
+        &record.original_workdir,
+        sys_meta.as_ref().and_then(|m| m.categories.as_deref()),
+        sys_meta
+            .as_ref()
+            .and_then(|m| m.startup_wm_class.as_deref()),
+    );
+    write_atomic_bytes(&record.lnk_path, rendered.as_bytes())?;
+    Ok(Some(record))
+}
+
+#[cfg(any(not(windows), test))]
+fn verify_desktop_shortcut_file(desktop_path: &Path, shim_exe: &Path, app_id: &str) -> bool {
+    let Ok(raw) = std::fs::read_to_string(desktop_path) else {
+        return false;
+    };
+    let Some(meta) = parse_desktop_entry(&raw) else {
+        return false;
+    };
+    let Some(ref exec_line) = meta.exec else {
+        return false;
+    };
+    let Some((bin, args)) = split_desktop_exec(exec_line) else {
+        return false;
+    };
+    paths_equal_ignore_case(Path::new(&bin), shim_exe) && args_contain_launch_id(&args, app_id)
+}
+
+#[cfg(any(not(windows), test))]
+fn repair_desktop_shortcut_record(
+    app: &AppEntry,
+    sc: &ShortcutBackupRecord,
+    shim_exe: &Path,
+    app_id: &str,
+) -> Result<()> {
+    let new_exec = build_desktop_exec_line(shim_exe, app_id, &sc.original_args);
+    if sc.lnk_path.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&sc.lnk_path)
+        && parse_desktop_entry(&raw).is_some()
+    {
+        let rewritten = rewrite_desktop_entry_exec(&raw, &new_exec);
+        return write_atomic_bytes(&sc.lnk_path, rewritten.as_bytes());
+    }
+    if sc.existed_before
+        && let Some(ref bak) = sc.backup_path
+        && let Ok(raw) = std::fs::read_to_string(bak)
+        && parse_desktop_entry(&raw).is_some()
+    {
+        let rewritten = rewrite_desktop_entry_exec(&raw, &new_exec);
+        return write_atomic_bytes(&sc.lnk_path, rewritten.as_bytes());
+    }
+    let display_name = sanitize_shortcut_name(&app.display_name, app_id);
+    let rendered = render_launcher_desktop_entry(
+        &display_name,
+        &new_exec,
+        &sc.original_icon,
+        &sc.original_workdir,
+        None,
+        None,
+    );
+    write_atomic_bytes(&sc.lnk_path, rendered.as_bytes())
 }
 
 fn build_shortcut_args(app_id: &str, original_args: &str) -> String {
@@ -1623,11 +2230,6 @@ $items | ConvertTo-Json -Depth 3 -Compress
     }
 }
 
-#[cfg(not(windows))]
-fn inspect_shortcuts_via_powershell(_lnk_paths: &[PathBuf]) -> Result<Vec<ShortcutInfo>> {
-    Ok(Vec::new())
-}
-
 #[cfg(windows)]
 fn update_shortcut_via_powershell(
     lnk_path: &Path,
@@ -1663,17 +2265,6 @@ $sc.Save()
             ("AGENT_AI_LNK_ICON", icon_location),
         ],
     )?;
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn update_shortcut_via_powershell(
-    _lnk_path: &Path,
-    _target_path: &Path,
-    _arguments: &str,
-    _working_directory: &str,
-    _icon_location: &str,
-) -> Result<()> {
     Ok(())
 }
 
@@ -1749,13 +2340,6 @@ pub(crate) fn run_powershell_with_env(script: &str, envs: &[(&str, &str)]) -> Re
     }
 
     Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
-}
-
-#[cfg(not(windows))]
-pub(crate) fn run_powershell_with_env(_script: &str, _envs: &[(&str, &str)]) -> Result<String> {
-    Err(AppManagerError::Process(
-        "PowerShell is not available on Linux".to_string(),
-    ))
 }
 
 fn args_contain_launch_id(arguments: &str, app_id: &str) -> bool {
@@ -1935,5 +2519,128 @@ mod tests {
             normalize_path_segment(r"C:\Пользователи\User\Shims\"),
             normalize_path_segment(r"c:\пользователи\user\shims")
         );
+    }
+
+    #[test]
+    fn linux_desktop_shortcut_setup_verify_repair_and_rollback_preserves_icon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_apps = tmp.path().join("user-applications");
+        let sys_apps = tmp.path().join("sys-applications");
+        let backup_dir = tmp.path().join("backups");
+        std::fs::create_dir_all(&user_apps).unwrap();
+        std::fs::create_dir_all(&sys_apps).unwrap();
+
+        let target_exe = tmp.path().join("opt").join("cursor");
+        let shim_exe = tmp.path().join("AgentAIProxy").join("agent-ai-shim");
+        std::fs::create_dir_all(target_exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(shim_exe.parent().unwrap()).unwrap();
+        std::fs::write(&target_exe, b"bin").unwrap();
+        std::fs::write(&shim_exe, b"shim").unwrap();
+
+        // 1. Existing user `.desktop` file gets backed up & its Exec= rewritten while preserving Icon= & actions
+        let user_desktop = user_apps.join("cursor.desktop");
+        let original_desktop = format!(
+            "[Desktop Entry]\nType=Application\nName=Cursor\nExec={} --new-window %F\nIcon=cursor-custom-icon\nCategories=Development;IDE;\n\n[Desktop Action empty]\nName=New Empty Window\nExec=cursor --new-window\n",
+            super::format_desktop_exec_token(&target_exe)
+        );
+        std::fs::write(&user_desktop, &original_desktop).unwrap();
+
+        let records = super::apply_desktop_shortcut_setup(
+            "cursor",
+            &target_exe,
+            &shim_exe,
+            std::slice::from_ref(&user_apps),
+            &backup_dir,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].existed_before);
+        assert_eq!(records[0].original_icon, "cursor-custom-icon");
+
+        let updated = std::fs::read_to_string(&user_desktop).unwrap();
+        assert!(updated.contains("Icon=cursor-custom-icon"));
+        assert!(updated.contains("--launch cursor -- --new-window %F"));
+        assert!(
+            updated.contains(
+                "[Desktop Action empty]\nName=New Empty Window\nExec=cursor --new-window"
+            )
+        );
+        assert!(super::verify_desktop_shortcut_file(
+            &user_desktop,
+            &shim_exe,
+            "cursor"
+        ));
+
+        // Simulate drift and verify repair restores shim Exec= while keeping Icon=
+        let drifted = updated.replace("--launch cursor", "--launch other");
+        std::fs::write(&user_desktop, drifted).unwrap();
+        assert!(!super::verify_desktop_shortcut_file(
+            &user_desktop,
+            &shim_exe,
+            "cursor"
+        ));
+        let app = AppEntry {
+            id: "cursor".to_string(),
+            display_name: "Cursor".to_string(),
+            family: AppFamily::Cursor,
+            exe_path: Some(target_exe.clone()),
+            config_path: None,
+            is_cli: false,
+            is_msix: false,
+            installed: true,
+            configured: false,
+            custom: false,
+            chromium_flag_only: false,
+        };
+        super::repair_desktop_shortcut_record(&app, &records[0], &shim_exe, "cursor").unwrap();
+        assert!(super::verify_desktop_shortcut_file(
+            &user_desktop,
+            &shim_exe,
+            "cursor"
+        ));
+
+        // 2. Launcher creation reads read-only system `.desktop` for Icon=/StartupWMClass= without touching it
+        let sys_desktop = sys_apps.join("windsurf.desktop");
+        let windsurf_exe = tmp.path().join("opt").join("windsurf");
+        std::fs::write(&windsurf_exe, b"bin").unwrap();
+        let sys_content = format!(
+            "[Desktop Entry]\nType=Application\nName=Windsurf\nExec={} %U\nIcon=/usr/share/pixmaps/windsurf.png\nCategories=Development;\nStartupWMClass=Windsurf\n",
+            super::format_desktop_exec_token(&windsurf_exe)
+        );
+        std::fs::write(&sys_desktop, &sys_content).unwrap();
+
+        let ws_app = AppEntry {
+            id: "windsurf".to_string(),
+            display_name: "Windsurf".to_string(),
+            family: AppFamily::Windsurf,
+            exe_path: Some(windsurf_exe.clone()),
+            config_path: None,
+            is_cli: false,
+            is_msix: false,
+            installed: true,
+            configured: false,
+            custom: false,
+            chromium_flag_only: false,
+        };
+        let created = super::create_desktop_launcher_shortcut_with_system_dirs(
+            &ws_app,
+            "windsurf",
+            &windsurf_exe,
+            &shim_exe,
+            std::slice::from_ref(&user_apps),
+            std::slice::from_ref(&sys_apps),
+            &backup_dir,
+            &[],
+        )
+        .unwrap()
+        .expect("launcher desktop entry created");
+        assert!(!created.existed_before);
+        assert_eq!(created.original_icon, "/usr/share/pixmaps/windsurf.png");
+        let launcher_txt = std::fs::read_to_string(&created.lnk_path).unwrap();
+        assert!(launcher_txt.contains("Icon=/usr/share/pixmaps/windsurf.png"));
+        assert!(launcher_txt.contains("StartupWMClass=Windsurf"));
+        assert!(launcher_txt.contains("--launch windsurf -- %U"));
+        assert_eq!(std::fs::read_to_string(&sys_desktop).unwrap(), sys_content);
     }
 }

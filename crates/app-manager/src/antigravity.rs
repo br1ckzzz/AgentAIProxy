@@ -31,13 +31,13 @@ use windows_sys::Win32::System::Threading::{
 use crate::{AppEntry, AppManagerError, Result, launch_via_proxy};
 
 const CLASSIC_CRED_TARGET: &str = "gemini:antigravity";
-#[cfg(windows)]
 const CLASSIC_UNIFIED_CRED_TARGET: &str = "gemini:antigravity-unified";
-#[cfg(windows)]
 const CLASSIC_CRED_USER: &str = "antigravity";
-#[cfg(windows)]
 const CLASSIC_UNIFIED_CRED_USER: &str = "antigravity-unified";
+#[cfg(windows)]
 const ANTIGRAVITY_API_USER_AGENT: &str = "antigravity/2.41.1 windows/amd64";
+#[cfg(not(windows))]
+const ANTIGRAVITY_API_USER_AGENT: &str = "antigravity/2.41.1 linux/amd64";
 const DEFAULT_QUOTA_BASES: &[&str] = &[
     "https://daily-cloudcode-pa.googleapis.com",
     "https://cloudcode-pa.googleapis.com",
@@ -338,8 +338,69 @@ fn read_all_classic_credentials() -> Vec<ClassicCredentialPayload> {
 }
 
 #[cfg(not(windows))]
+fn secret_tool_lookup(attrs: &[(&str, &str)]) -> Result<Option<String>> {
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new("secret-tool");
+    cmd.arg("lookup");
+    for (k, v) in attrs {
+        cmd.arg(k).arg(v);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let out = match cmd.output() {
+        Ok(o) => o,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(AppManagerError::Io(err)),
+    };
+    if !out.status.success() || out.stdout.is_empty() {
+        return Ok(None);
+    }
+    let text = String::from_utf8(out.stdout).map_err(|e| {
+        AppManagerError::InvalidInput(format!("invalid UTF-8 from secret-tool lookup: {e}"))
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_string()))
+    }
+}
+
+#[cfg(not(windows))]
+fn read_classic_credential_target(
+    target: &str,
+    default_user: &str,
+) -> Result<Option<ClassicCredentialPayload>> {
+    let lookups: [&[(&str, &str)]; 3] = [
+        &[("service", target), ("username", default_user)],
+        &[("service", target), ("account", default_user)],
+        &[("service", target)],
+    ];
+    for attrs in lookups {
+        if let Some(text) = secret_tool_lookup(attrs)?
+            && let Ok(payload) = serde_json::from_str::<ClassicCredentialPayload>(&text)
+        {
+            return Ok(Some(payload));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(not(windows))]
 fn read_all_classic_credentials() -> Vec<ClassicCredentialPayload> {
-    Vec::new()
+    let mut out = Vec::new();
+    for (target, user) in [
+        (CLASSIC_UNIFIED_CRED_TARGET, CLASSIC_UNIFIED_CRED_USER),
+        (CLASSIC_CRED_TARGET, CLASSIC_CRED_USER),
+    ] {
+        if let Ok(Some(cred)) = read_classic_credential_target(target, user) {
+            out.push(cred);
+        }
+    }
+    out
 }
 
 #[cfg(windows)]
@@ -428,14 +489,86 @@ pub fn write_classic_credential(payload: &ClassicCredentialPayload) -> Result<()
 
 #[cfg(not(windows))]
 pub fn read_classic_credential() -> Result<Option<ClassicCredentialPayload>> {
-    Ok(None)
+    if let Ok(Some(unified)) =
+        read_classic_credential_target(CLASSIC_UNIFIED_CRED_TARGET, CLASSIC_UNIFIED_CRED_USER)
+    {
+        return Ok(Some(unified));
+    }
+    read_classic_credential_target(CLASSIC_CRED_TARGET, CLASSIC_CRED_USER)
 }
 
 #[cfg(not(windows))]
-pub fn write_classic_credential(_payload: &ClassicCredentialPayload) -> Result<()> {
-    Err(AppManagerError::InvalidInput(format!(
-        "Windows Credential Manager ({CLASSIC_CRED_TARGET}) is not available on Linux; use IDE account switching instead"
-    )))
+fn write_classic_credential_target(
+    target: &str,
+    default_user: &str,
+    payload: &ClassicCredentialPayload,
+) -> Result<()> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let json = serde_json::to_string(payload)?;
+    let label = format!("AgentAIProxy ({target})");
+    let mut child = Command::new("secret-tool")
+        .args([
+            "store",
+            "--label",
+            &label,
+            "service",
+            target,
+            "username",
+            default_user,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                AppManagerError::Process(
+                    "Утилита `secret-tool` (libsecret-tools) не найдена — установите пакет `libsecret-tools` или переключите аккаунт через Antigravity IDE (`state.vscdb`).".to_string(),
+                )
+            } else {
+                AppManagerError::Io(e)
+            }
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(json.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(AppManagerError::Process(format!(
+            "secret-tool store failed for `{target}` (проверьте, что GNOME Keyring / KWallet разблокирован): {}",
+            stderr.trim()
+        )));
+    }
+
+    let readback = read_classic_credential_target(target, default_user)?;
+    let matches = readback.as_ref().is_some_and(|got| {
+        got.token.access_token == payload.token.access_token
+            && got.token.refresh_token == payload.token.refresh_token
+            && got.id_token_email == payload.id_token_email
+            && got.unified == payload.unified
+    });
+    if !matches {
+        return Err(AppManagerError::BackupIntegrity(format!(
+            "Secret Service readback mismatch after secret-tool store for `{target}`"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn write_classic_credential(payload: &ClassicCredentialPayload) -> Result<()> {
+    let unified = payload.as_unified();
+    write_classic_credential_target(
+        CLASSIC_UNIFIED_CRED_TARGET,
+        CLASSIC_UNIFIED_CRED_USER,
+        &unified,
+    )?;
+    write_classic_credential_target(CLASSIC_CRED_TARGET, CLASSIC_CRED_USER, payload)?;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -686,10 +819,17 @@ pub fn hot_switch_classic(
 
     let initial = list_antigravity_process_status();
     if initial.classic_pids.is_empty() {
+        let store_name = if cfg!(windows) {
+            "Windows Credential Manager"
+        } else {
+            "Secret Service (Keyring)"
+        };
         return Ok(ClientSwitchStatus {
             mode: "written_offline".to_string(),
             restarted_client: false,
-            detail: "Учётная запись записана в Windows Credential Manager (Antigravity Classic не запущен).".to_string(),
+            detail: format!(
+                "Учётная запись записана в {store_name} (Antigravity Classic не запущен)."
+            ),
         });
     }
 

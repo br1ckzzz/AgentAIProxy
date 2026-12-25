@@ -150,7 +150,17 @@ jobs:
             exit "$RC"
           fi
 
+      - name: Validate browser extension (MV3 + JS syntax)
+        run: |
+          node -e "const m = require('./browser-extension/manifest.json'); if (m.manifest_version !== 3) process.exit(1);"
+          node --check browser-extension/background.js
+          node --check browser-extension/popup.js
+          node --check browser-extension/unlock-hook.js
+          node --check browser-extension/unlock-status.js
+          node scripts/test-browser-extension.js
+
       - name: Package Linux archive & run offline CLI smoke check
         run: |
           bash scripts/package-linux.sh --skip-ui-build --skip-sidecars
           ./target/release/AgentAIProxy --recover --dry-run
+          ./target/release/AgentAIProxy-Recovery --dry-run --quiet

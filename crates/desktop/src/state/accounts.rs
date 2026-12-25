@@ -420,10 +420,12 @@ impl AppCoordinator {
                 }
             }
 
-            Err(DesktopError::NotFound(
+            let not_found_msg = if cfg!(windows) {
                 "Не найден активный аккаунт Antigravity (ни в Windows Credential Manager, ни в Antigravity IDE)."
-                    .to_string(),
-            ))
+            } else {
+                "Не найден активный аккаунт Antigravity (проверены Secret Service / Keyring и ~/.config/Antigravity/User/globalStorage/state.vscdb)."
+            };
+            Err(DesktopError::NotFound(not_found_msg.to_string()))
         })
         .await
         .map_err(|e| DesktopError::InvalidInput(format!("capture task failed: {e}")))??;
@@ -586,12 +588,29 @@ impl AppCoordinator {
                                 &email,
                                 &secret_for_blocking,
                             );
-                            Some(hot_switch_classic(
+                            match hot_switch_classic(
                                 &payload,
                                 classic_app.as_ref(),
                                 bridge_port,
                                 allow_restart_fallback,
-                            )?)
+                            ) {
+                                Ok(status) => Some(status),
+                                Err(err)
+                                    if cfg!(not(windows))
+                                        && parsed_target == SwitchTarget::Both
+                                        && default_ide_state_db_path()
+                                            .is_some_and(|p| p.is_file()) =>
+                                {
+                                    Some(ClientSwitchStatus {
+                                        mode: "skipped".to_string(),
+                                        restarted_client: false,
+                                        detail: format!(
+                                            "Secret Service пропущен ({err}); используется база state.vscdb."
+                                        ),
+                                    })
+                                }
+                                Err(err) => return Err(err.into()),
+                            }
                         } else {
                             None
                         };
@@ -599,7 +618,7 @@ impl AppCoordinator {
                     let i_res = if matches!(parsed_target, SwitchTarget::Ide | SwitchTarget::Both) {
                         let db_path = default_ide_state_db_path().ok_or_else(|| {
                             DesktopError::NotFound(
-                                "APPDATA path for Antigravity IDE not found".to_string(),
+                                "Конфигурационная папка Antigravity IDE не найдена".to_string(),
                             )
                         })?;
                         if db_path.is_file() {

@@ -163,6 +163,12 @@ fn conflict_detectors_identify_vpn_fake_ip_doh_and_proxy_loops() {
         "Clash",
         "Meta Wintun Adapter"
     ));
+    assert!(diagnostics::is_vpn_adapter_name("wg0", ""));
+    assert!(diagnostics::is_vpn_adapter_name("tun0", ""));
+    assert!(diagnostics::is_vpn_adapter_name("sing-tun", ""));
+    assert!(diagnostics::is_vpn_adapter_name("tailscale0", ""));
+    assert!(!diagnostics::is_vpn_adapter_name("agentaiproxy0", ""));
+    assert!(!diagnostics::is_vpn_adapter_name("eth0", ""));
     assert!(!diagnostics::is_vpn_adapter_name(
         "Wi-Fi",
         "Intel(R) Wi-Fi 6 AX200"
@@ -171,6 +177,14 @@ fn conflict_detectors_identify_vpn_fake_ip_doh_and_proxy_loops() {
         "AgentAIProxy",
         "Wintun Userspace Tunnel"
     ));
+
+    let mut running_hypr: std::collections::HashSet<String> = std::collections::HashSet::new();
+    assert!(!diagnostics::has_running_polkit_agent(&running_hypr));
+    running_hypr.insert("hyprpolkitagent".to_string());
+    assert!(diagnostics::has_running_polkit_agent(&running_hypr));
+    let mut running_kde: std::collections::HashSet<String> = std::collections::HashSet::new();
+    running_kde.insert("plasmashell".to_string());
+    assert!(diagnostics::has_running_polkit_agent(&running_kde));
 
     // ProxyEnable=1 pointing directly to bridge_port -> loop
     assert!(diagnostics::detect_wininet_proxy_loop(

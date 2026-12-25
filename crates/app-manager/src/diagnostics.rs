@@ -1,22 +1,28 @@
+use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+#[cfg(windows)]
+use std::net::{IpAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_ai_proxy_core::{AiService, redact_secrets};
-use agent_ai_proxy_dns_engine::nrpt_native::{
-    ForeignNrptRule, list_foreign_nrpt_rules, nrpt_namespace_overlaps_domain,
-};
+#[cfg(windows)]
+use agent_ai_proxy_dns_engine::nrpt_native::list_foreign_nrpt_rules;
+use agent_ai_proxy_dns_engine::nrpt_native::{ForeignNrptRule, nrpt_namespace_overlaps_domain};
 use agent_ai_proxy_net_engine::probe::{ServiceProbeResult, verify_service_via_proxy};
 use serde::{Deserialize, Serialize};
 
+#[cfg(windows)]
 use crate::configurator::run_powershell_with_env;
 use crate::net_inspect;
+#[cfg(windows)]
 use crate::windows_pac;
 use crate::{AppEntry, VerifyReport, verify_and_repair_app};
 
 const SERVICE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const LOCAL_PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+#[cfg(windows)]
 const FOREIGN_NRPT_UDP_TIMEOUT: Duration = Duration::from_millis(650);
 const CORE_AI_NRPT_CHECK_DOMAINS: &[&str] = &[
     "cloudcode-pa.googleapis.com",
@@ -28,6 +34,7 @@ const CORE_AI_NRPT_CHECK_DOMAINS: &[&str] = &[
     "aistudio.google.com",
 ];
 const MAX_LOCAL_STATE_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg(windows)]
 const INTERNET_SETTINGS_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
@@ -36,9 +43,11 @@ const VPN_ADAPTER_KEYWORDS: &[&str] = &[
     "wintun",
     "tap-windows",
     "tap-proton",
+    "proton",
     "clash",
     "mihomo",
     "sing-box",
+    "sing-tun",
     "nekoray",
     "nekobox",
     "outline",
@@ -334,6 +343,10 @@ pub fn run_system_conflict_scan(bridge_port: u16) -> SystemConflictReport {
             assess_foreign_nrpt_rules(&list_foreign_nrpt_rules(), probe_udp_dns_server_alive);
         scan_warnings.extend(foreign_nrpt_warnings);
     }
+    #[cfg(not(windows))]
+    {
+        scan_warnings.extend(collect_linux_diagnostic_warnings());
+    }
 
     match inspect_hosts_file(&default_system_hosts_path()) {
         HostsStatus::Clean => {}
@@ -442,11 +455,12 @@ pub fn format_copyable_report(report: &DiagnosticsReport) -> String {
         }
     );
     let _ = writeln!(out, "Fake-IP DNS (198.18.0.0/15): {}", c.has_fake_ip_dns);
-    let _ = writeln!(
-        out,
-        "WinINET proxy loop / dead port: {}",
-        c.proxy_loop_detected
-    );
+    let proxy_loop_label = if cfg!(windows) {
+        "WinINET proxy loop / dead port"
+    } else {
+        "System proxy loop / dead port"
+    };
+    let _ = writeln!(out, "{proxy_loop_label}: {}", c.proxy_loop_detected);
     if !c.browser_doh_notes.is_empty() {
         let _ = writeln!(out, "Browser DoH notes:");
         for note in &c.browser_doh_notes {
@@ -475,7 +489,52 @@ pub fn is_vpn_adapter_name(name: &str, description: &str) -> bool {
     if combined.contains("agentaiproxy") {
         return false;
     }
-    VPN_ADAPTER_KEYWORDS.iter().any(|kw| combined.contains(kw))
+    if VPN_ADAPTER_KEYWORDS.iter().any(|kw| combined.contains(kw)) {
+        return true;
+    }
+    let iface = name.trim().to_ascii_lowercase();
+    is_linux_vpn_interface_prefix(&iface)
+}
+
+fn is_linux_vpn_interface_prefix(iface: &str) -> bool {
+    for prefix in ["wg", "tun", "utun", "tap", "ppp"] {
+        if let Some(rest) = iface.strip_prefix(prefix)
+            && !rest.is_empty()
+            && rest
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_digit() || *b == b'-' || *b == b'_')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `running_exes` (lowercased process names) includes a known Linux
+/// Polkit authentication agent or full DE shell that provides one natively.
+pub fn has_running_polkit_agent(running_exes: &HashSet<String>) -> bool {
+    const POLKIT_AGENT_EXES: &[&str] = &[
+        "polkit-gnome-authentication-agent-1",
+        "polkit-kde-authentication-agent-1",
+        "xfce-polkit",
+        "lxpolkit",
+        "lxqt-policykit-agent",
+        "mate-polkit",
+        "polkit-mate-authentication-agent-1",
+        "hyprpolkitagent",
+        "pantheon-agent-polkit",
+        "polkit-dumb-agent",
+        "ukui-polkit",
+        "gnome-shell",
+        "plasmashell",
+        "cinnamon",
+    ];
+    running_exes.iter().any(|proc_name| {
+        POLKIT_AGENT_EXES
+            .iter()
+            .any(|agent| proc_name.contains(agent))
+    })
 }
 
 /// Checks WinINET `ProxyServer` (when `ProxyEnable == 1`) and `AutoConfigURL` for loopback
@@ -598,6 +657,7 @@ fn is_loopback_port_alive(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, LOCAL_PORT_PROBE_TIMEOUT).is_ok()
 }
 
+#[cfg(windows)]
 fn scan_browser_doh_notes() -> Vec<String> {
     let Ok(local_app_data) = std::env::var("LOCALAPPDATA") else {
         return Vec::new();
@@ -615,15 +675,48 @@ fn scan_browser_doh_notes() -> Vec<String> {
         ),
     ];
 
+    collect_browser_doh_notes(&browsers)
+}
+
+#[cfg(not(windows))]
+fn scan_browser_doh_notes() -> Vec<String> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        });
+    let Some(base) = base else {
+        return Vec::new();
+    };
+    let browsers = [
+        ("Chrome", base.join("google-chrome").join("Local State")),
+        ("Chromium", base.join("chromium").join("Local State")),
+        ("Edge", base.join("microsoft-edge").join("Local State")),
+        (
+            "Brave",
+            base.join("BraveSoftware")
+                .join("Brave-Browser")
+                .join("Local State"),
+        ),
+        ("Vivaldi", base.join("vivaldi").join("Local State")),
+    ];
+
+    collect_browser_doh_notes(&browsers)
+}
+
+fn collect_browser_doh_notes(browsers: &[(&str, PathBuf)]) -> Vec<String> {
     let mut notes = Vec::new();
     for (name, path) in browsers {
-        let Ok(meta) = std::fs::metadata(&path) else {
+        let Ok(meta) = std::fs::metadata(path) else {
             continue;
         };
         if !meta.is_file() || meta.len() > MAX_LOCAL_STATE_BYTES {
             continue;
         }
-        if let Ok(raw) = std::fs::read_to_string(&path)
+        if let Ok(raw) = std::fs::read_to_string(path)
             && let Some(note) = inspect_browser_local_state_json(name, &raw)
         {
             notes.push(note);
@@ -632,6 +725,7 @@ fn scan_browser_doh_notes() -> Vec<String> {
     notes
 }
 
+#[cfg(windows)]
 #[derive(Deserialize)]
 struct PsAdapterSnapshot {
     #[serde(default)]
@@ -640,6 +734,7 @@ struct PsAdapterSnapshot {
     dns_servers: Vec<PsAdapterDnsItem>,
 }
 
+#[cfg(windows)]
 #[derive(Deserialize)]
 struct PsAdapterItem {
     #[serde(default)]
@@ -648,6 +743,7 @@ struct PsAdapterItem {
     description: String,
 }
 
+#[cfg(windows)]
 #[derive(Deserialize)]
 struct PsAdapterDnsItem {
     #[serde(default)]
@@ -730,6 +826,7 @@ $dns = @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyCon
 #[cfg(not(windows))]
 fn inspect_adapters_and_dns() -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut vpns = Vec::new();
+    let mut fake_ip_adapters = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -745,9 +842,79 @@ fn inspect_adapters_and_dns() -> (Vec<String>, Vec<String>, Vec<String>) {
             }
         }
     }
+    if let Ok(resolv) = std::fs::read_to_string("/etc/resolv.conf")
+        && !resolv.contains("# AgentAIProxy managed")
+        && resolv.lines().any(|line| {
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            trimmed
+                .strip_prefix("nameserver")
+                .and_then(|rest| rest.split_whitespace().next())
+                .is_some_and(is_fake_ip_dns)
+        })
+    {
+        fake_ip_adapters.push("/etc/resolv.conf".to_string());
+    }
     vpns.sort();
     vpns.dedup();
-    (vpns, Vec::new(), Vec::new())
+    (vpns, fake_ip_adapters, Vec::new())
+}
+
+#[cfg(not(windows))]
+fn collect_linux_diagnostic_warnings() -> Vec<String> {
+    let mut warnings = Vec::new();
+
+    // 1. Polkit / pkexec availability for unprivileged desktop sessions (Hyprland / Sway / i3)
+    let is_root = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .is_some_and(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(2))
+                == Some("0")
+        });
+    if !is_root {
+        let has_pkexec = ["/usr/bin/pkexec", "/bin/pkexec", "/usr/local/bin/pkexec"]
+            .iter()
+            .any(|p| Path::new(p).is_file())
+            || std::env::var_os("PATH").is_some_and(|paths| {
+                std::env::split_paths(&paths).any(|dir| dir.join("pkexec").is_file())
+            });
+        if !has_pkexec {
+            warnings.push(
+                "Утилита pkexec (polkit) не найдена — для Split-TUN и Split-DNS установите polkit или запускайте с правами root."
+                    .to_string(),
+            );
+        } else {
+            let has_gui_session = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+                || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+            if has_gui_session {
+                let running = net_inspect::running_process_exe_names();
+                if !has_running_polkit_agent(&running) {
+                    warnings.push(
+                        "Не найден запущенный polkit-агент (часто на Hyprland/Sway/i3) — окно запроса пароля pkexec для Split-TUN может не появиться. Запустите hyprpolkitagent или polkit-gnome-authentication-agent-1."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Warn when `/etc/resolv.conf` is a symlink managed by a non-systemd-resolved tool
+    if let Ok(meta) = std::fs::symlink_metadata("/etc/resolv.conf")
+        && meta.file_type().is_symlink()
+        && let Ok(target) = std::fs::read_link("/etc/resolv.conf")
+    {
+        let target_str = target.to_string_lossy().to_ascii_lowercase();
+        let is_resolved = target_str.contains("systemd/resolve");
+        if !is_resolved {
+            warnings.push(format!(
+                "/etc/resolv.conf управляется сторонней службой (symlink -> {}): Split-DNS через systemd-resolved может потребовать активации systemd-resolved.",
+                target.display()
+            ));
+        }
+    }
+
+    warnings
 }
 
 fn build_conflict_summary(
@@ -769,7 +936,11 @@ fn build_conflict_summary(
         issues.push("Fake-IP DNS (198.18.0.0/15) detected".to_string());
     }
     if proxy_loop {
-        issues.push("WinINET proxy loop or dead loopback proxy detected".to_string());
+        issues.push(if cfg!(windows) {
+            "WinINET proxy loop or dead loopback proxy detected".to_string()
+        } else {
+            "System proxy loop or dead loopback proxy detected".to_string()
+        });
     }
     if !doh_notes.is_empty() {
         issues.push(format!(
@@ -842,6 +1013,7 @@ where
     warnings
 }
 
+#[cfg(windows)]
 fn probe_udp_dns_server_alive(server: &str) -> bool {
     let trimmed = server.trim().trim_matches(['[', ']']);
     let addr: SocketAddr = if let Ok(sa) = server.trim().parse::<SocketAddr>() {

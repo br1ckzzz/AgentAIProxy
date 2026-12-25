@@ -137,15 +137,41 @@ fn cleanup_split_tunnel_route(dry_run: bool, actions: &mut Vec<String>) {
 
     #[cfg(not(windows))]
     {
-        let ok = Command::new("ip")
+        let route_ok = Command::new("ip")
             .args(["route", "del", "198.18.0.0/15", "dev", "agentaiproxy0"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
-        if ok {
+        if route_ok {
             actions.push("Удалён остаточный маршрут TUN 198.18.0.0/15".to_string());
+        }
+        let link_ok = Command::new("ip")
+            .args(["link", "del", "agentaiproxy0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if link_ok {
+            actions.push("Удалён остаточный TUN-интерфейс agentaiproxy0".to_string());
+        }
+        let dns_revert_ok = Command::new("resolvectl")
+            .args(["revert", "agentaiproxy0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if dns_revert_ok {
+            let _ = Command::new("resolvectl")
+                .args(["flush-caches"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            actions.push("Сброшены правила systemd-resolved на agentaiproxy0".to_string());
         }
     }
 }

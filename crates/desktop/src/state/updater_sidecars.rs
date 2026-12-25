@@ -587,6 +587,14 @@ impl AppCoordinator {
                         DesktopError::Archive(format!("sidecar hash verification task failed: {e}"))
                     })??;
             if already_valid {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &final_path,
+                        std::fs::Permissions::from_mode(0o755),
+                    );
+                }
                 self.record_sidecar_hash_cache(
                     artifact.kind,
                     meta.len(),
@@ -803,6 +811,11 @@ impl AppCoordinator {
         .await
         .map_err(|e| DesktopError::Archive(format!("sidecar verify task failed: {e}")))?;
         if local_valid {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+            }
             return Ok(Some(target));
         }
 
@@ -823,7 +836,11 @@ impl AppCoordinator {
                     if cand.is_file() && verify_file_sha256(&cand, expected_sha).unwrap_or(false) {
                         std::fs::create_dir_all(&bin_dir_create)?;
                         let bytes = std::fs::read(&cand)?;
-                        write_atomic_bytes(&target_dest, &bytes)?;
+                        agent_ai_proxy_core::write_atomic_bytes_with_mode(
+                            &target_dest,
+                            &bytes,
+                            Some(0o755),
+                        )?;
                         return Ok(Some(cand));
                     }
                 }

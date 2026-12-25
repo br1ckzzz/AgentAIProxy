@@ -330,7 +330,27 @@ fn apply_staged_update(staging_dir: &Path, install_dir: &Path) -> Result<(), Str
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+            let is_exec = matches!(
+                file_name,
+                "AgentAIProxy"
+                    | "AgentAIProxy-Recovery"
+                    | "agent-ai-proxy"
+                    | "agent-ai-shim"
+                    | "agent-ai-elevated-helper"
+                    | "agent-ai-recovery"
+                    | "xray"
+                    | "wireproxy"
+            ) || file_name.ends_with(".sh");
+            let mode = if is_exec {
+                0o755
+            } else {
+                std::fs::metadata(&src)
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .ok()
+                    .filter(|&m| m != 0)
+                    .unwrap_or(0o644)
+            };
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode));
         }
 
         swapped.push((dest, prev_backup));

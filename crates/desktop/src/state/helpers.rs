@@ -745,6 +745,7 @@ fn extract_tar_gz_safely(tar_gz_path: &Path, dest_dir: &Path) -> Result<()> {
                 file_name,
                 "agent-ai-proxy"
                     | "AgentAIProxy"
+                    | "AgentAIProxy-Recovery"
                     | "agent-ai-shim"
                     | "agent-ai-elevated-helper"
                     | "agent-ai-recovery"

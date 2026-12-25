@@ -125,16 +125,19 @@ System dependencies (Debian / Ubuntu):
 Optional dependencies:
   - polkit (pkexec) for Split-TUN (/dev/net/tun, interface agentaiproxy0) and Split-DNS (systemd-resolved / resolvectl)
   - iproute2 (ip) for Split-TUN interface routing
+  - libsecret-tools (secret-tool) for GNOME Keyring / KWallet Antigravity Classic account sync
 
 Auto-discovery of AI apps:
   AgentAIProxy automatically scans \$PATH, /usr/bin, /usr/local/bin, /snap/bin, Flatpak exports,
   /opt, ~/Applications (*.AppImage), ~/.local/bin, nvm/fnm/pnpm CLI directories, and ~/.config/*.
+  User .desktop shortcut trampolines are written only to ~/.local/share/applications/ with SHA-256 backup.
   If a custom or versioned binary is installed elsewhere, attach it manually in the Apps tab.
 
 Quick start:
   1. Optional: ./install.sh          (adds desktop menu entry and icon)
   2. Run:      ./AgentAIProxy
-  3. Recovery: ./restore-internet.sh (or ./AgentAIProxy --recover --dry-run)
+  3. Recovery: ./AgentAIProxy-Recovery (supports --dry-run, --full-uninstall, --quiet, --json)
+               or ./restore-internet.sh
 EOF
 
 echo "==> Creating archive ${DIST_DIR}/${PKG_NAME}.tar.gz"

@@ -6,10 +6,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "==> AgentAIProxy emergency internet recovery (Linux)"
 
-# 1. Run built-in offline recovery if AgentAIProxy binary is adjacent.
-if [[ -x "$SCRIPT_DIR/AgentAIProxy" ]]; then
+# 1. Run standalone Recovery binary (no WebKitGTK needed) or fallback to main binary --recover.
+if [[ -x "$SCRIPT_DIR/AgentAIProxy-Recovery" ]]; then
+  echo "--> Running $SCRIPT_DIR/AgentAIProxy-Recovery --quiet"
+  "$SCRIPT_DIR/AgentAIProxy-Recovery" --quiet || true
+elif [[ -x "$SCRIPT_DIR/AgentAIProxy" ]]; then
   echo "--> Running $SCRIPT_DIR/AgentAIProxy --recover"
   "$SCRIPT_DIR/AgentAIProxy" --recover || true
+fi
+
+# 1b. Clean up stale agentaiproxy0 TUN route/interface if left behind.
+if command -v ip >/dev/null 2>&1; then
+  ip route del 198.18.0.0/15 dev agentaiproxy0 >/dev/null 2>&1 || true
+  ip link del agentaiproxy0 >/dev/null 2>&1 || true
 fi
 
 # 2. Revert systemd-resolved DNS rules on agentaiproxy0 & flush caches.
