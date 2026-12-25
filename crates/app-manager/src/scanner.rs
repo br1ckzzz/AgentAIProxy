@@ -264,9 +264,17 @@ pub fn scan_installed_apps_in(
 }
 
 #[cfg(not(windows))]
+type LinuxAppSpec = (
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+    Option<&'static str>,
+);
+
+#[cfg(not(windows))]
 fn apply_linux_discovery_overrides(roots: &ScanRoots, entries: &mut [AppEntry]) {
     // (app_id, binary/flatpak names, AppImage prefixes, relative config path under XDG_CONFIG_HOME)
-    let linux_specs: &[(&str, &[&str], &[&str], Option<&str>)] = &[
+    let linux_specs: &[LinuxAppSpec] = &[
         (
             "google-antigravity",
             &["antigravity", "Antigravity"],
