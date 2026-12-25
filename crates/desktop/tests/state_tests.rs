@@ -630,7 +630,11 @@ fn trusted_release_url_rejects_custom_port_and_userinfo_and_asset_name_derivatio
             Some("v0.3.0"),
             "https://api.github.com/repos/br1ckzzz/AgentAIProxy/releases/assets/999"
         ),
-        "AgentAIProxy-v0.3.0-windows-x64.zip"
+        if cfg!(windows) {
+            "AgentAIProxy-v0.3.0-windows-x64.zip"
+        } else {
+            "AgentAIProxy-v0.3.0-linux-x64.tar.gz"
+        }
     );
     assert_eq!(
         derive_release_asset_name(
@@ -646,7 +650,11 @@ fn trusted_release_url_rejects_custom_port_and_userinfo_and_asset_name_derivatio
             None,
             "https://api.github.com/repos/br1ckzzz/AgentAIProxy/releases/assets/999"
         ),
-        "AgentAIProxy-windows-x64.zip"
+        if cfg!(windows) {
+            "AgentAIProxy-windows-x64.zip"
+        } else {
+            "AgentAIProxy-linux-x64.tar.gz"
+        }
     );
 }
 

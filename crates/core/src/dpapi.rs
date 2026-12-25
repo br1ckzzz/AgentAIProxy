@@ -258,13 +258,6 @@ fn secret_unprotect(store_path: &Path, blob: &[u8]) -> Result<Vec<u8>> {
         .map_err(|_| CoreError::InvalidInput("secret decryption failed".to_string()))
 }
 
-#[cfg(unix)]
-fn set_owner_only_mode(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>> {
