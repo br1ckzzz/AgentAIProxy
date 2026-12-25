@@ -6,12 +6,13 @@
 
 **Локальный инструмент для точечной маршрутизации ИИ-приложений, IDE и CLI в обход гео-ограничений — без модификации бинарников и без замедления обычного интернета.**
 
-[![Release](https://img.shields.io/badge/version-v0.6.3_(в_разработке)-2563eb?style=flat-square)](https://github.com/br1ckzzz/AgentAIProxy/releases)
+[![Release](https://img.shields.io/badge/version-v0.6.4_(в_разработке)-2563eb?style=flat-square)](https://github.com/br1ckzzz/AgentAIProxy/releases)
 [![Status](https://img.shields.io/badge/status-active_development-f59e0b?style=flat-square)](#статус-проекта)
 [![Rust](https://img.shields.io/badge/Rust-2024-000000?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white)](https://v2.tauri.app/)
 [![React](https://img.shields.io/badge/React_19-TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://react.dev/)
-[![Platform](https://img.shields.io/badge/Windows-10%2F11_x64-0078D6?style=flat-square&logo=windows&logoColor=white)](#платформы-и-ветки-разработки)
+[![Windows](https://img.shields.io/badge/Windows-10%2F11_x64-0078D6?style=flat-square&logo=windows&logoColor=white)](#платформы-и-ветки-разработки)
+[![Linux](https://img.shields.io/badge/Linux-x86__64-FCC624?style=flat-square&logo=linux&logoColor=black)](#платформы-и-ветки-разработки)
 [![License](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
 
 [Скачать релиз](https://github.com/br1ckzzz/AgentAIProxy/releases) · [История изменений](CHANGELOG.md) · [Telegram-канал и DNS](https://t.me/lunemi_dns)
@@ -87,7 +88,7 @@ Google позволяет официально проверить и запро�
 
 | Слой | Технологии и языки | Назначение |
 | --- | --- | --- |
-| **Ядро и сеть** | **Rust** (Edition 2024, `tokio`, `reqwest`, `smoltcp`, `windows-sys`) | 8 крейтов workspace: конфиг, DPAPI-секреты, локальный HTTP/SOCKS5-мост, PAC, DPI desync, автоподбор, DoH/DoT/DoQ/NRPT, Split-Tunnel Wintun, elevated-helper, лаунчер `shim`, аудит и апдейтер. |
+| **Ядро и сеть** | **Rust** (Edition 2024, `tokio`, `reqwest`, `smoltcp`, `windows-sys`) | 9 крейтов workspace: конфиг, шифрованные секреты, локальный HTTP/SOCKS5-мост, PAC, DPI desync, автоподбор, DoH/DoT/DoQ/NRPT/`systemd-resolved`, Split-Tunnel TUN, elevated-helper, лаунчер `shim`, автономный `recovery`, аудит и апдейтер. |
 | **Десктоп-оболочка** | **Tauri v2** (Rust + WebView2) | Нативное окно (`Mica` на Windows 11), системный трей, единичный экземпляр, перехват `WM_QUERYENDSESSION`, CLI-режим `--recover`. |
 | **Интерфейс** | **TypeScript**, **React 19**, **Vite**, **CSS** | Режимы «Простой» и «Расширенный», светлая/тёмная темы, живые события, понятные уведомления и 48+ UI-тестов (`Vitest`). |
 | **Расширение браузера** | **JavaScript** (Chrome Manifest V3) | Выборочный PAC в браузере, автономный анлок Flow / Flow Music / AI Studio, синхронизация с локальным мостом. |
@@ -111,8 +112,7 @@ Google позволяет официально проверить и запро�
 
 ## Платформы и ветки разработки
 
-- **`main`** — **Windows 10/11 x64** (основная активная ветка, готовые портативные релизы).
-- **`linux`** — **Linux x64** (нативный клиент на Rust + Tauri/WebKitGTK, тестовые пре-релизы `v0.6.x-linux.*`, инструкция и детали автопоиска в [`docs/LINUX_PORT.md`](docs/LINUX_PORT.md)).
+- **`main`** — **Windows 10/11 x64 + Linux x86_64** (единая основная ветка; каждый релиз автоматически включает сборки для обеих платформ, расширение браузера и общий `SHA256SUMS.txt`; детали Linux-версии — в [`docs/LINUX_PORT.md`](docs/LINUX_PORT.md)).
 - **`macos`** — **macOS** (ветка в планах; требуется тестирование на реальном устройстве).
 
 ---

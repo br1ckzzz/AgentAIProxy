@@ -116,7 +116,7 @@ cp "$ROOT_DIR/scripts/restore-internet.sh" "$STAGE_DIR/restore-internet.sh"
 chmod 755 "$STAGE_DIR/restore-internet.sh"
 
 cat > "$STAGE_DIR/README-LINUX.txt" <<EOF
-AgentAIProxy v${VERSION} (Linux x86_64 test build)
+AgentAIProxy v${VERSION} (Linux x86_64)
 
 System dependencies (Debian / Ubuntu):
   sudo apt update

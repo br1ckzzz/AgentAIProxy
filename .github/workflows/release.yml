@@ -10,22 +10,25 @@ permissions:
   contents: write
 
 jobs:
-  build-and-publish:
-    if: "!contains(github.ref_name, '-linux')"
+  build-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify tag matches tauri.conf.json version
+      - name: Verify tag matches workspace version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           TAG_NAME: ${{ github.ref_name }}
         run: |
-          $tagVer = "$env:TAG_NAME".TrimStart('v')
+          $baseVer = ("$env:TAG_NAME".TrimStart('v') -split '-')[0]
           $confVer = (Get-Content -LiteralPath crates/desktop/tauri.conf.json -Raw | ConvertFrom-Json).version
-          if ($tagVer -ne $confVer) {
-            throw "Tag version ($tagVer) does not match crates/desktop/tauri.conf.json ($confVer)"
+          if ($baseVer -ne $confVer) {
+            throw "Tag base version ($baseVer) does not match crates/desktop/tauri.conf.json ($confVer)"
+          }
+          $cargoToml = Get-Content -LiteralPath Cargo.toml -Raw
+          if ($cargoToml -notmatch ('(?m)^version\s*=\s*"' + [regex]::Escape($baseVer) + '"')) {
+            throw "Tag base version ($baseVer) does not match Cargo.toml workspace version"
           }
 
       - name: Install Rust toolchain
@@ -51,27 +54,26 @@ jobs:
       - name: Run Rust workspace tests
         run: cargo test --workspace
 
-      - name: Build portable archive and SHA256SUMS
+      - name: Build Windows portable archive and browser extension
         shell: pwsh
         run: |
           powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1 -SkipUiBuild
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload Windows and browser extension artifacts
+        uses: actions/upload-artifact@v4
         with:
-          generate_release_notes: true
-          files: |
+          name: release-windows
+          if-no-files-found: error
+          path: |
             dist/AgentAIProxy-v*-windows-x64.zip
             dist/AgentAIProxy-v*-browser-extension.zip
-            dist/SHA256SUMS.txt
 
-  build-and-publish-linux:
-    if: "github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-linux')"
+  build-linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify tag base version matches tauri.conf.json version
+      - name: Verify tag matches workspace version
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           TAG_NAME: ${{ github.ref_name }}
@@ -81,6 +83,10 @@ jobs:
           CONF_VER="$(node -p "require('./crates/desktop/tauri.conf.json').version")"
           if [[ "$BASE_VER" != "$CONF_VER" ]]; then
             echo "Tag base version ($BASE_VER) does not match crates/desktop/tauri.conf.json ($CONF_VER)" >&2
+            exit 1
+          fi
+          if ! grep -Eq "^version[[:space:]]*=[[:space:]]*\"${BASE_VER}\"" Cargo.toml; then
+            echo "Tag base version ($BASE_VER) does not match Cargo.toml workspace version" >&2
             exit 1
           fi
 
@@ -115,15 +121,64 @@ jobs:
       - name: Run Rust workspace tests
         run: cargo test --workspace
 
-      - name: Build Linux tar.gz archive and SHA256SUMS
+      - name: Build Linux x64 archive
         run: bash scripts/package-linux.sh --skip-ui-build
 
-      - name: Publish Linux pre-release
+      - name: Upload Linux x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          if-no-files-found: error
+          path: |
+            dist/AgentAIProxy-v*-linux-x64.tar.gz
+
+  publish:
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          cd release-assets
+          ls -la
+          LC_ALL=C sha256sum \
+            AgentAIProxy-v*-windows-x64.zip \
+            AgentAIProxy-v*-linux-x64.tar.gz \
+            AgentAIProxy-v*-browser-extension.zip \
+            > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Extract CHANGELOG release notes and detect prerelease
+        id: meta
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          node scripts/extract-release-notes.js --tag "$TAG_NAME" --out release-notes.md
+          cat release-notes.md
+          if [[ "$TAG_NAME" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish multi-platform GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          prerelease: true
-          generate_release_notes: true
+          name: "AgentAIProxy ${{ github.ref_name }}"
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          body_path: release-notes.md
+          generate_release_notes: false
+          fail_on_unmatched_files: true
           files: |
-            dist/AgentAIProxy-v*-linux-x64.tar.gz
-            dist/AgentAIProxy-v*-browser-extension.zip
-            dist/SHA256SUMS.txt
+            release-assets/AgentAIProxy-v*-windows-x64.zip
+            release-assets/AgentAIProxy-v*-linux-x64.tar.gz
+            release-assets/AgentAIProxy-v*-browser-extension.zip
+            release-assets/SHA256SUMS.txt
