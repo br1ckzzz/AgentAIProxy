@@ -66,6 +66,7 @@ pub use routing::{
     default_tspu_assist_domains, is_local_or_private_host, normalize_host, service_group_for_host,
 };
 pub use sidecars::{
-    PinnedArtifact, SidecarKind, find_artifact, pinned_artifacts, verify_file_sha256,
-    verify_reader_sha256,
+    PinnedArtifact, SidecarKind, USQUE_DARWIN_AMD64, USQUE_DARWIN_ARM64, USQUE_LINUX_AMD64,
+    USQUE_LINUX_ARM64, USQUE_WINDOWS_AMD64, USQUE_WINDOWS_ARM64, find_artifact, pinned_artifacts,
+    usque_artifact_for_target, verify_file_sha256, verify_reader_sha256,
 };

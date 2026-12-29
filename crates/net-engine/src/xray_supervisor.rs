@@ -248,6 +248,24 @@ impl XraySupervisor {
         })
     }
 
+    /// Wraps an already-running loopback SOCKS5 sidecar (such as `usque l4-socks`) so it can
+    /// be stored and stopped uniformly in existing `XraySupervisor` slots.
+    pub(crate) fn from_running_sidecar(
+        port: u16,
+        child: Child,
+        job: Option<KillOnDropJob>,
+        drain_threads: Vec<JoinHandle<()>>,
+    ) -> Self {
+        Self {
+            port,
+            child: Mutex::new(Some(child)),
+            job,
+            drain_threads,
+            temp_config_path: None,
+            companion: None,
+        }
+    }
+
     /// Returns the ephemeral `127.0.0.1` SOCKS5 port owned by this Xray instance.
     pub fn socks_port(&self) -> u16 {
         self.port

@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use agent_ai_proxy_core::{
-    AiService, DnsRoutingScope, DnsServerConfig, DpiStrategy, ProfileKind, ProxyProfile,
-    RoutingConfig, SecretStore, SocksVersion, redact_secrets,
+    AiService, AiServiceGroup, DnsRoutingScope, DnsServerConfig, DpiStrategy, ProfileKind,
+    ProxyProfile, RoutingConfig, SecretStore, SocksVersion, redact_secrets,
 };
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
@@ -1866,5 +1866,495 @@ fn load_cache_or_empty(path: Option<&std::path::Path>) -> TunnelCache {
     match path {
         Some(p) => TunnelCache::load(p).unwrap_or_default(),
         None => TunnelCache::new(),
+    }
+}
+
+// ============================================================================
+// Deep Strategy Sweep Contracts & Hybrid Recommendation Composition
+// ============================================================================
+
+/// Execution status of an individual stage in a Deep Strategy Sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeepSweepStepStatus {
+    Pending,
+    Running,
+    Succeeded,
+    Partial,
+    Skipped,
+    Failed,
+}
+
+/// Summary of one completed or in-progress stage of a Deep Strategy Sweep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeepSweepStepResult {
+    pub id: String,
+    pub title: String,
+    pub status: DeepSweepStepStatus,
+    pub detail: String,
+    #[serde(default)]
+    pub unblocked_groups: Vec<AiServiceGroup>,
+}
+
+/// Live progress payload streamed to the UI (`deep-sweep-progress`) during a Deep Sweep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeepSweepProgress {
+    pub stage_index: usize,
+    pub total_stages: usize,
+    pub elapsed_ms: u64,
+    pub summary: String,
+    pub steps: Vec<DeepSweepStepResult>,
+}
+
+/// Recommendation topology composed at the end of a Deep Strategy Sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeepSweepMode {
+    Single,
+    Hybrid,
+    None,
+}
+
+/// Concrete routing configuration recommended by a Deep Strategy Sweep (single or hybrid split).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeepSweepRecommendation {
+    pub mode: DeepSweepMode,
+    pub summary: String,
+    #[serde(default)]
+    pub main_profile_id: Option<String>,
+    #[serde(default)]
+    pub main_dns_server_id: Option<String>,
+    #[serde(default)]
+    pub main_dpi_strategy: Option<DpiStrategy>,
+    #[serde(default)]
+    pub service_profile_overrides: BTreeMap<AiServiceGroup, String>,
+    #[serde(default)]
+    pub service_dns_overrides: BTreeMap<AiServiceGroup, String>,
+    #[serde(default)]
+    pub service_dpi_overrides: BTreeMap<AiServiceGroup, DpiStrategy>,
+    #[serde(default)]
+    pub covered_groups: Vec<AiServiceGroup>,
+    #[serde(default)]
+    pub missing_groups: Vec<AiServiceGroup>,
+}
+
+/// Final structured result returned by a Deep Strategy Sweep run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeepSweepResult {
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    pub steps: Vec<DeepSweepStepResult>,
+    pub recommendation: DeepSweepRecommendation,
+}
+
+/// Verified candidate route evaluated during a Deep Strategy Sweep, carrying per-group latencies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeepSweepCandidate {
+    pub profile_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub dns_server_id: Option<String>,
+    #[serde(default)]
+    pub dpi_strategy: Option<DpiStrategy>,
+    /// Lower priority wins ties (e.g. 0 = Personal node, 1 = WARP MASQUE, 2 = SmartDNS, 3 = PublicPool).
+    #[serde(default)]
+    pub priority: u8,
+    #[serde(default)]
+    pub unblocked_latencies_ms: BTreeMap<AiServiceGroup, u32>,
+}
+
+fn candidate_identity(c: &DeepSweepCandidate) -> (&str, Option<&str>, Option<&DpiStrategy>) {
+    (
+        c.profile_id.as_str(),
+        c.dns_server_id.as_deref(),
+        c.dpi_strategy.as_ref(),
+    )
+}
+
+/// Composes the optimal single or hybrid per-service routing recommendation from verified
+/// `candidates` across `target_groups`.
+///
+/// - If any single candidate unblocks every target group, selects the highest-priority / lowest
+///   total-latency candidate as `DeepSweepMode::Single`.
+/// - Otherwise selects the best verified candidate independently for each target group:
+///   - If 0 groups are covered -> `DeepSweepMode::None`.
+///   - If only 1 unique candidate covers all covered groups -> `DeepSweepMode::Single` (with
+///     remaining groups listed in `missing_groups`).
+///   - If 2+ distinct candidates are required across covered groups -> `DeepSweepMode::Hybrid`,
+///     promoting the most-used / highest-priority candidate to `main_*` and emitting per-group
+///     overrides in `service_profile_overrides`, `service_dns_overrides`, and
+///     `service_dpi_overrides`.
+pub fn compose_deep_sweep_recommendation(
+    target_groups: &[AiServiceGroup],
+    candidates: &[DeepSweepCandidate],
+) -> DeepSweepRecommendation {
+    let mut targets = Vec::with_capacity(target_groups.len());
+    for &g in target_groups {
+        if !targets.contains(&g) {
+            targets.push(g);
+        }
+    }
+
+    if targets.is_empty() {
+        return DeepSweepRecommendation {
+            mode: DeepSweepMode::None,
+            summary: "Целевые ИИ-сервисы не выбраны".to_string(),
+            main_profile_id: None,
+            main_dns_server_id: None,
+            main_dpi_strategy: None,
+            service_profile_overrides: BTreeMap::new(),
+            service_dns_overrides: BTreeMap::new(),
+            service_dpi_overrides: BTreeMap::new(),
+            covered_groups: Vec::new(),
+            missing_groups: Vec::new(),
+        };
+    }
+
+    // 1. Check if a single candidate covers all target groups.
+    let best_single = candidates
+        .iter()
+        .filter(|c| {
+            targets
+                .iter()
+                .all(|g| c.unblocked_latencies_ms.contains_key(g))
+        })
+        .min_by_key(|c| {
+            let total_ms: u64 = targets
+                .iter()
+                .filter_map(|g| c.unblocked_latencies_ms.get(g).copied())
+                .map(u64::from)
+                .sum();
+            (c.priority, total_ms, c.profile_id.as_str())
+        });
+
+    if let Some(winner) = best_single {
+        return DeepSweepRecommendation {
+            mode: DeepSweepMode::Single,
+            summary: format!(
+                "Единый маршрут: {} (разблокировано {}/{})",
+                winner.label,
+                targets.len(),
+                targets.len()
+            ),
+            main_profile_id: Some(winner.profile_id.clone()),
+            main_dns_server_id: winner.dns_server_id.clone(),
+            main_dpi_strategy: winner.dpi_strategy.clone(),
+            service_profile_overrides: BTreeMap::new(),
+            service_dns_overrides: BTreeMap::new(),
+            service_dpi_overrides: BTreeMap::new(),
+            covered_groups: targets,
+            missing_groups: Vec::new(),
+        };
+    }
+
+    // 2. Pick the best verified candidate independently per target group.
+    let mut winners: Vec<(AiServiceGroup, &DeepSweepCandidate, u32)> = Vec::new();
+    let mut covered_groups = Vec::new();
+    let mut missing_groups = Vec::new();
+
+    for &group in &targets {
+        let best_for_group = candidates
+            .iter()
+            .filter_map(|c| {
+                c.unblocked_latencies_ms
+                    .get(&group)
+                    .copied()
+                    .map(|lat| (c, lat))
+            })
+            .min_by_key(|(c, lat)| (c.priority, *lat, c.profile_id.as_str()));
+
+        match best_for_group {
+            Some((cand, lat)) => {
+                covered_groups.push(group);
+                winners.push((group, cand, lat));
+            }
+            None => missing_groups.push(group),
+        }
+    }
+
+    if winners.is_empty() {
+        return DeepSweepRecommendation {
+            mode: DeepSweepMode::None,
+            summary: "Ни один автоматический маршрут не разблокировал выбранные сервисы"
+                .to_string(),
+            main_profile_id: None,
+            main_dns_server_id: None,
+            main_dpi_strategy: None,
+            service_profile_overrides: BTreeMap::new(),
+            service_dns_overrides: BTreeMap::new(),
+            service_dpi_overrides: BTreeMap::new(),
+            covered_groups,
+            missing_groups,
+        };
+    }
+
+    // Select main candidate = the winner covering the most groups (tie-break by priority, latency, id).
+    let mut unique_winners: Vec<(&DeepSweepCandidate, usize, u32)> = Vec::new();
+    for &(_group, cand, lat) in &winners {
+        let ident = candidate_identity(cand);
+        if let Some(entry) = unique_winners
+            .iter_mut()
+            .find(|(existing, _, _)| candidate_identity(existing) == ident)
+        {
+            entry.1 += 1;
+            entry.2 = entry.2.min(lat);
+        } else {
+            unique_winners.push((cand, 1, lat));
+        }
+    }
+
+    unique_winners.sort_by_key(|(cand, count, min_lat)| {
+        (
+            Reverse(*count),
+            cand.priority,
+            *min_lat,
+            cand.profile_id.as_str(),
+        )
+    });
+
+    let main_cand = unique_winners[0].0;
+    let main_ident = candidate_identity(main_cand);
+
+    // Only one distinct candidate won across all covered groups -> Single (partial coverage).
+    if unique_winners.len() == 1 {
+        return DeepSweepRecommendation {
+            mode: DeepSweepMode::Single,
+            summary: format!(
+                "Частичное покрытие: {} (разблокировано {}/{})",
+                main_cand.label,
+                covered_groups.len(),
+                targets.len()
+            ),
+            main_profile_id: Some(main_cand.profile_id.clone()),
+            main_dns_server_id: main_cand.dns_server_id.clone(),
+            main_dpi_strategy: main_cand.dpi_strategy.clone(),
+            service_profile_overrides: BTreeMap::new(),
+            service_dns_overrides: BTreeMap::new(),
+            service_dpi_overrides: BTreeMap::new(),
+            covered_groups,
+            missing_groups,
+        };
+    }
+
+    // 3. Multiple distinct candidates needed -> compose Hybrid split recommendation.
+    let mut service_profile_overrides = BTreeMap::new();
+    let mut service_dns_overrides = BTreeMap::new();
+    let mut service_dpi_overrides = BTreeMap::new();
+
+    for &(group, cand, _lat) in &winners {
+        if candidate_identity(cand) == main_ident {
+            continue;
+        }
+        service_profile_overrides.insert(group, cand.profile_id.clone());
+        if let Some(dns_id) = &cand.dns_server_id {
+            service_dns_overrides.insert(group, dns_id.clone());
+        }
+        if let Some(dpi) = &cand.dpi_strategy {
+            service_dpi_overrides.insert(group, dpi.clone());
+        }
+    }
+
+    let summary = format!(
+        "Гибридная связка: {} + {} отд. маршрутов (разблокировано {}/{})",
+        main_cand.label,
+        service_profile_overrides.len(),
+        covered_groups.len(),
+        targets.len()
+    );
+
+    DeepSweepRecommendation {
+        mode: DeepSweepMode::Hybrid,
+        summary,
+        main_profile_id: Some(main_cand.profile_id.clone()),
+        main_dns_server_id: main_cand.dns_server_id.clone(),
+        main_dpi_strategy: main_cand.dpi_strategy.clone(),
+        service_profile_overrides,
+        service_dns_overrides,
+        service_dpi_overrides,
+        covered_groups,
+        missing_groups,
+    }
+}
+
+#[cfg(test)]
+mod deep_sweep_tests {
+    use super::*;
+
+    #[test]
+    fn deep_sweep_serde_contracts_match_ui_schema() {
+        assert_eq!(
+            serde_json::to_string(&DeepSweepStepStatus::Pending).unwrap(),
+            "\"pending\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DeepSweepStepStatus::Running).unwrap(),
+            "\"running\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DeepSweepStepStatus::Succeeded).unwrap(),
+            "\"succeeded\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DeepSweepStepStatus::Partial).unwrap(),
+            "\"partial\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DeepSweepStepStatus::Skipped).unwrap(),
+            "\"skipped\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DeepSweepStepStatus::Failed).unwrap(),
+            "\"failed\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DeepSweepMode::Single).unwrap(),
+            "\"single\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DeepSweepMode::Hybrid).unwrap(),
+            "\"hybrid\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DeepSweepMode::None).unwrap(),
+            "\"none\""
+        );
+
+        let result = DeepSweepResult {
+            ok: true,
+            elapsed_ms: 1234,
+            steps: vec![DeepSweepStepResult {
+                id: "warp-masque".to_string(),
+                title: "WARP MASQUE".to_string(),
+                status: DeepSweepStepStatus::Succeeded,
+                detail: "133 ms".to_string(),
+                unblocked_groups: vec![AiServiceGroup::Google],
+            }],
+            recommendation: DeepSweepRecommendation {
+                mode: DeepSweepMode::Single,
+                summary: "OK".to_string(),
+                main_profile_id: Some("builtin-warp".to_string()),
+                main_dns_server_id: None,
+                main_dpi_strategy: None,
+                service_profile_overrides: BTreeMap::new(),
+                service_dns_overrides: BTreeMap::new(),
+                service_dpi_overrides: BTreeMap::new(),
+                covered_groups: vec![AiServiceGroup::Google],
+                missing_groups: Vec::new(),
+            },
+        };
+        let json = serde_json::to_string(&result).unwrap();
+        let parsed: DeepSweepResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, result);
+    }
+
+    #[test]
+    fn compose_single_recommendation_when_one_candidate_covers_all() {
+        let targets = [AiServiceGroup::Google, AiServiceGroup::OpenAi];
+        let candidates = vec![
+            DeepSweepCandidate {
+                profile_id: "smart-dns-only".to_string(),
+                label: "Smart DNS · Lunemi".to_string(),
+                dns_server_id: Some("lunemi-doh".to_string()),
+                dpi_strategy: Some(DpiStrategy::TlsRecordSplit),
+                priority: 2,
+                unblocked_latencies_ms: BTreeMap::from([(AiServiceGroup::OpenAi, 120)]),
+            },
+            DeepSweepCandidate {
+                profile_id: "my-vless".to_string(),
+                label: "NL-VLESS".to_string(),
+                dns_server_id: None,
+                dpi_strategy: None,
+                priority: 0,
+                unblocked_latencies_ms: BTreeMap::from([
+                    (AiServiceGroup::Google, 85),
+                    (AiServiceGroup::OpenAi, 92),
+                ]),
+            },
+        ];
+
+        let rec = compose_deep_sweep_recommendation(&targets, &candidates);
+        assert_eq!(rec.mode, DeepSweepMode::Single);
+        assert_eq!(rec.main_profile_id.as_deref(), Some("my-vless"));
+        assert!(rec.service_profile_overrides.is_empty());
+        assert!(rec.service_dns_overrides.is_empty());
+        assert!(rec.service_dpi_overrides.is_empty());
+        assert_eq!(
+            rec.covered_groups,
+            vec![AiServiceGroup::Google, AiServiceGroup::OpenAi]
+        );
+        assert!(rec.missing_groups.is_empty());
+    }
+
+    #[test]
+    fn compose_hybrid_recommendation_google_warp_and_openai_smart_dns() {
+        let targets = [AiServiceGroup::Google, AiServiceGroup::OpenAi];
+        let candidates = vec![
+            DeepSweepCandidate {
+                profile_id: "builtin-warp".to_string(),
+                label: "WARP MASQUE".to_string(),
+                dns_server_id: None,
+                dpi_strategy: None,
+                priority: 1,
+                unblocked_latencies_ms: BTreeMap::from([(AiServiceGroup::Google, 133)]),
+            },
+            DeepSweepCandidate {
+                profile_id: "smart-dns-only".to_string(),
+                label: "Smart DNS · Lunemi".to_string(),
+                dns_server_id: Some("lunemi-doh".to_string()),
+                dpi_strategy: Some(DpiStrategy::TlsRecordSplit),
+                priority: 2,
+                unblocked_latencies_ms: BTreeMap::from([(AiServiceGroup::OpenAi, 180)]),
+            },
+        ];
+
+        let rec = compose_deep_sweep_recommendation(&targets, &candidates);
+        assert_eq!(rec.mode, DeepSweepMode::Hybrid);
+        assert_eq!(rec.main_profile_id.as_deref(), Some("builtin-warp"));
+        assert_eq!(rec.main_dns_server_id, None);
+        assert_eq!(rec.main_dpi_strategy, None);
+        assert_eq!(
+            rec.service_profile_overrides
+                .get(&AiServiceGroup::OpenAi)
+                .map(String::as_str),
+            Some("smart-dns-only")
+        );
+        assert_eq!(
+            rec.service_dns_overrides
+                .get(&AiServiceGroup::OpenAi)
+                .map(String::as_str),
+            Some("lunemi-doh")
+        );
+        assert_eq!(
+            rec.service_dpi_overrides.get(&AiServiceGroup::OpenAi),
+            Some(&DpiStrategy::TlsRecordSplit)
+        );
+        assert_eq!(
+            rec.covered_groups,
+            vec![AiServiceGroup::Google, AiServiceGroup::OpenAi]
+        );
+        assert!(rec.missing_groups.is_empty());
+    }
+
+    #[test]
+    fn compose_none_recommendation_when_no_candidate_succeeds() {
+        let targets = [AiServiceGroup::Google, AiServiceGroup::OpenAi];
+        let candidates = vec![DeepSweepCandidate {
+            profile_id: "builtin-warp".to_string(),
+            label: "WARP MASQUE".to_string(),
+            dns_server_id: None,
+            dpi_strategy: None,
+            priority: 1,
+            unblocked_latencies_ms: BTreeMap::new(),
+        }];
+
+        let rec = compose_deep_sweep_recommendation(&targets, &candidates);
+        assert_eq!(rec.mode, DeepSweepMode::None);
+        assert_eq!(rec.main_profile_id, None);
+        assert!(rec.service_profile_overrides.is_empty());
+        assert!(rec.covered_groups.is_empty());
+        assert_eq!(
+            rec.missing_groups,
+            vec![AiServiceGroup::Google, AiServiceGroup::OpenAi]
+        );
     }
 }

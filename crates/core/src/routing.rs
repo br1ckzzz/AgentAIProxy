@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
+
+use crate::config::DpiStrategy;
 
 /// Supported AI services for targeted routing, probing, and diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -248,6 +251,10 @@ pub struct RoutingConfig {
     pub block_updater_domains: bool,
     #[serde(default)]
     pub proxy_all_foreign: bool,
+    #[serde(default)]
+    pub service_dpi_overrides: BTreeMap<AiServiceGroup, DpiStrategy>,
+    #[serde(default)]
+    pub service_dns_overrides: BTreeMap<AiServiceGroup, String>,
 }
 
 impl Default for RoutingConfig {
@@ -261,6 +268,8 @@ impl Default for RoutingConfig {
             updater_domains: default_updater_domains(),
             block_updater_domains: false,
             proxy_all_foreign: false,
+            service_dpi_overrides: BTreeMap::new(),
+            service_dns_overrides: BTreeMap::new(),
         }
     }
 }
@@ -710,5 +719,55 @@ mod tests {
             Some(AiServiceGroup::Cursor)
         );
         assert_eq!(service_group_for_host("example.com"), None);
+    }
+
+    #[test]
+    fn routing_config_service_overrides_serde_roundtrip_and_legacy_backcompat() {
+        let mut cfg = RoutingConfig::default();
+        cfg.service_dpi_overrides
+            .insert(AiServiceGroup::OpenAi, DpiStrategy::TlsRecordSplit);
+        cfg.service_dpi_overrides.insert(
+            AiServiceGroup::Anthropic,
+            DpiStrategy::TcpMultiSplit { delay_ms: 15 },
+        );
+        cfg.service_dns_overrides
+            .insert(AiServiceGroup::OpenAi, "lunemi-doh".to_string());
+        cfg.service_dns_overrides
+            .insert(AiServiceGroup::Google, "geohide-doh".to_string());
+
+        let json = serde_json::to_string(&cfg).expect("serialize RoutingConfig");
+        let roundtripped: RoutingConfig =
+            serde_json::from_str(&json).expect("deserialize RoutingConfig");
+        assert_eq!(roundtripped, cfg);
+        assert_eq!(
+            roundtripped
+                .service_dpi_overrides
+                .get(&AiServiceGroup::OpenAi),
+            Some(&DpiStrategy::TlsRecordSplit)
+        );
+        assert_eq!(
+            roundtripped
+                .service_dns_overrides
+                .get(&AiServiceGroup::OpenAi)
+                .map(String::as_str),
+            Some("lunemi-doh")
+        );
+
+        // Legacy v0.7.0 JSON without service_dpi_overrides / service_dns_overrides must deserialize cleanly.
+        let legacy_json = r#"{
+            "ai_domains": [{"pattern": "openai.com", "kind": "suffix"}],
+            "custom_proxy_domains": [],
+            "direct_bypass_domains": [{"pattern": ".ru", "kind": "suffix"}],
+            "smart_dns_domains": [],
+            "updater_domains": [],
+            "block_updater_domains": true,
+            "proxy_all_foreign": false
+        }"#;
+        let legacy: RoutingConfig =
+            serde_json::from_str(legacy_json).expect("deserialize legacy RoutingConfig");
+        assert!(legacy.block_updater_domains);
+        assert!(legacy.service_dpi_overrides.is_empty());
+        assert!(legacy.service_dns_overrides.is_empty());
+        assert_eq!(legacy.classify("api.openai.com"), RouteAction::Proxy);
     }
 }

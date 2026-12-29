@@ -242,7 +242,7 @@ fn pinned_sidecars_contain_expected_xray_and_wintun_hashes() {
     let artifacts = pinned_artifacts();
     #[cfg(windows)]
     {
-        assert_eq!(artifacts.len(), 3);
+        assert_eq!(artifacts.len(), 4);
         let xray = artifacts.iter().find(|a| a.id == "xray-core").unwrap();
         assert_eq!(
             xray.sha256,
@@ -258,10 +258,13 @@ fn pinned_sidecars_contain_expected_xray_and_wintun_hashes() {
             wireproxy.sha256,
             "c5890fedddc63a97ad123e2d490edbf5fd2a0edfccbc7db99b1c53c72efcb2f3"
         );
+        let usque = artifacts.iter().find(|a| a.id == "usque").unwrap();
+        assert_eq!(usque.file_name, "usque.exe");
+        assert_eq!(usque.version, "v5.0.0");
     }
     #[cfg(not(windows))]
     {
-        assert_eq!(artifacts.len(), 2);
+        assert_eq!(artifacts.len(), 3);
         let xray = artifacts.iter().find(|a| a.id == "xray-core").unwrap();
         assert_eq!(
             xray.sha256,
@@ -272,6 +275,9 @@ fn pinned_sidecars_contain_expected_xray_and_wintun_hashes() {
             wireproxy.sha256,
             "619f3e7b4aa6e9f6af38a826f30578d0e2eca9f932e93f518220884e9b7e10a6"
         );
+        let usque = artifacts.iter().find(|a| a.id == "usque").unwrap();
+        assert_eq!(usque.file_name, "usque");
+        assert_eq!(usque.version, "v5.0.0");
     }
 
     let tmp = tempfile::tempdir().unwrap();
