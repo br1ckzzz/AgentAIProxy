@@ -1693,3 +1693,221 @@ async fn bridge_routes_different_ai_services_to_independent_upstreams_over_one_p
     assert_eq!(openai_hits.load(Ordering::SeqCst), 1);
     bridge.shutdown();
 }
+
+#[tokio::test]
+async fn bridge_isolates_per_service_kill_switch_and_allows_explicit_smart_dns_override() {
+    let echo_port = spawn_echo_server().await;
+    let main_hits = Arc::new(AtomicUsize::new(0));
+    let main_socks = spawn_mock_socks5_server(echo_port, main_hits.clone()).await;
+
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+
+    struct LocalhostLookup;
+    impl AsyncDomainLookup for LocalhostLookup {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+        ) -> Pin<Box<dyn Future<Output = agent_ai_proxy_net_engine::Result<Vec<IpAddr>>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]) })
+        }
+    }
+
+    let routing = Arc::new(RwLock::new(RoutingConfig::default()));
+    let bridge = LocalProxyBridge::start(
+        0,
+        None,
+        UpstreamTarget::Socks5h {
+            host: "127.0.0.1".to_string(),
+            port: main_socks,
+            auth: None,
+        },
+        routing,
+        DpiStrategy::Off,
+        Some(Arc::new(LocalhostLookup)),
+        None,
+    )
+    .await
+    .unwrap();
+    bridge.set_kill_switch(true);
+
+    // Secondary override for OpenAi points to a dead tunnel; Anthropic explicitly chooses SmartDnsDirect.
+    let mut overrides = std::collections::HashMap::new();
+    overrides.insert(
+        agent_ai_proxy_core::AiServiceGroup::OpenAi,
+        UpstreamTarget::Socks5h {
+            host: "127.0.0.1".to_string(),
+            port: dead_port,
+            auth: None,
+        },
+    );
+    overrides.insert(
+        agent_ai_proxy_core::AiServiceGroup::Anthropic,
+        UpstreamTarget::SmartDnsDirect {
+            resolved_ips: Vec::new(),
+        },
+    );
+    overrides.insert(
+        agent_ai_proxy_core::AiServiceGroup::Cursor,
+        UpstreamTarget::Direct,
+    );
+    bridge.set_service_upstreams(overrides);
+    let port = bridge.bound_port();
+
+    // 1. Failing OpenAI secondary tunnel returns 502 and trips ONLY OpenAi's isolated Kill Switch.
+    let mut openai_req = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    openai_req
+        .write_all(
+            format!("CONNECT api.openai.com:{echo_port} HTTP/1.1\r\nHost: api.openai.com:{echo_port}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut openai_resp = String::new();
+    openai_req.read_to_string(&mut openai_resp).await.unwrap();
+    assert!(
+        openai_resp.starts_with("HTTP/1.1 502"),
+        "got: {openai_resp}"
+    );
+    assert!(
+        bridge.is_service_kill_switch_tripped(agent_ai_proxy_core::AiServiceGroup::OpenAi),
+        "OpenAi secondary override must trip its own isolated Kill Switch"
+    );
+    assert!(
+        !bridge.kill_switch_tripped(),
+        "Secondary OpenAi failure MUST NOT trip global Kill Switch"
+    );
+
+    // Subsequent OpenAi CONNECT fails closed with 503 while tripped.
+    let mut openai_req2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    openai_req2
+        .write_all(
+            format!("CONNECT api.openai.com:{echo_port} HTTP/1.1\r\nHost: api.openai.com:{echo_port}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut openai_resp2 = String::new();
+    openai_req2.read_to_string(&mut openai_resp2).await.unwrap();
+    assert!(
+        openai_resp2.starts_with("HTTP/1.1 503"),
+        "expected 503 for tripped OpenAi group, got: {openai_resp2}"
+    );
+
+    let snap = bridge.service_health_snapshot();
+    assert!(snap[&agent_ai_proxy_core::AiServiceGroup::OpenAi].kill_switch_tripped);
+    assert!(
+        snap[&agent_ai_proxy_core::AiServiceGroup::OpenAi]
+            .last_error
+            .is_some()
+    );
+
+    // 2. Main/Google traffic MUST continue working unaffected!
+    let mut g_conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    g_conn
+        .write_all(
+            format!("CONNECT cloudcode-pa.googleapis.com:{echo_port} HTTP/1.1\r\nHost: cloudcode-pa.googleapis.com:{echo_port}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut head = [0u8; 64];
+    let n = g_conn.read(&mut head).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 200"),
+        "Google/main route must remain unaffected"
+    );
+    assert_eq!(main_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Explicit per-service SmartDnsDirect override MUST NOT be blocked with 503 by global Kill Switch.
+    let mut claude_conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    claude_conn
+        .write_all(
+            format!("CONNECT api.anthropic.com:{echo_port} HTTP/1.1\r\nHost: api.anthropic.com:{echo_port}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let n_c = claude_conn.read(&mut head).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&head[..n_c]).starts_with("HTTP/1.1 200"),
+        "explicit SmartDnsDirect override must not be blocked with 503 by global kill switch"
+    );
+
+    // 4. Clearing OpenAi's service Kill Switch resets its tripped state.
+    bridge.clear_service_kill_switch(agent_ai_proxy_core::AiServiceGroup::OpenAi);
+    assert!(!bridge.is_service_kill_switch_tripped(agent_ai_proxy_core::AiServiceGroup::OpenAi));
+
+    bridge.shutdown();
+}
+
+#[tokio::test]
+async fn pac_excludes_gstatic_in_passive_mode_and_upstream_uses_clean_dns() {
+    use agent_ai_proxy_net_engine::pac::generate_pac_with_options;
+    use agent_ai_proxy_net_engine::upstream::dial_upstream_with_dns;
+
+    let routing = RoutingConfig::default();
+    let passive_pac = generate_pac_with_options(&routing, 18080, false, false);
+    assert!(
+        !passive_pac.contains("www.gstatic.com"),
+        "passive PAC must exclude www.gstatic.com for reCAPTCHA compatibility"
+    );
+    assert!(
+        !passive_pac.contains("ssl.gstatic.com"),
+        "passive PAC must exclude ssl.gstatic.com for reCAPTCHA compatibility"
+    );
+    assert!(
+        passive_pac.contains("play.googleapis.com") && passive_pac.contains("pki.goog"),
+        "passive PAC should still include non-gstatic tspu_assist_domains"
+    );
+
+    // Full-browser PAC mode includes gstatic via default_return / proxy rules.
+    let full_pac = generate_pac_with_options(&routing, 18080, false, true);
+    assert!(full_pac.contains("www.gstatic.com"));
+
+    // Clean DNS helper resolves unresolvable hostname-based proxy without OS UDP:53.
+    let echo_port = spawn_echo_server().await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let socks_port = spawn_mock_socks5_server(echo_port, hits.clone()).await;
+
+    struct MockCleanDns;
+    impl AsyncDomainLookup for MockCleanDns {
+        fn resolve<'a>(
+            &'a self,
+            host: &'a str,
+        ) -> Pin<Box<dyn Future<Output = agent_ai_proxy_net_engine::Result<Vec<IpAddr>>> + Send + 'a>>
+        {
+            let ok = host.eq_ignore_ascii_case("my-vps.nonexistent.invalid");
+            Box::pin(async move {
+                if ok {
+                    Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+                } else {
+                    Err(NetError::DnsFailed(host.to_string()))
+                }
+            })
+        }
+    }
+
+    let clean = MockCleanDns;
+    let mut stream = dial_upstream_with_dns(
+        &UpstreamTarget::Socks5h {
+            host: "my-vps.nonexistent.invalid".to_string(),
+            port: socks_port,
+            auth: None,
+        },
+        "api.openai.com",
+        echo_port,
+        &DpiStrategy::Off,
+        Duration::from_secs(2),
+        Some(&clean),
+    )
+    .await
+    .expect("dial_upstream_with_dns must resolve proxy host via clean DNS");
+    stream.write_all(b"clean-dns").await.unwrap();
+    let mut buf = [0u8; 9];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"clean-dns");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}

@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_ai_proxy_core::{
-    AiServiceGroup, DpiStrategy, LogLevel, LogRingBuffer, RouteAction, RoutingConfig,
-    is_local_or_private_host, normalize_host, redact_secrets, service_group_for_host,
+    AiServiceGroup, DnsServerConfig, DpiStrategy, LogLevel, LogRingBuffer, RouteAction,
+    RoutingConfig, is_local_or_private_host, normalize_host, redact_secrets,
+    service_group_for_host,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -16,7 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
 
 use crate::pac::generate_pac_with_options;
-use crate::upstream::{BoxedStream, PrefixedStream, UpstreamTarget, dial_upstream};
+use crate::upstream::{BoxedStream, PrefixedStream, UpstreamTarget, dial_upstream_with_dns};
 use crate::{NetError, Result};
 
 const MAX_HTTP_REQ_HEADER_BYTES: usize = 64 * 1024;
@@ -49,14 +50,121 @@ pub trait AsyncDomainLookup: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>>> + Send + 'a>>;
 }
 
+/// Decoupled trait boundary between `net-engine` and `dns-engine` enabling per-server Smart DNS
+/// racing and clean DoH+DPI resolution without a direct crate dependency on `dns-engine`.
+pub trait AsyncDnsCandidateResolver: Send + Sync {
+    /// Queries a specific `DnsServerConfig` directly (bypassing active-server caches).
+    fn resolve_with_server<'a>(
+        &'a self,
+        server: &'a DnsServerConfig,
+        host: &'a str,
+        dpi: &'a DpiStrategy,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>>> + Send + 'a>>;
+
+    /// Resolves `host` via clean `FallbackOnly` DoH (`1.1.1.1`/`8.8.8.8`/`9.9.9.9`/`94.140.14.14`)
+    /// with DPI desync, without SmartDNS IP substitution.
+    fn resolve_clean<'a>(
+        &'a self,
+        host: &'a str,
+        dpi: &'a DpiStrategy,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>>> + Send + 'a>>;
+
+    /// Optional hook allowing an adapter backed by `DomainDnsRouter` to switch the active server
+    /// immediately before `PostStart` verification.
+    fn activate_server(&self, _server_id: &str) {}
+}
+
+/// Adapter exposing `AsyncDnsCandidateResolver::resolve_clean` as an `AsyncDomainLookup`.
+pub struct CleanDnsLookupAdapter {
+    resolver: Arc<dyn AsyncDnsCandidateResolver>,
+    dpi: DpiStrategy,
+}
+
+impl CleanDnsLookupAdapter {
+    pub fn new(resolver: Arc<dyn AsyncDnsCandidateResolver>, dpi: DpiStrategy) -> Self {
+        Self { resolver, dpi }
+    }
+}
+
+impl AsyncDomainLookup for CleanDnsLookupAdapter {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>>> + Send + 'a>> {
+        self.resolver.resolve_clean(host, &self.dpi)
+    }
+}
+
+/// Adapter pinning an `AsyncDomainLookup` to one specific `DnsServerConfig` for SmartDNS racing.
+pub struct ServerPinnedDnsLookup {
+    resolver: Arc<dyn AsyncDnsCandidateResolver>,
+    server: DnsServerConfig,
+    dpi: DpiStrategy,
+}
+
+impl ServerPinnedDnsLookup {
+    pub fn new(
+        resolver: Arc<dyn AsyncDnsCandidateResolver>,
+        server: DnsServerConfig,
+        dpi: DpiStrategy,
+    ) -> Self {
+        Self {
+            resolver,
+            server,
+            dpi,
+        }
+    }
+}
+
+impl AsyncDomainLookup for ServerPinnedDnsLookup {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>>> + Send + 'a>> {
+        self.resolver
+            .resolve_with_server(&self.server, host, &self.dpi)
+    }
+}
+
+/// Per-service isolated health & Kill Switch snapshot for secondary `service_upstreams`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceUpstreamHealth {
+    pub group: AiServiceGroup,
+    pub kill_switch_tripped: bool,
+    pub consecutive_failures: u32,
+    pub last_error: Option<String>,
+    pub last_ok_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ServiceHealthRecord {
+    consecutive_failures: u32,
+    last_error: Option<String>,
+    last_ok_ms: Option<u64>,
+}
+
+/// Returns effective DPI strategy for `SmartDnsDirect` connections: when global DPI is `Off`,
+/// automatically engages `DpiStrategy::AutoCombo` because TSPU inspects TLS SNI even toward
+/// SmartDNS reverse-proxy IPs.
+pub(crate) fn effective_smart_dns_dpi(dpi: &DpiStrategy) -> DpiStrategy {
+    if matches!(dpi, DpiStrategy::Off) {
+        DpiStrategy::AutoCombo
+    } else {
+        dpi.clone()
+    }
+}
+
 struct BridgeState {
     bound_port: u16,
     socks_port: Option<u16>,
     upstream: RwLock<UpstreamTarget>,
     service_upstreams: RwLock<HashMap<AiServiceGroup, UpstreamTarget>>,
+    service_kill_switch_tripped: RwLock<HashMap<AiServiceGroup, bool>>,
+    service_health: Mutex<HashMap<AiServiceGroup, ServiceHealthRecord>>,
     routing: Arc<RwLock<RoutingConfig>>,
     dpi: RwLock<DpiStrategy>,
     dns_lookup: Option<Arc<dyn AsyncDomainLookup>>,
+    clean_dns_lookup: RwLock<Option<Arc<dyn AsyncDomainLookup>>>,
     logger: Option<Arc<LogRingBuffer>>,
     active: AtomicUsize,
     started_at: Instant,
@@ -131,7 +239,7 @@ impl BridgeState {
             .clone()
     }
 
-    fn upstream_for_host(&self, host: &str) -> UpstreamTarget {
+    fn upstream_for_host(&self, host: &str) -> (UpstreamTarget, Option<AiServiceGroup>) {
         let normalized = normalize_host(host);
         if let Some(group) = service_group_for_host(&normalized)
             && let Some(override_target) = self
@@ -141,9 +249,153 @@ impl BridgeState {
                 .get(&group)
                 .cloned()
         {
-            return override_target;
+            return (override_target, Some(group));
         }
-        self.current_upstream()
+        (self.current_upstream(), None)
+    }
+
+    fn current_clean_dns(&self) -> Option<Arc<dyn AsyncDomainLookup>> {
+        self.clean_dns_lookup
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn is_service_kill_switch_tripped(&self, group: AiServiceGroup) -> bool {
+        self.kill_switch_enabled()
+            && self
+                .service_kill_switch_tripped
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&group)
+                .copied()
+                .unwrap_or(false)
+    }
+
+    fn trip_service_kill_switch_if_enabled(&self, group: AiServiceGroup) {
+        if !self.kill_switch_enabled() {
+            return;
+        }
+        let mut guard = self
+            .service_kill_switch_tripped
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = guard.insert(group, true).unwrap_or(false);
+        if !prev {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "Service Kill Switch tripped for {group:?}: secondary upstream connection failed (main route unaffected)"
+                ),
+            );
+        }
+    }
+
+    fn clear_service_kill_switch(&self, group: AiServiceGroup) {
+        self.service_kill_switch_tripped
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&group);
+        if let Some(rec) = self
+            .service_health
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&group)
+        {
+            rec.consecutive_failures = 0;
+            rec.last_error = None;
+        }
+    }
+
+    fn record_service_ok(&self, group: AiServiceGroup) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let mut map = self
+            .service_health
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let rec = map.entry(group).or_default();
+        rec.consecutive_failures = 0;
+        rec.last_error = None;
+        rec.last_ok_ms = Some(now_ms);
+    }
+
+    fn record_service_failure(&self, group: AiServiceGroup, err: &NetError) {
+        let err_text = redact_secrets(&err.to_string());
+        match err {
+            NetError::DestinationUnreachable(_) | NetError::InvalidTarget(_) => {}
+            NetError::Io(_)
+            | NetError::TlsError(_)
+            | NetError::DnsFailed(_)
+            | NetError::Xray(_)
+            | NetError::ProxyRejected { status: 407, .. } => {
+                {
+                    let mut map = self
+                        .service_health
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let rec = map.entry(group).or_default();
+                    rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
+                    rec.last_error = Some(err_text);
+                }
+                self.trip_service_kill_switch_if_enabled(group);
+            }
+            _ => {
+                let count = {
+                    let mut map = self
+                        .service_health
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let rec = map.entry(group).or_default();
+                    rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
+                    rec.last_error = Some(err_text);
+                    rec.consecutive_failures
+                };
+                if count >= KILL_SWITCH_AMBIGUOUS_FAILURE_THRESHOLD {
+                    self.trip_service_kill_switch_if_enabled(group);
+                }
+            }
+        }
+    }
+
+    fn service_health_snapshot(&self) -> HashMap<AiServiceGroup, ServiceUpstreamHealth> {
+        let groups: Vec<AiServiceGroup> = self
+            .service_upstreams
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .copied()
+            .collect();
+        let tripped_map = self
+            .service_kill_switch_tripped
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let health_map = self
+            .service_health
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let ks_enabled = self.kill_switch_enabled();
+
+        let mut out = HashMap::with_capacity(groups.len());
+        for group in groups {
+            let rec = health_map.get(&group).cloned().unwrap_or_default();
+            let tripped = ks_enabled && tripped_map.get(&group).copied().unwrap_or(false);
+            out.insert(
+                group,
+                ServiceUpstreamHealth {
+                    group,
+                    kill_switch_tripped: tripped,
+                    consecutive_failures: rec.consecutive_failures,
+                    last_error: rec.last_error,
+                    last_ok_ms: rec.last_ok_ms,
+                },
+            );
+        }
+        out
     }
 
     fn current_dpi(&self) -> DpiStrategy {
@@ -155,6 +407,13 @@ impl BridgeState {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .classify(host)
+    }
+
+    fn is_tspu_assist_host(&self, host: &str) -> bool {
+        self.routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_tspu_assist_host(host)
     }
 
     fn is_direct_bypass(&self, normalized_host: &str) -> bool {
@@ -225,6 +484,10 @@ impl BridgeState {
         self.kill_switch.store(enabled, Ordering::Release);
         if !enabled {
             self.kill_switch_tripped.store(false, Ordering::Release);
+            self.service_kill_switch_tripped
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
         }
     }
 
@@ -315,11 +578,38 @@ impl BridgeState {
                 RouteAction::Direct => return ClientActionDecision::Allow(RouteAction::Direct),
                 RouteAction::BlockUpdater => return ClientActionDecision::BlockUpdater,
                 RouteAction::SmartDns => {
+                    let (target, override_group) = self.upstream_for_host(host);
+                    if override_group.is_some()
+                        && matches!(
+                            target,
+                            UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. }
+                        )
+                    {
+                        return ClientActionDecision::Allow(RouteAction::Proxy);
+                    }
                     return ClientActionDecision::BlockKillSwitch(RouteAction::SmartDns);
                 }
                 RouteAction::Proxy => {
+                    let (target, override_group) = self.upstream_for_host(host);
+                    if let Some(group) = override_group {
+                        // Explicit per-service Direct / SmartDnsDirect override MUST NOT be
+                        // blocked with 503 by global kill_switch_enabled.
+                        if matches!(
+                            target,
+                            UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. }
+                        ) {
+                            if self.is_paused() {
+                                return ClientActionDecision::Allow(RouteAction::Direct);
+                            }
+                            return ClientActionDecision::Allow(RouteAction::Proxy);
+                        }
+                        if self.is_paused() || self.is_service_kill_switch_tripped(group) {
+                            return ClientActionDecision::BlockKillSwitch(RouteAction::Proxy);
+                        }
+                        return ClientActionDecision::Allow(RouteAction::Proxy);
+                    }
                     let eff_direct = matches!(
-                        self.upstream_for_host(host),
+                        target,
                         UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. }
                     );
                     if self.is_paused() || self.kill_switch_tripped() || eff_direct {
@@ -470,9 +760,12 @@ impl LocalProxyBridge {
             socks_port: actual_socks_port,
             upstream: RwLock::new(upstream),
             service_upstreams: RwLock::new(HashMap::new()),
+            service_kill_switch_tripped: RwLock::new(HashMap::new()),
+            service_health: Mutex::new(HashMap::new()),
             routing,
             dpi: RwLock::new(dpi),
             dns_lookup,
+            clean_dns_lookup: RwLock::new(None),
             logger,
             active: AtomicUsize::new(0),
             started_at: Instant::now(),
@@ -560,8 +853,15 @@ impl LocalProxyBridge {
             .write()
             .unwrap_or_else(|p| p.into_inner()) = map;
         self.state
-            .consecutive_upstream_failures
-            .store(0, Ordering::Release);
+            .service_kill_switch_tripped
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.state
+            .service_health
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         self.state.log(
             LogLevel::Info,
             format!("Updated per-service route overrides (active={count})"),
@@ -578,8 +878,43 @@ impl LocalProxyBridge {
         if !guard.is_empty() {
             guard.clear();
             self.state
+                .service_kill_switch_tripped
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+            self.state
+                .service_health
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+            self.state
                 .log(LogLevel::Info, "Cleared per-service route overrides");
         }
+    }
+
+    /// Returns isolated per-service health & Kill Switch state for all configured overrides.
+    pub fn service_health_snapshot(&self) -> HashMap<AiServiceGroup, ServiceUpstreamHealth> {
+        self.state.service_health_snapshot()
+    }
+
+    /// Returns `true` if a secondary override's isolated Kill Switch is tripped for `group`.
+    pub fn is_service_kill_switch_tripped(&self, group: AiServiceGroup) -> bool {
+        self.state.is_service_kill_switch_tripped(group)
+    }
+
+    /// Clears the isolated Kill Switch tripped state and failure counter for `group`.
+    pub fn clear_service_kill_switch(&self, group: AiServiceGroup) {
+        self.state.clear_service_kill_switch(group);
+    }
+
+    /// Attaches an optional clean DoH+DPI lookup used for resolving hostname-based upstream proxies
+    /// and TSPU-assist hosts without relying on poisoned OS `UDP:53`.
+    pub fn set_clean_dns_lookup(&self, lookup: Option<Arc<dyn AsyncDomainLookup>>) {
+        *self
+            .state
+            .clean_dns_lookup
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = lookup;
     }
 
     pub fn swap_dpi(&self, dpi: DpiStrategy) {
@@ -1220,68 +1555,111 @@ async fn dial_for_action(
     dest_host: &str,
     dest_port: u16,
 ) -> Result<BoxedStream> {
+    let clean_dns_arc = state.current_clean_dns();
+    let clean_dns = clean_dns_arc.as_deref();
+
     match action {
         RouteAction::Direct => {
-            dial_upstream(
+            dial_upstream_with_dns(
                 &UpstreamTarget::Direct,
                 dest_host,
                 dest_port,
                 &DpiStrategy::Off,
                 UPSTREAM_DIAL_TIMEOUT,
+                None,
             )
             .await
         }
         RouteAction::SmartDns => {
-            let dpi = state.current_dpi();
+            let dpi = effective_smart_dns_dpi(&state.current_dpi());
             let resolved_ips = resolve_smart_dns(state, dest_host).await?;
-            dial_upstream(
+            dial_upstream_with_dns(
                 &UpstreamTarget::SmartDnsDirect { resolved_ips },
                 dest_host,
                 dest_port,
                 &dpi,
                 UPSTREAM_DIAL_TIMEOUT,
+                clean_dns,
             )
             .await
         }
         RouteAction::Proxy => {
-            let mut upstream = state.upstream_for_host(dest_host);
-            let dpi = state.current_dpi();
-            if let UpstreamTarget::SmartDnsDirect { resolved_ips } = &upstream
-                && resolved_ips.is_empty()
-            {
-                let ips = resolve_smart_dns(state, dest_host).await?;
-                upstream = UpstreamTarget::SmartDnsDirect { resolved_ips: ips };
+            let (mut upstream, override_group) = state.upstream_for_host(dest_host);
+            let is_explicit_direct_override = override_group.is_some()
+                && matches!(
+                    upstream,
+                    UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. }
+                );
+            let mut dpi = state.current_dpi();
+            if let UpstreamTarget::SmartDnsDirect { resolved_ips } = &upstream {
+                dpi = effective_smart_dns_dpi(&dpi);
+                if resolved_ips.is_empty() {
+                    match resolve_smart_dns(state, dest_host).await {
+                        Ok(ips) => {
+                            upstream = UpstreamTarget::SmartDnsDirect { resolved_ips: ips };
+                        }
+                        Err(err) if state.is_tspu_assist_host(dest_host) => {
+                            // TSPU-assist hosts (play.googleapis.com, pki.goog, gstatic, etc.)
+                            // do not require SmartDNS IP substitution — fall back to clean DoH+DPI.
+                            state.log(
+                                LogLevel::Debug,
+                                format!(
+                                    "Smart DNS unavailable for TSPU-assist host {dest_host} ({err}); using clean DNS + DPI"
+                                ),
+                            );
+                            upstream = UpstreamTarget::Direct;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
             }
-            let res =
-                dial_upstream(&upstream, dest_host, dest_port, &dpi, UPSTREAM_DIAL_TIMEOUT).await;
+            let res = dial_upstream_with_dns(
+                &upstream,
+                dest_host,
+                dest_port,
+                &dpi,
+                UPSTREAM_DIAL_TIMEOUT,
+                clean_dns,
+            )
+            .await;
             match &res {
                 Ok(_) => {
-                    state
-                        .consecutive_upstream_failures
-                        .store(0, Ordering::Release);
+                    if let Some(group) = override_group {
+                        state.record_service_ok(group);
+                    } else {
+                        state
+                            .consecutive_upstream_failures
+                            .store(0, Ordering::Release);
+                    }
                 }
                 Err(err) if !state.is_probing() => {
-                    match err {
-                        // Target-level rejection / invalid target: upstream proxy itself is healthy.
-                        NetError::DestinationUnreachable(_) | NetError::InvalidTarget(_) => {}
-                        // Direct upstream transport/TLS/DNS/auth failure: trip Kill Switch immediately.
-                        NetError::Io(_)
-                        | NetError::TlsError(_)
-                        | NetError::DnsFailed(_)
-                        | NetError::Xray(_)
-                        | NetError::ProxyRejected { status: 407, .. } => {
-                            state.trip_kill_switch_if_enabled();
+                    if let Some(group) = override_group {
+                        if !is_explicit_direct_override {
+                            state.record_service_failure(group, err);
                         }
-                        // Ambiguous errors (single-host timeout, SOCKS 0x01, proxy 502/504):
-                        // require consecutive failures without any successful dial so one broken
-                        // destination host does not trip global Kill Switch.
-                        _ => {
-                            let count = state
-                                .consecutive_upstream_failures
-                                .fetch_add(1, Ordering::AcqRel)
-                                + 1;
-                            if count >= KILL_SWITCH_AMBIGUOUS_FAILURE_THRESHOLD {
+                    } else {
+                        match err {
+                            // Target-level rejection / invalid target: upstream proxy itself is healthy.
+                            NetError::DestinationUnreachable(_) | NetError::InvalidTarget(_) => {}
+                            // Direct upstream transport/TLS/DNS/auth failure: trip Kill Switch immediately.
+                            NetError::Io(_)
+                            | NetError::TlsError(_)
+                            | NetError::DnsFailed(_)
+                            | NetError::Xray(_)
+                            | NetError::ProxyRejected { status: 407, .. } => {
                                 state.trip_kill_switch_if_enabled();
+                            }
+                            // Ambiguous errors (single-host timeout, SOCKS 0x01, proxy 502/504):
+                            // require consecutive failures without any successful dial so one broken
+                            // destination host does not trip global Kill Switch.
+                            _ => {
+                                let count = state
+                                    .consecutive_upstream_failures
+                                    .fetch_add(1, Ordering::AcqRel)
+                                    + 1;
+                                if count >= KILL_SWITCH_AMBIGUOUS_FAILURE_THRESHOLD {
+                                    state.trip_kill_switch_if_enabled();
+                                }
                             }
                         }
                     }

@@ -1,32 +1,43 @@
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use agent_ai_proxy_core::{
-    AiService, DpiStrategy, ProfileKind, ProxyProfile, RoutingConfig, SecretStore, SocksVersion,
-    redact_secrets,
+    AiService, DnsRoutingScope, DnsServerConfig, DpiStrategy, ProfileKind, ProxyProfile,
+    RoutingConfig, SecretStore, SocksVersion, redact_secrets,
 };
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
 
 use crate::amnezia::{ImportedAmneziaPayload, parse_amnezia_or_wireguard};
-use crate::bridge::{AsyncDomainLookup, LocalProxyBridge};
+pub use crate::bridge::AsyncDnsCandidateResolver;
+use crate::bridge::{
+    AsyncDomainLookup, LocalProxyBridge, ServerPinnedDnsLookup, effective_smart_dns_dpi,
+};
 use crate::finder::{
     TunnelCache, TunnelFinder, VerifiedTunnel, default_public_proxy_sources,
     parse_proxy_uri_to_upstream,
 };
 use crate::probe::{
-    ServiceProbeResult, probe_routing_config, probe_tcp_endpoint, verify_service_via_proxy,
+    ProbeGeoMode, ServiceProbeResult, attest_smart_dns_proxy_ips, probe_routing_config,
+    probe_tcp_endpoint_with_clean_dns, smart_dns_attestation_hosts,
+    verify_service_via_proxy_with_mode,
 };
 use crate::upstream::{ProxyCredentials, UpstreamTarget};
+use crate::warp::{WarpHopMode, WarpStartConfig, start_and_verify_builtin_warp};
 use crate::xray_supervisor::XraySupervisor;
 use crate::xray_uri::parse_share_uri;
 use crate::{NetError, Result};
 
 const DEFAULT_CACHE_MAX_AGE_SECS: i64 = 1800;
 const NODE_COOLDOWN_SECS: u64 = 90;
+const SMART_DNS_RACE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+const SMART_DNS_RACE_TOP_K: usize = 3;
 
 fn cooldown_map() -> &'static Mutex<HashMap<String, Instant>> {
     static MAP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
@@ -88,6 +99,7 @@ pub fn clear_all_node_cooldowns() {
 pub enum RouteTier {
     Current,
     PrivateProfile,
+    BuiltInWarp,
     DirectDpi,
     SmartDnsDpi,
     PublicPool,
@@ -118,12 +130,20 @@ pub struct AutoRouteRequest {
     pub dns_lookup: Option<Arc<dyn AsyncDomainLookup>>,
     pub bridge: Option<Arc<LocalProxyBridge>>,
     pub xray_slot: Option<Arc<Mutex<Option<XraySupervisor>>>>,
-    /// When `true`, probes `Direct+DPI -> SmartDNS+DPI` with `dpi_strategy` before falling back
-    /// to private profiles and the public tunnel pool.
+    /// When `true`, probes `SmartDNS+DPI` before private profiles / `BuiltInWarp` / public pool,
+    /// keeping `Direct+DPI` strictly last so geo-blocked users never pick direct first.
     pub prefer_dpi_first: bool,
     /// When `true` (Kill Switch mode), disallows `Direct+DPI` and `SmartDNS+DPI` so auto-route
-    /// never falls back to a real-IP direct connection.
+    /// never falls back to a real-IP direct connection. (`BuiltInWarp` remains allowed.)
     pub strict_proxy_only: bool,
+    /// Configured DNS resolvers available for Multi-SmartDNS Geo-Race (`GlobalAiDomains`).
+    pub dns_servers: Vec<DnsServerConfig>,
+    /// Preferred DNS server ID (e.g. from network route memory or current `active_dns_id`).
+    pub preferred_dns_id: Option<String>,
+    /// Decoupled resolver trait for per-server SmartDNS racing & clean DoH+DPI bootstrap.
+    pub dns_candidate_resolver: Option<Arc<dyn AsyncDnsCandidateResolver>>,
+    /// Rolling stability scores (`0..=100`) per `profile.id` (from 24h/1h stats).
+    pub node_stability_scores: HashMap<String, u8>,
 }
 
 impl fmt::Debug for AutoRouteRequest {
@@ -140,6 +160,13 @@ impl fmt::Debug for AutoRouteRequest {
             .field("probe_timeout", &self.probe_timeout)
             .field("has_dns_lookup", &self.dns_lookup.is_some())
             .field("has_bridge", &self.bridge.is_some())
+            .field("dns_servers_count", &self.dns_servers.len())
+            .field("preferred_dns_id", &self.preferred_dns_id)
+            .field(
+                "has_dns_candidate_resolver",
+                &self.dns_candidate_resolver.is_some(),
+            )
+            .field("stability_scores_count", &self.node_stability_scores.len())
             .finish()
     }
 }
@@ -168,6 +195,8 @@ pub struct AutoRouteResult {
     pub target_label: String,
     pub probe: ServiceProbeResult,
     pub selected_tunnel: Option<VerifiedTunnel>,
+    #[serde(default)]
+    pub selected_dns_id: Option<String>,
     pub rolled_back: bool,
     pub attempts: Vec<AutoRouteAttempt>,
 }
@@ -176,6 +205,7 @@ enum CandidateUpstream {
     Ready(UpstreamTarget),
     LazyXray { raw_uri_secret_ref: String },
     LazyAmneziaWg { raw_config_secret_ref: String },
+    LazyBuiltInWarp,
 }
 
 struct PlannedCandidate {
@@ -189,16 +219,32 @@ struct PlannedCandidate {
     upstream: CandidateUpstream,
     dpi: DpiStrategy,
     tunnel: Option<VerifiedTunnel>,
+    selected_dns_id: Option<String>,
+}
+
+fn is_builtin_warp_profile(p: &ProxyProfile) -> bool {
+    matches!(p.kind, ProfileKind::BuiltInWarp)
+}
+
+/// Stability tier bucket for sorting private profiles:
+/// `0` = high stability (>= 90%), `1` = untested/unknown, `2` = medium (70..90%), `3` = flaky (< 70%).
+fn stability_bucket(score: Option<u8>) -> u8 {
+    match score {
+        Some(s) if s >= 90 => 0,
+        None => 1,
+        Some(s) if s >= 70 => 2,
+        Some(_) => 3,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AutoRouter;
 
 impl AutoRouter {
-    /// Selects, activates, and live-verifies the best working route in strict priority order:
-    /// `Current -> Private Profiles -> Direct+DPI -> SmartDNS+DPI -> Cached/Fresh Public Pool`
-    /// (or `Direct+DPI -> SmartDNS+DPI -> Private Profiles -> Public Pool` when `prefer_dpi_first`
-    /// is set). Returns `Err(AutoRouteFailed)` if all candidates fail.
+    /// Selects, activates, and live-verifies the best working route in strict geo-unblock priority order:
+    /// `Current -> PrivateProfile -> BuiltInWarp -> SmartDnsDpi (Multi-SmartDNS Race) -> PublicPool -> DirectDpi`
+    /// (or `SmartDnsDpi -> PrivateProfile -> BuiltInWarp -> PublicPool -> DirectDpi` when
+    /// `prefer_dpi_first` is set). Returns `Err(AutoRouteFailed)` if all candidates fail.
     pub async fn select_and_verify(
         req: AutoRouteRequest,
         on_progress: impl Fn(AutoRouteProgress) + Send + Sync,
@@ -237,25 +283,50 @@ impl AutoRouter {
         let timeout = req.probe_timeout;
         let bridge_ref = req.bridge.clone();
         let dns_lookup = req.dns_lookup.clone();
+        let probe_routing_for_closure = probe_routing.clone();
 
         Self::select_and_verify_inner(
             req,
             true,
+            Some(probe_routing),
             &on_progress,
             move |phase, _tier, _label, target, dpi| {
-                let probe_routing = probe_routing.clone();
+                let probe_routing = probe_routing_for_closure.clone();
                 let blocked = blocked.clone();
                 let bridge_ref = bridge_ref.clone();
                 let dns_lookup = dns_lookup.clone();
                 async move {
+                    let is_smart_dns = matches!(target, UpstreamTarget::SmartDnsDirect { .. });
+                    let geo_mode = if is_smart_dns {
+                        ProbeGeoMode::SmartDns
+                    } else {
+                        ProbeGeoMode::FullTunnel
+                    };
+                    let effective_dpi = if is_smart_dns {
+                        effective_smart_dns_dpi(&dpi)
+                    } else {
+                        dpi
+                    };
+                    let smart_resolved = if is_smart_dns {
+                        if let Some(lookup) = dns_lookup.as_deref() {
+                            Some(resolve_attestation_hosts_via_lookup(lookup, service).await)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
                     match phase {
                         ProbePhase::PostStart => {
                             if let Some(bridge) = bridge_ref {
-                                return verify_service_via_proxy(
+                                return verify_service_via_proxy_with_mode(
                                     bridge.bound_port(),
                                     service,
                                     &blocked,
                                     timeout,
+                                    geo_mode,
+                                    smart_resolved.as_deref(),
                                 )
                                 .await;
                             }
@@ -268,7 +339,7 @@ impl AutoRouter {
                         None,
                         target,
                         probe_routing,
-                        dpi,
+                        effective_dpi,
                         dns_lookup,
                         None,
                     )
@@ -286,11 +357,13 @@ impl AutoRouter {
                             };
                         }
                     };
-                    let res = verify_service_via_proxy(
+                    let res = verify_service_via_proxy_with_mode(
                         tmp_bridge.bound_port(),
                         service,
                         &blocked,
                         timeout,
+                        geo_mode,
+                        smart_resolved.as_deref(),
                     )
                     .await;
                     tmp_bridge.shutdown();
@@ -339,12 +412,13 @@ impl AutoRouter {
         F: FnMut(ProbePhase, RouteTier, String, UpstreamTarget, DpiStrategy) -> Fut,
         Fut: Future<Output = ServiceProbeResult>,
     {
-        Self::select_and_verify_inner(req, false, &on_progress, probe_fn).await
+        Self::select_and_verify_inner(req, false, None, &on_progress, probe_fn).await
     }
 
     async fn select_and_verify_inner<F, Fut>(
         req: AutoRouteRequest,
         allow_live_scan: bool,
+        probe_routing: Option<Arc<RwLock<RoutingConfig>>>,
         on_progress: &(impl Fn(AutoRouteProgress) + Send + Sync),
         mut probe_fn: F,
     ) -> Result<AutoRouteResult>
@@ -383,12 +457,136 @@ impl AutoRouter {
 
         let mut attempts = Vec::new();
         let mut cache = load_cache_or_empty(req.cache_path.as_deref());
-
-        let candidates =
-            build_priority_candidates(&req, &cache, req.cache_max_age_secs, &mut attempts);
-
+        let mut seen_profile_ids = HashSet::new();
         let mut failed_cached_uris = Vec::new();
-        for candidate in candidates {
+
+        // Build tiered candidate lists strictly respecting geo-unblock priority:
+        // Default: Current -> PrivateProfile -> BuiltInWarp -> SmartDnsDpi -> PublicPool -> DirectDpi
+        // prefer_dpi_first: SmartDnsDpi -> PrivateProfile -> BuiltInWarp -> PublicPool -> DirectDpi
+        let smart_dns_race_enabled = allow_live_scan
+            && !req.strict_proxy_only
+            && req.dns_candidate_resolver.is_some()
+            && req
+                .dns_servers
+                .iter()
+                .any(|s| s.routing_scope == DnsRoutingScope::GlobalAiDomains);
+
+        // Phase A (prefer_dpi_first only): SmartDnsDpi BEFORE PrivateProfile & BuiltInWarp
+        if req.prefer_dpi_first
+            && !req.strict_proxy_only
+            && let Some(res) = run_smart_dns_tier(
+                &req,
+                allow_live_scan,
+                smart_dns_race_enabled,
+                probe_routing.as_ref(),
+                &prev_state,
+                &mut seen_profile_ids,
+                &mut attempts,
+                on_progress,
+                &mut probe_fn,
+            )
+            .await
+        {
+            return Ok(res);
+        }
+
+        // Phase B (default only): Tier 0 Current active profile
+        if !req.prefer_dpi_first {
+            let mut current_candidates = Vec::new();
+            push_current_profile(
+                &req,
+                &mut current_candidates,
+                &mut seen_profile_ids,
+                &mut attempts,
+            );
+            for candidate in current_candidates {
+                if let Some(res) = try_candidate(
+                    &req,
+                    candidate,
+                    allow_live_scan,
+                    &prev_state,
+                    &mut attempts,
+                    on_progress,
+                    &mut probe_fn,
+                )
+                .await
+                {
+                    return Ok(res);
+                }
+            }
+        }
+
+        // Phase C: Tier 1 Private Profiles (sorted by cooldown, stability, latency)
+        let mut private_candidates = Vec::new();
+        push_private_profiles(
+            &req,
+            &mut private_candidates,
+            &mut seen_profile_ids,
+            &mut attempts,
+        );
+        for candidate in private_candidates {
+            if let Some(res) = try_candidate(
+                &req,
+                candidate,
+                allow_live_scan,
+                &prev_state,
+                &mut attempts,
+                on_progress,
+                &mut probe_fn,
+            )
+            .await
+            {
+                return Ok(res);
+            }
+        }
+
+        // Phase D: Tier 2 Built-in Cloudflare WARP (AmneziaWG 1-hop / auto 2-hop)
+        let mut warp_candidates = Vec::new();
+        push_builtin_warp_profile(&req, &mut warp_candidates, &mut seen_profile_ids);
+        for candidate in warp_candidates {
+            if let Some(res) = try_candidate(
+                &req,
+                candidate,
+                allow_live_scan,
+                &prev_state,
+                &mut attempts,
+                on_progress,
+                &mut probe_fn,
+            )
+            .await
+            {
+                return Ok(res);
+            }
+        }
+
+        // Phase E (default only): Tier 3 SmartDNS + DPI (parallel Multi-SmartDNS Geo-Race)
+        if !req.prefer_dpi_first
+            && !req.strict_proxy_only
+            && let Some(res) = run_smart_dns_tier(
+                &req,
+                allow_live_scan,
+                smart_dns_race_enabled,
+                probe_routing.as_ref(),
+                &prev_state,
+                &mut seen_profile_ids,
+                &mut attempts,
+                on_progress,
+                &mut probe_fn,
+            )
+            .await
+        {
+            return Ok(res);
+        }
+
+        // Phase F: Tier 4 Public Pool (Stage 0 cached -> Fresh scan via clean DoH+DPI)
+        let mut cached_pool_candidates = Vec::new();
+        push_cached_public_pool(
+            &req,
+            &cache,
+            req.cache_max_age_secs,
+            &mut cached_pool_candidates,
+        );
+        for candidate in cached_pool_candidates {
             let cached_uri = candidate.tunnel.as_ref().map(|t| t.uri.clone());
             if let Some(res) = try_candidate(
                 &req,
@@ -421,7 +619,6 @@ impl AutoRouter {
             }
         }
 
-        // Tier 5 (fallback): Fresh multi-source Public Pool scan (skipping already-failed Stage 0 cache).
         if req.public_pool_enabled && allow_live_scan {
             let sources = if req.public_sources.is_empty() {
                 default_public_proxy_sources()
@@ -437,11 +634,13 @@ impl AutoRouter {
             });
 
             let scan_progress_cb = Arc::new(Mutex::new(on_progress));
-            let scan_result = TunnelFinder::scan_fresh(
+            let scan_result = TunnelFinder::scan_fresh_with_dns(
                 &sources,
                 req.service,
                 &mut cache,
                 &req.blocked_countries,
+                req.dns_candidate_resolver.as_deref(),
+                &req.dpi_strategy,
                 |sp| {
                     if let Ok(cb) = scan_progress_cb.lock() {
                         cb(AutoRouteProgress {
@@ -504,6 +703,7 @@ impl AutoRouter {
                         upstream: CandidateUpstream::Ready(upstream),
                         dpi: DpiStrategy::Off,
                         tunnel: Some(tunnel),
+                        selected_dns_id: None,
                     };
                     if let Some(res) = try_candidate(
                         &req,
@@ -535,6 +735,27 @@ impl AutoRouter {
             }
         }
 
+        // Phase G: Tier 5 Direct + DPI (LAST resort — only succeeds for users outside blocked_countries)
+        if !req.strict_proxy_only {
+            let mut direct_candidates = Vec::new();
+            push_direct_dpi_tier(&req, &mut direct_candidates, &mut seen_profile_ids);
+            for candidate in direct_candidates {
+                if let Some(res) = try_candidate(
+                    &req,
+                    candidate,
+                    allow_live_scan,
+                    &prev_state,
+                    &mut attempts,
+                    on_progress,
+                    &mut probe_fn,
+                )
+                .await
+                {
+                    return Ok(res);
+                }
+            }
+        }
+
         // Ensure previous bridge state is intact if all candidates failed.
         if let (Some(bridge), Some((prev_up, prev_dpi))) = (&req.bridge, &prev_state) {
             bridge.swap_upstream(prev_up.clone());
@@ -559,10 +780,320 @@ impl AutoRouter {
                 failure: Some(format!("Ни один маршрут не прошёл проверку ({summary})")),
             },
             selected_tunnel: None,
+            selected_dns_id: None,
             rolled_back: any_rolled_back,
             attempts,
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_smart_dns_tier<F, Fut>(
+    req: &AutoRouteRequest,
+    allow_live_scan: bool,
+    smart_dns_race_enabled: bool,
+    probe_routing: Option<&Arc<RwLock<RoutingConfig>>>,
+    prev_state: &Option<(UpstreamTarget, DpiStrategy)>,
+    seen_profile_ids: &mut HashSet<String>,
+    attempts: &mut Vec<AutoRouteAttempt>,
+    on_progress: &(impl Fn(AutoRouteProgress) + Send + Sync),
+    probe_fn: &mut F,
+) -> Option<AutoRouteResult>
+where
+    F: FnMut(ProbePhase, RouteTier, String, UpstreamTarget, DpiStrategy) -> Fut,
+    Fut: Future<Output = ServiceProbeResult>,
+{
+    let smart_profile = req
+        .profiles
+        .iter()
+        .find(|p| p.enabled && p.kind == ProfileKind::SmartDnsOnly);
+
+    let profile = smart_profile?;
+    if !seen_profile_ids.insert(profile.id.clone()) {
+        return None;
+    }
+
+    if smart_dns_race_enabled
+        && let Some(resolver) = req.dns_candidate_resolver.as_ref()
+        && let Some(routing) = probe_routing
+    {
+        return race_smart_dns_candidates(
+            req,
+            profile,
+            resolver,
+            routing,
+            prev_state,
+            attempts,
+            on_progress,
+        )
+        .await;
+    }
+
+    if let Ok(candidate) = resolve_profile_candidate(profile, RouteTier::SmartDnsDpi, req) {
+        return try_candidate(
+            req,
+            candidate,
+            allow_live_scan,
+            prev_state,
+            attempts,
+            on_progress,
+            probe_fn,
+        )
+        .await;
+    }
+    None
+}
+
+/// Parallel Multi-SmartDNS Geo-Race: queries all `GlobalAiDomains` servers in parallel, filters out
+/// dead/bogus/origin-passthrough resolvers via `attest_smart_dns_proxy_ips`, and live-verifies
+/// up to the top 3 fastest survivors via isolated `LocalProxyBridge` + `ProbeGeoMode::SmartDns`.
+async fn race_smart_dns_candidates(
+    req: &AutoRouteRequest,
+    profile: &ProxyProfile,
+    resolver: &Arc<dyn AsyncDnsCandidateResolver>,
+    probe_routing: &Arc<RwLock<RoutingConfig>>,
+    prev_state: &Option<(UpstreamTarget, DpiStrategy)>,
+    attempts: &mut Vec<AutoRouteAttempt>,
+    on_progress: &(impl Fn(AutoRouteProgress) + Send + Sync),
+) -> Option<AutoRouteResult> {
+    let global_servers: Vec<DnsServerConfig> = req
+        .dns_servers
+        .iter()
+        .filter(|s| s.routing_scope == DnsRoutingScope::GlobalAiDomains)
+        .cloned()
+        .collect();
+    if global_servers.is_empty() {
+        return None;
+    }
+
+    on_progress(AutoRouteProgress {
+        stage: "racing_smart_dns".to_string(),
+        tier: RouteTier::SmartDnsDpi,
+        candidate_label: profile.name.clone(),
+        detail: format!("Проверка {} Smart DNS серверов...", global_servers.len()),
+    });
+
+    let effective_dpi = effective_smart_dns_dpi(&req.dpi_strategy);
+    let hosts = smart_dns_attestation_hosts(req.service);
+    let blocked = req.blocked_countries.clone();
+    let service = req.service;
+
+    struct SmartDnsSurvivor {
+        server: DnsServerConfig,
+        avg_rtt_ms: u32,
+        resolved: Vec<(String, Vec<IpAddr>)>,
+    }
+
+    let mut set = JoinSet::new();
+    for server in global_servers {
+        let resolver_clone = resolver.clone();
+        let dpi_clone = effective_dpi.clone();
+        let blocked_clone = blocked.clone();
+        set.spawn(async move {
+            let mut resolved = Vec::with_capacity(hosts.len());
+            let mut total_ms = 0u64;
+            let mut count = 0u64;
+
+            for &host in hosts {
+                let start = Instant::now();
+                let res = tokio::time::timeout(
+                    SMART_DNS_RACE_RESOLVE_TIMEOUT,
+                    resolver_clone.resolve_with_server(&server, host, &dpi_clone),
+                )
+                .await;
+                let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                match res {
+                    Ok(Ok(ips)) if !ips.is_empty() => {
+                        total_ms = total_ms.saturating_add(elapsed);
+                        count += 1;
+                        resolved.push((host.to_string(), ips));
+                    }
+                    _ => {
+                        resolved.push((host.to_string(), Vec::new()));
+                    }
+                }
+            }
+
+            match attest_smart_dns_proxy_ips(service, &resolved, None, &blocked_clone) {
+                Ok(()) => {
+                    let avg_rtt_ms = total_ms
+                        .checked_div(count)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(u32::MAX);
+                    Ok(SmartDnsSurvivor {
+                        server,
+                        avg_rtt_ms,
+                        resolved,
+                    })
+                }
+                Err(reason) => Err((server.name, reason)),
+            }
+        });
+    }
+
+    let mut survivors = Vec::new();
+    let mut reject_reasons = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(s)) => survivors.push(s),
+            Ok(Err((name, reason))) => reject_reasons.push(format!("{name}: {reason}")),
+            Err(_) => {}
+        }
+    }
+
+    if survivors.is_empty() {
+        let summary = reject_reasons
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "ни один Smart DNS не прошёл гео-аттестацию".to_string());
+        attempts.push(AutoRouteAttempt {
+            tier: RouteTier::SmartDnsDpi,
+            candidate_label: profile.name.clone(),
+            ok: false,
+            rolled_back: false,
+            detail: summary,
+        });
+        return None;
+    }
+
+    let preferred_id = req.preferred_dns_id.as_deref();
+    survivors.sort_by_key(|s| {
+        let is_preferred = preferred_id.is_some_and(|pid| s.server.id == pid);
+        (!is_preferred, s.avg_rtt_ms)
+    });
+    survivors.truncate(SMART_DNS_RACE_TOP_K);
+
+    for survivor in survivors {
+        let label = format!("Smart DNS: {}", survivor.server.name);
+        on_progress(AutoRouteProgress {
+            stage: "probing".to_string(),
+            tier: RouteTier::SmartDnsDpi,
+            candidate_label: label.clone(),
+            detail: format!(
+                "Проверка {} ({} мс DNS)",
+                survivor.server.name, survivor.avg_rtt_ms
+            ),
+        });
+
+        let pinned_lookup: Arc<dyn AsyncDomainLookup> = Arc::new(ServerPinnedDnsLookup::new(
+            resolver.clone(),
+            survivor.server.clone(),
+            effective_dpi.clone(),
+        ));
+
+        let tmp_bridge = match LocalProxyBridge::start(
+            0,
+            None,
+            UpstreamTarget::SmartDnsDirect {
+                resolved_ips: Vec::new(),
+            },
+            probe_routing.clone(),
+            effective_dpi.clone(),
+            Some(pinned_lookup.clone()),
+            None,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                attempts.push(AutoRouteAttempt {
+                    tier: RouteTier::SmartDnsDpi,
+                    candidate_label: label,
+                    ok: false,
+                    rolled_back: false,
+                    detail: err.to_string(),
+                });
+                continue;
+            }
+        };
+
+        let probe = verify_service_via_proxy_with_mode(
+            tmp_bridge.bound_port(),
+            req.service,
+            &req.blocked_countries,
+            req.probe_timeout,
+            ProbeGeoMode::SmartDns,
+            Some(&survivor.resolved),
+        )
+        .await;
+        tmp_bridge.shutdown();
+
+        if !probe.ok {
+            let reason = probe
+                .failure
+                .unwrap_or_else(|| "Smart DNS live probe failed".to_string());
+            attempts.push(AutoRouteAttempt {
+                tier: RouteTier::SmartDnsDpi,
+                candidate_label: label,
+                ok: false,
+                rolled_back: false,
+                detail: reason,
+            });
+            continue;
+        }
+
+        // Winning Smart DNS candidate verified! Activate on bridge and notify resolver hook.
+        resolver.activate_server(&survivor.server.id);
+        if let Some(bridge) = &req.bridge {
+            bridge.swap_upstream(UpstreamTarget::SmartDnsDirect {
+                resolved_ips: Vec::new(),
+            });
+            bridge.swap_dpi(effective_dpi.clone());
+        }
+
+        // Displace any previously running Xray/wireproxy sidecar cleanly.
+        let displaced = if let Some(slot) = &req.xray_slot
+            && let Ok(mut guard) = slot.lock()
+        {
+            guard.take()
+        } else {
+            None
+        };
+        stop_xray_blocking(displaced).await;
+
+        let target_label = format!("smart-dns:{}", survivor.server.id);
+        attempts.push(AutoRouteAttempt {
+            tier: RouteTier::SmartDnsDpi,
+            candidate_label: label,
+            ok: true,
+            rolled_back: false,
+            detail: format!("Verified ({} ms)", probe.latency_ms),
+        });
+        return Some(AutoRouteResult {
+            selected_profile_id: Some(profile.id.clone()),
+            tier: RouteTier::SmartDnsDpi,
+            target_label,
+            probe,
+            selected_tunnel: None,
+            selected_dns_id: Some(survivor.server.id),
+            rolled_back: false,
+            attempts: attempts.clone(),
+        });
+    }
+
+    // Restore previous bridge state if all top-K SmartDNS candidates failed live verification.
+    if let (Some(bridge), Some((prev_up, prev_dpi))) = (&req.bridge, prev_state) {
+        bridge.swap_upstream(prev_up.clone());
+        bridge.swap_dpi(prev_dpi.clone());
+    }
+    None
+}
+
+async fn resolve_attestation_hosts_via_lookup(
+    lookup: &dyn AsyncDomainLookup,
+    service: AiService,
+) -> Vec<(String, Vec<IpAddr>)> {
+    let hosts = smart_dns_attestation_hosts(service);
+    let mut out = Vec::with_capacity(hosts.len());
+    for &host in hosts {
+        let ips = tokio::time::timeout(SMART_DNS_RACE_RESOLVE_TIMEOUT, lookup.resolve(host))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        out.push((host.to_string(), ips));
+    }
+    out
 }
 
 async fn try_candidate<F, Fut>(
@@ -581,12 +1112,13 @@ where
     let tier = candidate.tier;
     let label = candidate.label;
     let cooldown_key = candidate.cooldown_key;
+    let mut target_label = candidate.target_label;
 
     on_progress(AutoRouteProgress {
         stage: "probing".to_string(),
         tier,
         candidate_label: label.clone(),
-        detail: format!("Проверка {}", candidate.target_label),
+        detail: format!("Проверка {target_label}"),
     });
 
     if allow_live_scan
@@ -594,7 +1126,14 @@ where
         && let Some((host, port)) = &candidate.remote_endpoint
         && !host.is_empty()
         && *port > 0
-        && let Err(tcp_err) = probe_tcp_endpoint(host, *port, Duration::from_millis(2500)).await
+        && let Err(tcp_err) = probe_tcp_endpoint_with_clean_dns(
+            host,
+            *port,
+            Duration::from_millis(2500),
+            req.dns_candidate_resolver.clone(),
+            &req.dpi_strategy,
+        )
+        .await
     {
         if let Some(key) = &cooldown_key {
             record_node_cooldown(key);
@@ -609,9 +1148,78 @@ where
         return None;
     }
 
-    // Resolve and start Xray lazily on a blocking thread ONLY when this candidate is reached.
-    let (upstream, mut xray_guard) = match candidate.upstream {
-        CandidateUpstream::Ready(u) => (u, None),
+    // Resolve and start sidecars lazily ONLY when this candidate is reached.
+    let (upstream, mut xray_guard, pre_verified_probe) = match candidate.upstream {
+        CandidateUpstream::Ready(u) => (u, None, None),
+        CandidateUpstream::LazyBuiltInWarp => {
+            if !allow_live_scan {
+                // Deterministic unit-test path: delegate directly to injectable `probe_fn`.
+                (UpstreamTarget::Xray { socks_port: 1 }, None, None)
+            } else {
+                let Some(wireproxy_bin) = req.wireproxy_bin.as_deref() else {
+                    attempts.push(AutoRouteAttempt {
+                        tier,
+                        candidate_label: label,
+                        ok: false,
+                        rolled_back: false,
+                        detail: "wireproxy binary path not configured for BuiltInWarp".to_string(),
+                    });
+                    return None;
+                };
+                let Some(secrets) = req.secrets.as_deref() else {
+                    attempts.push(AutoRouteAttempt {
+                        tier,
+                        candidate_label: label,
+                        ok: false,
+                        rolled_back: false,
+                        detail: "SecretStore required for BuiltInWarp".to_string(),
+                    });
+                    return None;
+                };
+
+                let warp_cfg = WarpStartConfig {
+                    wireproxy_bin,
+                    xray_bin: req.xray_bin.as_deref(),
+                    allow_unpinned: req.allow_unpinned_xray,
+                    secrets,
+                    service: req.service,
+                    blocked_countries: &req.blocked_countries,
+                    routing: req.routing.clone(),
+                    dpi: &req.dpi_strategy,
+                    probe_timeout: req.probe_timeout,
+                    dns_resolver: req.dns_candidate_resolver.clone(),
+                    logger: None,
+                };
+
+                match start_and_verify_builtin_warp(&warp_cfg).await {
+                    Ok(outcome) => {
+                        let socks_port = outcome.supervisor.socks_port();
+                        target_label = match outcome.hop_mode {
+                            WarpHopMode::OneHop => format!("warp-1hop://{}", outcome.endpoint),
+                            WarpHopMode::TwoHop => format!("warp-2hop://{}", outcome.endpoint),
+                        };
+                        (
+                            UpstreamTarget::Xray { socks_port },
+                            Some(outcome.supervisor),
+                            Some(outcome.probe),
+                        )
+                    }
+                    Err(err) => {
+                        if let Some(key) = &cooldown_key {
+                            record_node_cooldown(key);
+                        }
+                        attempts.push(AutoRouteAttempt {
+                            tier,
+                            candidate_label: label,
+                            ok: false,
+                            rolled_back: false,
+                            detail: err.to_string(),
+                        });
+                        return None;
+                    }
+                }
+            }
+        }
         CandidateUpstream::LazyXray { raw_uri_secret_ref } => {
             let secrets = req.secrets.clone();
             let xray_bin = req.xray_bin.clone();
@@ -638,7 +1246,7 @@ where
                 .await;
 
             match started {
-                Ok(Ok((u, sup))) => (u, Some(sup)),
+                Ok(Ok((u, sup))) => (u, Some(sup), None),
                 Ok(Err(err)) => {
                     attempts.push(AutoRouteAttempt {
                         tier,
@@ -702,7 +1310,7 @@ where
                 .await;
 
             match started {
-                Ok(Ok((u, sup))) => (u, Some(sup)),
+                Ok(Ok((u, sup))) => (u, Some(sup), None),
                 Ok(Err(err)) => {
                     attempts.push(AutoRouteAttempt {
                         tier,
@@ -727,14 +1335,19 @@ where
         }
     };
 
-    let candidate_probe = probe_fn(
-        ProbePhase::Candidate,
-        tier,
-        label.clone(),
-        upstream.clone(),
-        candidate.dpi.clone(),
-    )
-    .await;
+    let candidate_probe = match pre_verified_probe {
+        Some(p) => p,
+        None => {
+            probe_fn(
+                ProbePhase::Candidate,
+                tier,
+                label.clone(),
+                upstream.clone(),
+                candidate.dpi.clone(),
+            )
+            .await
+        }
+    };
 
     if !candidate_probe.ok {
         stop_xray_blocking(xray_guard).await;
@@ -768,8 +1381,6 @@ where
         });
         bridge.swap_upstream(upstream.clone());
         bridge.swap_dpi(candidate.dpi.clone());
-        // Clear tripped Kill Switch during PostStart verification of a proxy/tunnel candidate
-        // so live probes don't get immediately rejected with 503; restored below on rollback.
         if candidate_is_tunnel {
             bridge.set_kill_switch_tripped(false);
         }
@@ -795,7 +1406,6 @@ where
         if let Some(key) = &cooldown_key {
             clear_node_cooldown(key);
         }
-        // Always update `xray_slot`, moving any displaced supervisor out of the mutex before stopping it.
         let displaced = if let Some(slot) = &req.xray_slot
             && let Ok(mut guard) = slot.lock()
         {
@@ -814,9 +1424,10 @@ where
         return Some(AutoRouteResult {
             selected_profile_id: candidate.profile_id,
             tier,
-            target_label: candidate.target_label,
+            target_label,
             probe: post_probe,
             selected_tunnel: candidate.tunnel,
+            selected_dns_id: candidate.selected_dns_id,
             rolled_back: false,
             attempts: attempts.clone(),
         });
@@ -861,23 +1472,12 @@ async fn stop_xray_blocking(xray_guard: Option<XraySupervisor>) {
     }
 }
 
-fn build_priority_candidates(
+fn push_current_profile(
     req: &AutoRouteRequest,
-    cache: &TunnelCache,
-    cache_max_age_secs: i64,
+    candidates: &mut Vec<PlannedCandidate>,
+    seen_profile_ids: &mut HashSet<String>,
     attempts: &mut Vec<AutoRouteAttempt>,
-) -> Vec<PlannedCandidate> {
-    let mut candidates = Vec::new();
-    let mut seen_profile_ids = std::collections::HashSet::new();
-
-    if req.prefer_dpi_first {
-        push_dpi_tiers(req, &mut candidates, &mut seen_profile_ids);
-        push_private_profiles(req, &mut candidates, &mut seen_profile_ids, attempts);
-        push_cached_public_pool(req, cache, cache_max_age_secs, &mut candidates);
-        return candidates;
-    }
-
-    // Tier 1: Current active profile (only if concrete non-PublicPool profile so Private Profiles always beat Public Pool).
+) {
     if let Some(current_id) = &req.current_profile_id
         && let Some(profile) = req.profiles.iter().find(|p| {
             p.id == *current_id
@@ -899,18 +1499,12 @@ fn build_priority_candidates(
             }),
         }
     }
-
-    push_private_profiles(req, &mut candidates, &mut seen_profile_ids, attempts);
-    push_dpi_tiers(req, &mut candidates, &mut seen_profile_ids);
-    push_cached_public_pool(req, cache, cache_max_age_secs, &mut candidates);
-
-    candidates
 }
 
 fn push_private_profiles(
     req: &AutoRouteRequest,
     candidates: &mut Vec<PlannedCandidate>,
-    seen_profile_ids: &mut std::collections::HashSet<String>,
+    seen_profile_ids: &mut HashSet<String>,
     attempts: &mut Vec<AutoRouteAttempt>,
 ) {
     let mut private_profiles: Vec<&ProxyProfile> = req
@@ -919,6 +1513,7 @@ fn push_private_profiles(
         .filter(|p| {
             p.enabled
                 && !seen_profile_ids.contains(&p.id)
+                && !is_builtin_warp_profile(p)
                 && matches!(
                     p.kind,
                     ProfileKind::Http { .. }
@@ -929,9 +1524,12 @@ fn push_private_profiles(
         })
         .collect();
     private_profiles.sort_by_key(|p| {
+        let score = req.node_stability_scores.get(&p.id).copied();
         (
             is_node_in_cooldown(&p.id),
+            stability_bucket(score),
             p.last_latency_ms.unwrap_or(u32::MAX),
+            Reverse(score.unwrap_or(85)),
         )
     });
 
@@ -950,10 +1548,26 @@ fn push_private_profiles(
     }
 }
 
-fn push_dpi_tiers(
+fn push_builtin_warp_profile(
     req: &AutoRouteRequest,
     candidates: &mut Vec<PlannedCandidate>,
-    seen_profile_ids: &mut std::collections::HashSet<String>,
+    seen_profile_ids: &mut HashSet<String>,
+) {
+    if let Some(p) = req
+        .profiles
+        .iter()
+        .find(|p| p.enabled && is_builtin_warp_profile(p))
+        && seen_profile_ids.insert(p.id.clone())
+        && let Ok(c) = resolve_profile_candidate(p, RouteTier::BuiltInWarp, req)
+    {
+        candidates.push(c);
+    }
+}
+
+fn push_direct_dpi_tier(
+    req: &AutoRouteRequest,
+    candidates: &mut Vec<PlannedCandidate>,
+    seen_profile_ids: &mut HashSet<String>,
 ) {
     if req.strict_proxy_only {
         return;
@@ -980,17 +1594,8 @@ fn push_dpi_tiers(
             upstream: CandidateUpstream::Ready(UpstreamTarget::Direct),
             dpi: req.dpi_strategy.clone(),
             tunnel: None,
+            selected_dns_id: None,
         });
-    }
-
-    if let Some(p) = req
-        .profiles
-        .iter()
-        .find(|p| p.enabled && p.kind == ProfileKind::SmartDnsOnly)
-        && seen_profile_ids.insert(p.id.clone())
-        && let Ok(c) = resolve_profile_candidate(p, RouteTier::SmartDnsDpi, req)
-    {
-        candidates.push(c);
     }
 }
 
@@ -1025,6 +1630,7 @@ fn push_cached_public_pool(
                 upstream: CandidateUpstream::Ready(upstream),
                 dpi: DpiStrategy::Off,
                 tunnel: Some(tunnel),
+                selected_dns_id: None,
             });
         }
     }
@@ -1036,6 +1642,19 @@ fn resolve_profile_candidate(
     req: &AutoRouteRequest,
 ) -> Result<PlannedCandidate> {
     match &profile.kind {
+        ProfileKind::BuiltInWarp => Ok(PlannedCandidate {
+            tier,
+            profile_id: Some(profile.id.clone()),
+            label: profile.name.clone(),
+            target_label: "warp://cloudflare".to_string(),
+            remote_endpoint: None,
+            remote_is_udp: true,
+            cooldown_key: Some(profile.id.clone()),
+            upstream: CandidateUpstream::LazyBuiltInWarp,
+            dpi: DpiStrategy::Off,
+            tunnel: None,
+            selected_dns_id: None,
+        }),
         ProfileKind::Direct => Ok(PlannedCandidate {
             tier,
             profile_id: Some(profile.id.clone()),
@@ -1047,6 +1666,7 @@ fn resolve_profile_candidate(
             upstream: CandidateUpstream::Ready(UpstreamTarget::Direct),
             dpi: req.dpi_strategy.clone(),
             tunnel: None,
+            selected_dns_id: None,
         }),
         ProfileKind::SmartDnsOnly => Ok(PlannedCandidate {
             tier,
@@ -1059,8 +1679,9 @@ fn resolve_profile_candidate(
             upstream: CandidateUpstream::Ready(UpstreamTarget::SmartDnsDirect {
                 resolved_ips: Vec::new(),
             }),
-            dpi: req.dpi_strategy.clone(),
+            dpi: effective_smart_dns_dpi(&req.dpi_strategy),
             tunnel: None,
+            selected_dns_id: req.preferred_dns_id.clone(),
         }),
         ProfileKind::Http {
             host,
@@ -1096,6 +1717,7 @@ fn resolve_profile_candidate(
                 upstream: CandidateUpstream::Ready(upstream),
                 dpi: DpiStrategy::Off,
                 tunnel: None,
+                selected_dns_id: None,
             })
         }
         ProfileKind::Socks {
@@ -1160,6 +1782,7 @@ fn resolve_profile_candidate(
                 upstream: CandidateUpstream::Ready(upstream),
                 dpi: DpiStrategy::Off,
                 tunnel: None,
+                selected_dns_id: None,
             })
         }
         ProfileKind::Xray {
@@ -1185,6 +1808,7 @@ fn resolve_profile_candidate(
                 },
                 dpi: DpiStrategy::Off,
                 tunnel: None,
+                selected_dns_id: None,
             })
         }
         ProfileKind::AmneziaWg {
@@ -1209,6 +1833,7 @@ fn resolve_profile_candidate(
                 },
                 dpi: DpiStrategy::Off,
                 tunnel: None,
+                selected_dns_id: None,
             })
         }
         ProfileKind::PublicPool => Err(NetError::InvalidTarget(

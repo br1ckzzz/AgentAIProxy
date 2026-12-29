@@ -39,6 +39,7 @@ pub struct XraySupervisor {
     job: Option<KillOnDropJob>,
     drain_threads: Vec<JoinHandle<()>>,
     temp_config_path: Option<PathBuf>,
+    companion: Option<Box<XraySupervisor>>,
 }
 
 impl XraySupervisor {
@@ -50,60 +51,98 @@ impl XraySupervisor {
         allow_unpinned: bool,
         logger: Option<Arc<LogRingBuffer>>,
     ) -> Result<Self> {
-        verify_sidecar_binary(xray_bin, SidecarKind::Xray, allow_unpinned, logger.as_ref())?;
+        Self::start_raw_json_with_companion(
+            xray_bin,
+            |port| build_xray_json(outbound, port),
+            None,
+            allow_unpinned,
+            logger,
+        )
+    }
 
-        let port = allocate_loopback_port()?;
-        let cfg = build_xray_json(outbound, port)?;
-        let cfg_bytes = serde_json::to_vec(&cfg)?;
+    /// Starts `xray run -c stdin:` from a raw JSON config builder and optionally attaches a
+    /// `companion` supervisor (such as Hop 1 `awg-wireproxy` for 2-hop `WARP-in-WARP`) so both
+    /// processes live and stop atomically under a single `XraySupervisor`.
+    pub fn start_raw_json_with_companion<F>(
+        xray_bin: &Path,
+        build_json: F,
+        mut companion: Option<XraySupervisor>,
+        allow_unpinned: bool,
+        logger: Option<Arc<LogRingBuffer>>,
+    ) -> Result<Self>
+    where
+        F: FnOnce(u16) -> Result<serde_json::Value>,
+    {
+        let start_res = (|| -> Result<Self> {
+            verify_sidecar_binary(xray_bin, SidecarKind::Xray, allow_unpinned, logger.as_ref())?;
 
-        let job = KillOnDropJob::new()?;
+            let port = allocate_loopback_port()?;
+            let cfg = build_json(port)?;
+            let cfg_bytes = serde_json::to_vec(&cfg)?;
 
-        let mut cmd = Command::new(xray_bin);
-        cmd.args(["run", "-c", "stdin:"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+            let job = KillOnDropJob::new()?;
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| NetError::Xray(format!("failed to spawn xray binary: {e}")))?;
+            let mut cmd = Command::new(xray_bin);
+            cmd.args(["run", "-c", "stdin:"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
 
-        if let Err(err) = job.assign_pid(child.id()) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err.into());
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| NetError::Xray(format!("failed to spawn xray binary: {e}")))?;
+
+            if let Err(err) = job.assign_pid(child.id()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.into());
+            }
+
+            if let Some(mut stdin) = child.stdin.take()
+                && let Err(err) = stdin.write_all(&cfg_bytes).and_then(|()| stdin.flush())
+                && err.kind() != ErrorKind::BrokenPipe
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(NetError::Xray(format!(
+                    "failed to write Xray config to stdin: {err}"
+                )));
+            }
+            // `stdin` is dropped above so Xray sees EOF and starts without touching disk.
+
+            let mut drain_threads = spawn_drainers(&mut child, logger.clone());
+            wait_for_loopback_ready(
+                &mut child,
+                port,
+                "Xray",
+                &mut drain_threads,
+                logger.as_ref(),
+            )?;
+
+            Ok(Self {
+                port,
+                child: Mutex::new(Some(child)),
+                job: Some(job),
+                drain_threads,
+                temp_config_path: None,
+                companion: None,
+            })
+        })();
+
+        match start_res {
+            Ok(mut sup) => {
+                sup.companion = companion.take().map(Box::new);
+                Ok(sup)
+            }
+            Err(err) => {
+                if let Some(mut c) = companion {
+                    c.stop();
+                }
+                Err(err)
+            }
         }
-
-        if let Some(mut stdin) = child.stdin.take()
-            && let Err(err) = stdin.write_all(&cfg_bytes).and_then(|()| stdin.flush())
-            && err.kind() != ErrorKind::BrokenPipe
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(NetError::Xray(format!(
-                "failed to write Xray config to stdin: {err}"
-            )));
-        }
-        // `stdin` is dropped above so Xray sees EOF and starts without touching disk.
-
-        let mut drain_threads = spawn_drainers(&mut child, logger.clone());
-        wait_for_loopback_ready(
-            &mut child,
-            port,
-            "Xray",
-            &mut drain_threads,
-            logger.as_ref(),
-        )?;
-
-        Ok(Self {
-            port,
-            child: Mutex::new(Some(child)),
-            job: Some(job),
-            drain_threads,
-            temp_config_path: None,
-        })
     }
 
     /// Verifies `wireproxy_bin` (unless `allow_unpinned`), writes an ephemeral INI file with
@@ -205,6 +244,7 @@ impl XraySupervisor {
             job: Some(job),
             drain_threads,
             temp_config_path: Some(conf_path),
+            companion: None,
         })
     }
 
@@ -213,18 +253,27 @@ impl XraySupervisor {
         self.port
     }
 
-    /// Returns `true` if the supervised Xray child process is still running.
-    pub fn is_alive(&self) -> bool {
-        let Ok(mut guard) = self.child.lock() else {
-            return false;
-        };
-        let Some(child) = guard.as_mut() else {
-            return false;
-        };
-        matches!(child.try_wait(), Ok(None))
+    /// Returns `true` if this supervisor owns a companion Hop-1 process (e.g. 2-hop WARP-in-WARP).
+    pub fn has_companion(&self) -> bool {
+        self.companion.is_some()
     }
 
-    /// Terminates the supervised sidecar process, wipes any temp config, closes its Job Object, and joins log drainers.
+    /// Returns `true` if the supervised sidecar (and any attached companion) is still running.
+    pub fn is_alive(&self) -> bool {
+        let self_alive = self
+            .child
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.as_mut().map(|c| matches!(c.try_wait(), Ok(None))))
+            .unwrap_or(false);
+        if !self_alive {
+            return false;
+        }
+        self.companion.as_deref().is_none_or(Self::is_alive)
+    }
+
+    /// Terminates the supervised sidecar process (and any companion), wipes any temp config,
+    /// closes its Job Object, and joins log drainers.
     pub fn stop(&mut self) {
         if let Ok(mut guard) = self.child.lock()
             && let Some(mut child) = guard.take()
@@ -236,6 +285,9 @@ impl XraySupervisor {
         join_drainers(&mut self.drain_threads);
         if let Some(conf_path) = self.temp_config_path.take() {
             wipe_and_remove_file(&conf_path);
+        }
+        if let Some(mut comp) = self.companion.take() {
+            comp.stop();
         }
     }
 }
