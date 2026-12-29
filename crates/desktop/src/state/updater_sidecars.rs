@@ -27,6 +27,160 @@ use super::helpers::*;
 use super::types::*;
 use super::*;
 
+const STARTUP_CLEANUP_DELAY: Duration = Duration::from_secs(10);
+const UPDATE_ARTIFACT_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+const UPDATE_LOG_MAX_BYTES: u64 = 512 * 1024;
+const UPDATE_LOG_KEEP_BYTES: usize = 256 * 1024;
+
+/// Summary of stale update/sidecar artifacts cleaned up on background startup sweep.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartupCleanupReport {
+    pub removed_files: usize,
+    pub removed_dirs: usize,
+    pub trimmed_log: bool,
+}
+
+fn is_orphaned_swap_artifact(name: &str) -> bool {
+    name.starts_with('.') && (name.contains(".prev.") || name.contains(".new."))
+}
+
+fn is_orphaned_part_artifact(name: &str) -> bool {
+    name.starts_with('.') && name.contains(".part.")
+}
+
+fn is_older_than(meta: &std::fs::Metadata, now: SystemTime, max_age: Duration) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|mtime| now.duration_since(mtime).ok())
+        .is_some_and(|age| age >= max_age)
+}
+
+fn trim_log_file_if_oversized(log_path: &Path, max_bytes: u64, keep_bytes: usize) -> bool {
+    let Ok(meta) = std::fs::metadata(log_path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() <= max_bytes {
+        return false;
+    }
+    let Ok(raw) = std::fs::read(log_path) else {
+        return false;
+    };
+    if raw.len() <= keep_bytes {
+        return false;
+    }
+    let mut start = raw.len().saturating_sub(keep_bytes);
+    // Advance to the next newline so we keep clean whole lines and valid UTF-8 boundaries.
+    if let Some(rel_nl) = raw[start..].iter().position(|&b| b == b'\n') {
+        start = (start + rel_nl + 1).min(raw.len());
+    } else {
+        while start < raw.len() && (raw[start] & 0b1100_0000) == 0b1000_0000 {
+            start += 1;
+        }
+    }
+    write_atomic_bytes(log_path, &raw[start..]).is_ok()
+}
+
+/// Cleans orphaned update swap files, stale update downloads/staging directories,
+/// orphaned sidecar `.part.` files, and trims oversized `update-apply.log` safely.
+pub fn cleanup_startup_artifacts(
+    install_dir: Option<&Path>,
+    data_dir: &Path,
+    logs_dir: &Path,
+    now: SystemTime,
+) -> StartupCleanupReport {
+    let mut report = StartupCleanupReport::default();
+    let current_pid_token = format!(".part.{}.", std::process::id());
+
+    // 1. Delete orphaned `.*.prev.*` and `.*.new.*` files in `install_dir` and `install_dir/bin`.
+    if let Some(inst) = install_dir {
+        for dir in [inst.to_path_buf(), inst.join("bin")] {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_file() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if is_orphaned_swap_artifact(name_str) && std::fs::remove_file(&path).is_ok() {
+                    report.removed_files += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Delete old `AgentAIProxy-v*` archives, `.*.part.*`, and `staging-*` dirs > 1h in `data_dir/updates/`.
+    let updates_dir = data_dir.join("updates");
+    if let Ok(entries) = std::fs::read_dir(&updates_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !is_older_than(&meta, now, UPDATE_ARTIFACT_MAX_AGE) {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if meta.is_dir() && name_str.starts_with("staging-") {
+                if std::fs::remove_dir_all(&path).is_ok() {
+                    report.removed_dirs += 1;
+                }
+            } else if meta.is_file()
+                && (name_str.starts_with("AgentAIProxy-v") || is_orphaned_part_artifact(name_str))
+                && std::fs::remove_file(&path).is_ok()
+            {
+                report.removed_files += 1;
+            }
+        }
+    }
+
+    // 3. Delete orphaned `.*.part.*` files in `data_dir/bin/` (skipping active current-PID downloads < 1h).
+    let bin_dir = data_dir.join("bin");
+    if let Ok(entries) = std::fs::read_dir(&bin_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !is_orphaned_part_artifact(name_str) {
+                continue;
+            }
+            if name_str.contains(&current_pid_token)
+                && !is_older_than(&meta, now, UPDATE_ARTIFACT_MAX_AGE)
+            {
+                continue;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                report.removed_files += 1;
+            }
+        }
+    }
+
+    // 4. Trim `logs/update-apply.log` if > 512 KB (keep last ~256 KB).
+    let apply_log = logs_dir.join("update-apply.log");
+    report.trimmed_log =
+        trim_log_file_if_oversized(&apply_log, UPDATE_LOG_MAX_BYTES, UPDATE_LOG_KEEP_BYTES);
+
+    report
+}
+
 /// Pure helper determining whether a background update check is due given the last successful
 /// check timestamp (in Unix seconds) and the minimum cooldown interval.
 pub fn should_run_background_update_check(
@@ -239,6 +393,50 @@ impl AppCoordinator {
             self.refresh_tray_now();
         }
         Some(status)
+    }
+
+    pub(super) fn spawn_startup_artifact_cleanup(
+        self: &Arc<Self>,
+        mut stop_rx: watch::Receiver<bool>,
+    ) {
+        let coord = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(STARTUP_CLEANUP_DELAY) => {}
+            }
+            if *stop_rx.borrow() {
+                return;
+            }
+
+            let install_dir = coord.resolve_install_dir().ok();
+            let data_dir = coord.paths.data_dir.clone();
+            let logs_dir = coord.paths.logs_dir();
+            if let Ok(report) = tokio::task::spawn_blocking(move || {
+                cleanup_startup_artifacts(
+                    install_dir.as_deref(),
+                    &data_dir,
+                    &logs_dir,
+                    SystemTime::now(),
+                )
+            })
+            .await
+                && (report.removed_files > 0 || report.removed_dirs > 0 || report.trimmed_log)
+            {
+                coord.logger.push(
+                    LogLevel::Info,
+                    "Updater",
+                    format!(
+                        "Фоновая очистка артефактов: удалено файлов={}, папок={}, обрезка update-apply.log={}",
+                        report.removed_files, report.removed_dirs, report.trimmed_log
+                    ),
+                );
+            }
+        });
     }
 
     pub(super) fn spawn_periodic_update_checker(
@@ -1183,5 +1381,129 @@ mod tests {
             std::fs::read(&ok_tmp).unwrap(),
             b"agent-ai-proxy-valid-sidecar-payload"
         );
+    }
+
+    #[test]
+    fn startup_artifact_cleanup_removes_orphans_and_preserves_active_and_fresh_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let install_dir = dir.path().join("install");
+        let install_bin = install_dir.join("bin");
+        let data_dir = dir.path().join("data");
+        let updates_dir = data_dir.join("updates");
+        let data_bin = data_dir.join("bin");
+        let logs_dir = dir.path().join("logs");
+
+        for d in [&install_bin, &updates_dir, &data_bin, &logs_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        // Active binaries (MUST NEVER be deleted).
+        let active_exe = install_dir.join("AgentAIProxy.exe");
+        let active_inst_xray = install_bin.join("xray.exe");
+        let active_data_xray = data_bin.join("xray.exe");
+        std::fs::write(&active_exe, b"active-gui").unwrap();
+        std::fs::write(&active_inst_xray, b"active-xray-inst").unwrap();
+        std::fs::write(&active_data_xray, b"active-xray-data").unwrap();
+
+        // Orphaned swap artifacts in install_dir and install_dir/bin (MUST be deleted).
+        let orphan_prev = install_dir.join(".AgentAIProxy.exe.prev.12345");
+        let orphan_new = install_bin.join(".xray.exe.new.67890");
+        std::fs::write(&orphan_prev, b"old-gui").unwrap();
+        std::fs::write(&orphan_new, b"half-xray").unwrap();
+
+        // Orphaned part file in data_dir/bin from another PID (MUST be deleted).
+        let orphan_bin_part = data_bin.join(".xray.zip.part.99999999.0");
+        std::fs::write(&orphan_bin_part, b"partial").unwrap();
+
+        // Active download part file for current PID (fresh -> MUST be kept).
+        let active_bin_part = data_bin.join(format!(".xray.zip.part.{}.1", std::process::id()));
+        std::fs::write(&active_bin_part, b"downloading").unwrap();
+
+        let now = SystemTime::now();
+        let two_hours_ago = now - Duration::from_secs(2 * 60 * 60);
+
+        // Old (>1h) update artifacts in data_dir/updates/ (MUST be deleted).
+        let old_zip = updates_dir.join("AgentAIProxy-v0.6.3-windows-x64.zip");
+        let old_part = updates_dir.join(".AgentAIProxy-v0.6.3.part.111");
+        let old_staging = updates_dir.join("staging-1000");
+        std::fs::create_dir_all(&old_staging).unwrap();
+        std::fs::write(old_staging.join("AgentAIProxy.exe"), b"staged").unwrap();
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&old_zip)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&old_part)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+        // Set mtime on staging directory itself by creating a handle? On Windows directory
+        // set_modified works via testing with `now_future` in a separate check too; let's test
+        // fresh files now and aged staging dir via `now + 2h` below.
+
+        // Fresh (<1h) update artifacts in data_dir/updates/ (MUST be preserved).
+        let fresh_zip = updates_dir.join("AgentAIProxy-v0.6.5-windows-x64.zip");
+        let fresh_part = updates_dir.join(".AgentAIProxy-v0.6.5.part.222");
+        let fresh_staging = updates_dir.join("staging-9999");
+        std::fs::create_dir_all(&fresh_staging).unwrap();
+        std::fs::write(fresh_staging.join("AgentAIProxy.exe"), b"fresh-staged").unwrap();
+        std::fs::write(&fresh_zip, b"fresh-zip").unwrap();
+        std::fs::write(&fresh_part, b"fresh-part").unwrap();
+
+        // Oversized update-apply.log (> 512 KB) with distinct marker at the tail.
+        let apply_log = logs_dir.join("update-apply.log");
+        let mut big_log = String::with_capacity(600 * 1024);
+        for i in 0..10_000 {
+            big_log.push_str(&format!(
+                "[2026-12-29] line-{i:05} applying update payload chunk\n"
+            ));
+        }
+        big_log.push_str("TAIL_MARKER_LATEST_ENTRY\n");
+        assert!(big_log.len() as u64 > UPDATE_LOG_MAX_BYTES);
+        std::fs::write(&apply_log, &big_log).unwrap();
+
+        let report = cleanup_startup_artifacts(Some(&install_dir), &data_dir, &logs_dir, now);
+
+        // Orphans & old files removed.
+        assert!(!orphan_prev.exists());
+        assert!(!orphan_new.exists());
+        assert!(!orphan_bin_part.exists());
+        assert!(!old_zip.exists());
+        assert!(!old_part.exists());
+        assert!(report.removed_files >= 5);
+        assert!(report.trimmed_log);
+
+        // Active binaries & fresh (<1h) files preserved.
+        assert!(active_exe.is_file());
+        assert!(active_inst_xray.is_file());
+        assert!(active_data_xray.is_file());
+        assert!(active_bin_part.is_file());
+        assert!(fresh_zip.is_file());
+        assert!(fresh_part.is_file());
+        assert!(fresh_staging.is_dir());
+
+        // Log trimmed to <= 256 KB while keeping latest tail marker.
+        let trimmed = std::fs::read_to_string(&apply_log).unwrap();
+        assert!(trimmed.len() <= UPDATE_LOG_KEEP_BYTES);
+        assert!(trimmed.contains("TAIL_MARKER_LATEST_ENTRY"));
+
+        // Second sweep 2 hours later cleans the now-aged `staging-*` dirs and archives safely.
+        let future = now + Duration::from_secs(2 * 60 * 60);
+        let report2 = cleanup_startup_artifacts(Some(&install_dir), &data_dir, &logs_dir, future);
+        assert!(!old_staging.exists());
+        assert!(!fresh_staging.exists());
+        assert!(!fresh_zip.exists());
+        assert!(!fresh_part.exists());
+        assert!(!active_bin_part.exists());
+        assert_eq!(report2.removed_dirs, 2);
+        // Active binaries STILL intact.
+        assert!(active_exe.is_file());
+        assert!(active_inst_xray.is_file());
+        assert!(active_data_xray.is_file());
     }
 }

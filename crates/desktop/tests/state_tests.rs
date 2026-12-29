@@ -1838,3 +1838,80 @@ async fn background_update_check_respects_cooldown_and_test_isolation() {
     .await
     .expect("test timed out");
 }
+
+#[tokio::test]
+async fn service_route_statuses_and_probe_track_overrides_and_stability() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        let state = coord.get_app_state().await;
+        assert_eq!(state.service_route_statuses.len(), 4);
+        assert!(state.service_route_statuses.iter().all(|s| {
+            s.state == agent_ai_proxy_desktop::ServiceRouteHealthState::FollowingMain
+        }));
+
+        // Override OpenAi to SmartDNS and probe it.
+        coord
+            .set_service_route_override(
+                agent_ai_proxy_core::AiServiceGroup::OpenAi,
+                Some("smart-dns-only".to_string()),
+            )
+            .await
+            .unwrap();
+
+        let probed = coord
+            .probe_service_route(agent_ai_proxy_core::AiServiceGroup::OpenAi)
+            .await
+            .unwrap();
+        assert_eq!(
+            probed.state,
+            agent_ai_proxy_desktop::ServiceRouteHealthState::SmartDns
+        );
+        assert_eq!(probed.profile_id.as_deref(), Some("smart-dns-only"));
+        assert!(probed.last_checked_ms.is_some());
+
+        // Stability sample was recorded and persisted.
+        let state2 = coord.get_app_state().await;
+        let stab = state2
+            .node_stability
+            .iter()
+            .find(|e| e.profile_id == "smart-dns-only")
+            .expect("smart-dns-only stability recorded");
+        assert_eq!(stab.samples_1h, 1);
+        assert_eq!(stab.uptime_1h_pct, Some(100));
+        assert_eq!(stab.samples_24h, 1);
+        assert_eq!(stab.uptime_24h_pct, Some(100));
+
+        // Pausing the bridge marks overridden service routes as Paused.
+        coord.set_bridge_connected(false).await.unwrap();
+        let paused_probe = coord
+            .probe_service_route(agent_ai_proxy_core::AiServiceGroup::OpenAi)
+            .await
+            .unwrap();
+        assert_eq!(
+            paused_probe.state,
+            agent_ai_proxy_desktop::ServiceRouteHealthState::Paused
+        );
+
+        coord.shutdown().await;
+
+        // Restart coordinator on same dir: node_stability survives reload.
+        let coord2 = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+        let state3 = coord2.get_app_state().await;
+        let persisted_stab = state3
+            .node_stability
+            .iter()
+            .find(|e| e.profile_id == "smart-dns-only")
+            .expect("persisted stability loaded on restart");
+        assert_eq!(persisted_stab.samples_24h, 1);
+        assert_eq!(persisted_stab.uptime_24h_pct, Some(100));
+        coord2.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}

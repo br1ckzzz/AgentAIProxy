@@ -23,8 +23,8 @@ use crate::state::{
     ActionRouteResult, AntigravitySwitchResult, AppCoordinator, AppStateSnapshot,
     AutostartSettingsView, CustomAppInput, DpiProbeReportView, ExternalProxyScanResult,
     ImportBundleReport, ManualDnsApplyResult, ModelResponseCheckResult, NrptHealthStatus,
-    ProfilePingResult, ProxyProfileView, RouteStateSnapshot, SaveProfileInput, SidecarStatus,
-    SubscriptionRefreshResult, SubscriptionView,
+    ProfilePingResult, ProxyProfileView, RouteStateSnapshot, SaveProfileInput,
+    ServiceRouteStatusEntry, SidecarStatus, SubscriptionRefreshResult, SubscriptionView,
 };
 
 type CmdResult<T> = std::result::Result<T, String>;
@@ -528,6 +528,14 @@ pub async fn set_service_route_override(
         .set_service_route_override(group, profile_id)
         .await
         .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn probe_service_route(
+    state: State<'_, Arc<AppCoordinator>>,
+    group: AiServiceGroup,
+) -> CmdResult<ServiceRouteStatusEntry> {
+    state.probe_service_route(group).await.map_err(map_err)
 }
 
 #[tauri::command]

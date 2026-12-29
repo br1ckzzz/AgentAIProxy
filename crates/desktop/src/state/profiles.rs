@@ -570,6 +570,7 @@ impl AppCoordinator {
                 cfg.active_profile_id = Some("direct".to_string());
                 cfg.route_pinned = false;
             }
+            cfg.service_route_overrides.retain(|_, pid| pid != target);
             (
                 removed,
                 cfg.clone(),
@@ -580,7 +581,16 @@ impl AppCoordinator {
         if let Some(secret_ref) = profile_secret_ref(&removed_profile.kind) {
             let _ = self.secrets.delete(secret_ref);
         }
+        {
+            let mut tracker = self.stability.lock().unwrap_or_else(|p| p.into_inner());
+            if tracker.remove_profile(target) {
+                let _ = tracker.save_atomic();
+            }
+        }
         self.persist_config(&updated_cfg)?;
+        let _ = self
+            .apply_service_route_overrides_locked(&updated_cfg)
+            .await;
 
         if was_active {
             self.stop_xray_sidecar().await;

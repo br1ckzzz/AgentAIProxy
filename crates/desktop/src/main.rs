@@ -218,6 +218,7 @@ fn main() -> ExitCode {
             commands::set_kill_switch,
             commands::set_route_pinned,
             commands::set_service_route_override,
+            commands::probe_service_route,
             commands::save_bridge_ports,
             commands::list_subscriptions,
             commands::add_subscription,

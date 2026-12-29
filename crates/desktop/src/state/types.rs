@@ -205,6 +205,43 @@ pub fn current_platform() -> String {
     }
 }
 
+/// Health state of an AI provider group's route (either following main or an independent override).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceRouteHealthState {
+    FollowingMain,
+    Starting,
+    Healthy,
+    Degraded,
+    Failed,
+    Paused,
+    SmartDns,
+}
+
+/// Live per-provider service route status exposed in `AppStateSnapshot` and `probe_service_route`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceRouteStatusEntry {
+    pub group: AiServiceGroup,
+    pub profile_id: Option<String>,
+    pub profile_name: String,
+    pub state: ServiceRouteHealthState,
+    pub exit_country: Option<String>,
+    pub exit_ip: Option<String>,
+    pub latency_ms: Option<u32>,
+    pub detail: Option<String>,
+    pub last_checked_ms: Option<u64>,
+}
+
+/// Rolling 1-hour and 24-hour probe stability metrics for a proxy profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeStabilityEntry {
+    pub profile_id: String,
+    pub uptime_1h_pct: Option<u8>,
+    pub samples_1h: u32,
+    pub uptime_24h_pct: Option<u8>,
+    pub samples_24h: u32,
+}
+
 /// Aggregate application state returned by `get_app_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppStateSnapshot {
@@ -239,6 +276,10 @@ pub struct AppStateSnapshot {
     pub autostart_minimized: bool,
     #[serde(default)]
     pub service_route_overrides: BTreeMap<AiServiceGroup, String>,
+    #[serde(default)]
+    pub service_route_statuses: Vec<ServiceRouteStatusEntry>,
+    #[serde(default)]
+    pub node_stability: Vec<NodeStabilityEntry>,
 }
 
 /// Result of switching the active Antigravity account in Classic and/or IDE.

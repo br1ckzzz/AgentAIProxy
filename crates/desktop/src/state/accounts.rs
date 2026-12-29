@@ -17,6 +17,96 @@ use super::helpers::*;
 use super::types::*;
 use super::*;
 
+fn find_account_by_email<'a>(
+    accounts: &'a [AntigravityAccount],
+    email: &str,
+) -> Option<&'a AntigravityAccount> {
+    let needle = email.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    accounts
+        .iter()
+        .find(|a| a.email.trim().eq_ignore_ascii_case(needle))
+}
+
+/// Normalizes a stored `active_antigravity_account_id` against the current accounts list,
+/// resolving exact IDs, case/whitespace variants, or raw-email legacy values into the
+/// canonical `AntigravityAccount::id`.
+pub(super) fn resolve_valid_active_account_id(
+    accounts: &[AntigravityAccount],
+    active_id: Option<&str>,
+) -> Option<String> {
+    let raw = active_id.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Some(exact) = accounts.iter().find(|a| a.id == raw) {
+        return Some(exact.id.clone());
+    }
+    if let Some(ci) = accounts
+        .iter()
+        .find(|a| a.id.trim().eq_ignore_ascii_case(raw))
+    {
+        return Some(ci.id.clone());
+    }
+    find_account_by_email(accounts, raw).map(|a| a.id.clone())
+}
+
+/// Reconciles `active_antigravity_account_id` against live Antigravity client credentials
+/// without letting a stale `app_storage.json` (`agy.onboarding.lastLoginUsername`) overwrite
+/// a freshly switched Classic or IDE account.
+///
+/// Priority:
+/// 1. Live Classic credential (`gemini:antigravity-unified` / `gemini:antigravity`)
+/// 2. Live IDE SQLite active login (`state.vscdb`)
+/// 3. Fallback `app_storage.json` onboarding username (only when no active account is set yet,
+///    or neither Classic nor IDE matches and `current_active_id` is invalid)
+pub(super) fn reconcile_active_antigravity_account_id(
+    accounts: &[AntigravityAccount],
+    current_active_id: Option<&str>,
+    live_classic_email: Option<&str>,
+    live_ide_email: Option<&str>,
+    live_onboarding_email: Option<&str>,
+) -> Option<String> {
+    let current_resolved = resolve_valid_active_account_id(accounts, current_active_id);
+    let current_acc = current_resolved
+        .as_deref()
+        .and_then(|id| accounts.iter().find(|a| a.id == id));
+
+    let classic = live_classic_email.map(str::trim).filter(|s| !s.is_empty());
+    let ide = live_ide_email.map(str::trim).filter(|s| !s.is_empty());
+    let onboarding = live_onboarding_email
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(cur) = current_acc {
+        let cur_email = cur.email.trim();
+        let has_live_client = classic.is_some() || ide.is_some();
+        if !has_live_client {
+            // Never let stale `app_storage.json` overwrite an already-valid selected account.
+            return Some(cur.id.clone());
+        }
+        let matches_classic = classic.is_some_and(|e| cur_email.eq_ignore_ascii_case(e));
+        let matches_ide = ide.is_some_and(|e| cur_email.eq_ignore_ascii_case(e));
+        if matches_classic || matches_ide {
+            return Some(cur.id.clone());
+        }
+        // User switched externally inside Antigravity (neither live client matches stored ID).
+        for candidate in [classic, ide, onboarding].into_iter().flatten() {
+            if let Some(matched) = find_account_by_email(accounts, candidate) {
+                return Some(matched.id.clone());
+            }
+        }
+        return Some(cur.id.clone());
+    }
+
+    // No valid active account stored yet — pick first live client match in priority order.
+    for candidate in [classic, ide, onboarding].into_iter().flatten() {
+        if let Some(matched) = find_account_by_email(accounts, candidate) {
+            return Some(matched.id.clone());
+        }
+    }
+    None
+}
+
 impl AppCoordinator {
     pub(super) fn account_secret_key(account_id: &str) -> String {
         format!("antigravity:account:{account_id}")
@@ -162,13 +252,24 @@ impl AppCoordinator {
         if self.is_test {
             return;
         }
-        let Ok((live_pairs, live_email)) = tokio::task::spawn_blocking(|| {
-            (
-                discover_all_local_accounts(),
-                read_live_antigravity_login_email(),
-            )
-        })
-        .await
+        let Ok((live_pairs, live_classic_email, live_ide_email, live_onboarding_email)) =
+            tokio::task::spawn_blocking(|| {
+                let classic_email = read_classic_credential()
+                    .ok()
+                    .flatten()
+                    .and_then(|c| c.resolved_email());
+                let ide_email = default_ide_state_db_paths()
+                    .into_iter()
+                    .find_map(|p| read_ide_account_from_db(&p).ok().flatten().map(|a| a.email));
+                let onboarding_email = read_live_antigravity_login_email();
+                (
+                    discover_all_local_accounts(),
+                    classic_email,
+                    ide_email,
+                    onboarding_email,
+                )
+            })
+            .await
         else {
             return;
         };
@@ -177,7 +278,7 @@ impl AppCoordinator {
         for live in live_pairs {
             let Some(existing) = stored
                 .iter()
-                .find(|a| a.email.eq_ignore_ascii_case(&live.email))
+                .find(|a| a.email.trim().eq_ignore_ascii_case(live.email.trim()))
             else {
                 continue;
             };
@@ -285,27 +386,25 @@ impl AppCoordinator {
             }
         }
 
-        if let Some(email) = live_email {
-            let changed_cfg = {
-                let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
-                let matched_id = cfg
-                    .antigravity_accounts
-                    .iter()
-                    .find(|a| a.email.eq_ignore_ascii_case(&email))
-                    .map(|a| a.id.clone());
-                if let Some(id) = matched_id
-                    && cfg.active_antigravity_account_id.as_deref() != Some(id.as_str())
-                {
-                    cfg.active_antigravity_account_id = Some(id);
-                    Some(cfg.clone())
-                } else {
-                    None
-                }
-            };
-            if let Some(updated_cfg) = changed_cfg {
-                let _ = self.persist_config(&updated_cfg);
-                self.emit_route_state();
+        let changed_cfg = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            let next_active = reconcile_active_antigravity_account_id(
+                &cfg.antigravity_accounts,
+                cfg.active_antigravity_account_id.as_deref(),
+                live_classic_email.as_deref(),
+                live_ide_email.as_deref(),
+                live_onboarding_email.as_deref(),
+            );
+            if cfg.active_antigravity_account_id != next_active {
+                cfg.active_antigravity_account_id = next_active;
+                Some(cfg.clone())
+            } else {
+                None
             }
+        };
+        if let Some(updated_cfg) = changed_cfg {
+            let _ = self.persist_config(&updated_cfg);
+            self.emit_route_state();
         }
     }
 
@@ -478,6 +577,7 @@ impl AppCoordinator {
         for item in discovered {
             let _ = self.upsert_captured_account(item, false)?;
         }
+        self.sync_live_antigravity_tokens().await;
 
         self.logger.push(
             LogLevel::Info,
@@ -522,6 +622,7 @@ impl AppCoordinator {
         for item in imported {
             let _ = self.upsert_captured_account(item, false)?;
         }
+        self.sync_live_antigravity_tokens().await;
 
         self.logger.push(
             LogLevel::Info,
@@ -847,5 +948,118 @@ impl AppCoordinator {
                     .to_string(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_account(id: &str, email: &str) -> AntigravityAccount {
+        AntigravityAccount {
+            id: id.to_string(),
+            email: email.to_string(),
+            name: None,
+            project_id: None,
+            expiry_iso: None,
+            source: "classic".to_string(),
+            last_used_ms: 0,
+            quota: None,
+        }
+    }
+
+    #[test]
+    fn active_account_is_not_clobbered_by_stale_onboarding_email_after_classic_switch() {
+        let accounts = vec![
+            sample_account("ag-alice-1", "alice@example.com"),
+            sample_account("ag-bob-2", "bob@example.com"),
+        ];
+
+        // User switched Classic to Bob; Credential Manager now reports Bob, while IDE & app_storage.json still say Alice.
+        let active = reconcile_active_antigravity_account_id(
+            &accounts,
+            Some("ag-bob-2"),
+            Some("BOB@Example.COM "),
+            Some("alice@example.com"),
+            Some("alice@example.com"),
+        );
+        assert_eq!(active.as_deref(), Some("ag-bob-2"));
+    }
+
+    #[test]
+    fn active_account_is_not_clobbered_when_no_live_clients_are_readable() {
+        let accounts = vec![
+            sample_account("ag-alice-1", "alice@example.com"),
+            sample_account("ag-bob-2", "bob@example.com"),
+        ];
+
+        // Classic & IDE unavailable, stale onboarding email says Alice -> keep Bob.
+        let active = reconcile_active_antigravity_account_id(
+            &accounts,
+            Some("ag-bob-2"),
+            None,
+            None,
+            Some("alice@example.com"),
+        );
+        assert_eq!(active.as_deref(), Some("ag-bob-2"));
+    }
+
+    #[test]
+    fn external_account_switch_updates_active_id_and_handles_case_whitespace() {
+        let accounts = vec![
+            sample_account("ag-alice-1", "alice@example.com"),
+            sample_account("ag-bob-2", "bob@example.com"),
+            sample_account("ag-carol-3", "carol@example.com"),
+        ];
+
+        // Stored was Alice, user signed in externally as Carol in Classic.
+        let active = reconcile_active_antigravity_account_id(
+            &accounts,
+            Some("ag-alice-1"),
+            Some("  Carol@Example.com "),
+            None,
+            Some("alice@example.com"),
+        );
+        assert_eq!(active.as_deref(), Some("ag-carol-3"));
+    }
+
+    #[test]
+    fn fresh_scan_and_stale_id_resolve_from_live_credentials_in_priority_order() {
+        let accounts = vec![
+            sample_account("ag-alice-1", "alice@example.com"),
+            sample_account("ag-bob-2", "bob@example.com"),
+        ];
+
+        // Fresh scan (`None`) picks Classic over IDE and onboarding.
+        assert_eq!(
+            reconcile_active_antigravity_account_id(
+                &accounts,
+                None,
+                Some("bob@example.com"),
+                Some("alice@example.com"),
+                Some("alice@example.com"),
+            )
+            .as_deref(),
+            Some("ag-bob-2")
+        );
+
+        // Stale/deleted ID falls back to IDE when Classic is absent.
+        assert_eq!(
+            reconcile_active_antigravity_account_id(
+                &accounts,
+                Some("ag-deleted-99"),
+                None,
+                Some(" ALICE@EXAMPLE.COM "),
+                None,
+            )
+            .as_deref(),
+            Some("ag-alice-1")
+        );
+
+        // Legacy email stored as ID normalizes cleanly to canonical `id`.
+        assert_eq!(
+            resolve_valid_active_account_id(&accounts, Some("  BOB@example.com ")).as_deref(),
+            Some("ag-bob-2")
+        );
     }
 }

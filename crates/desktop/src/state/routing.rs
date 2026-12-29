@@ -44,6 +44,11 @@ impl AppCoordinator {
         if let Some(mut sup) = old_xray {
             let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
         }
+        let cfg = self.snapshot_config();
+        if !cfg.service_route_overrides.is_empty() {
+            let _ = self.apply_service_route_overrides_locked(&cfg).await;
+            self.emit_route_state();
+        }
         Ok(snap)
     }
 
@@ -371,6 +376,7 @@ impl AppCoordinator {
                         details: Vec::new(),
                         failure: Some(failure_msg.clone()),
                     };
+                    self.record_profile_stability(profile_id, false);
                     let route = self.route_state_snapshot();
                     let summary_message = build_action_summary_message(&profile.name, &probe, None);
                     return Ok(ActionRouteResult {
@@ -456,6 +462,7 @@ impl AppCoordinator {
         };
 
         if probe.ok {
+            self.record_profile_stability(profile_id, true);
             if let Some(mut sup) = prev_xray {
                 let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
             }
@@ -519,7 +526,8 @@ impl AppCoordinator {
             });
         }
 
-        // Verification failed: restore prior upstream, DPI, Xray sidecar, active profile, and flags.
+        // Verification failed: record stability failure and restore prior upstream, DPI, Xray sidecar, active profile, and flags.
+        self.record_profile_stability(profile_id, false);
         self.bridge.swap_upstream(prev_upstream);
         self.bridge.swap_dpi(prev_dpi);
         self.replace_xray_sidecar(prev_xray).await;
@@ -1042,10 +1050,9 @@ impl AppCoordinator {
                 c.clone()
             };
             self.persist_config(&updated_cfg)?;
-            let _ = self
-                .apply_service_route_overrides_locked(&updated_cfg)
-                .await;
 
+            // Update `flags.effective_active_profile_id` BEFORE rebuilding service route overrides
+            // (Section A.1) so overrides compare against the newly selected main profile.
             {
                 let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
                 if let Some(sel_id) = &res.selected_profile_id {
@@ -1057,6 +1064,13 @@ impl AppCoordinator {
                 flags.exit_country = res.probe.exit_country.clone();
                 flags.last_latency_ms = Some(res.probe.latency_ms);
             }
+            if let Some(sel_id) = &res.selected_profile_id {
+                self.record_profile_stability(sel_id, true);
+            }
+            let _ = self
+                .apply_service_route_overrides_locked(&updated_cfg)
+                .await;
+
             self.sync_kill_switch_trip_from_state();
             self.emit_route_state();
         } else {
@@ -1066,6 +1080,9 @@ impl AppCoordinator {
                 .take();
             if let Some(mut sup) = stale_xray {
                 let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
+            }
+            if let Some(sel_id) = &res.selected_profile_id {
+                self.record_profile_stability(sel_id, false);
             }
             {
                 let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());

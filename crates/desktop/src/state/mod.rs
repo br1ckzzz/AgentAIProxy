@@ -39,9 +39,11 @@ mod apps;
 mod dns_diag;
 mod helpers;
 mod network_memory;
+mod power_monitor;
 mod profiles;
 mod routing;
 mod service_routes;
+mod stability;
 mod types;
 mod updater_sidecars;
 
@@ -49,8 +51,12 @@ use helpers::*;
 pub use helpers::{
     derive_release_asset_name, is_trusted_release_url, ordered_dns_servers_for_helper,
 };
+pub use power_monitor::{POWER_POLL_INTERVAL, WAKE_JUMP_THRESHOLD, detect_sleep_wake_jump};
+pub use stability::StabilityTracker;
 pub use types::*;
-pub use updater_sidecars::should_run_background_update_check;
+pub use updater_sidecars::{
+    StartupCleanupReport, cleanup_startup_artifacts, should_run_background_update_check,
+};
 
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -135,6 +141,9 @@ pub struct AppCoordinator {
     bridge: Arc<LocalProxyBridge>,
     xray_slot: Arc<Mutex<Option<XraySupervisor>>>,
     secondary_xrays: Arc<Mutex<HashMap<AiServiceGroup, XraySupervisor>>>,
+    secondary_upstreams: RwLock<HashMap<AiServiceGroup, UpstreamTarget>>,
+    service_route_statuses: RwLock<HashMap<AiServiceGroup, ServiceRouteStatusEntry>>,
+    stability: Mutex<StabilityTracker>,
     last_network_fingerprint: Mutex<Option<String>>,
     sidecar_hash_cache: Mutex<HashMap<SidecarKind, SidecarHashCacheEntry>>,
     antigravity_proc_cache: Mutex<Option<(Instant, AntigravityProcessStatus)>>,
@@ -271,6 +280,11 @@ impl AppCoordinator {
         } else {
             network_memory::detect_network_fingerprint()
         };
+        let stability_path = paths.config_dir.join("node-stability.json");
+        let stability = Mutex::new(StabilityTracker::load(
+            stability_path,
+            unix_millis_u64() / 1000,
+        ));
 
         let coord = Self {
             paths,
@@ -284,6 +298,9 @@ impl AppCoordinator {
             bridge: Arc::new(bridge),
             xray_slot: Arc::new(Mutex::new(initial_xray)),
             secondary_xrays: Arc::new(Mutex::new(HashMap::new())),
+            secondary_upstreams: RwLock::new(HashMap::new()),
+            service_route_statuses: RwLock::new(HashMap::new()),
+            stability,
             last_network_fingerprint: Mutex::new(initial_net_fp),
             sidecar_hash_cache: Mutex::new(HashMap::new()),
             antigravity_proc_cache: Mutex::new(None),
@@ -354,6 +371,8 @@ impl AppCoordinator {
         self.spawn_traffic_forwarder(handle, rx.clone());
         if !self.is_test {
             self.spawn_kill_switch_watchdog(rx.clone());
+            self.spawn_power_monitor(rx.clone());
+            self.spawn_startup_artifact_cleanup(rx.clone());
             self.spawn_periodic_update_checker(rx);
         }
     }
@@ -742,13 +761,19 @@ impl AppCoordinator {
                 .map(|p| profile_to_view(p, active_id == Some(p.id.as_str())))
                 .collect();
             let update_ver = self.available_update_version();
+            let active_ag_id = accounts::resolve_valid_active_account_id(
+                &cfg.antigravity_accounts,
+                cfg.active_antigravity_account_id.as_deref(),
+            );
+            let service_statuses = self.service_route_statuses_from_cfg(cfg);
             crate::tray::refresh_tray(
                 &handle,
                 snap,
                 &profiles,
                 &cfg.antigravity_accounts,
-                cfg.active_antigravity_account_id.as_deref(),
+                active_ag_id.as_deref(),
                 update_ver.as_deref(),
+                &service_statuses,
             );
         }
     }
@@ -810,7 +835,35 @@ impl AppCoordinator {
 
     pub fn antigravity_tray_snapshot(&self) -> (Vec<AntigravityAccount>, Option<String>) {
         let cfg = self.snapshot_config();
-        (cfg.antigravity_accounts, cfg.active_antigravity_account_id)
+        let active_id = accounts::resolve_valid_active_account_id(
+            &cfg.antigravity_accounts,
+            cfg.active_antigravity_account_id.as_deref(),
+        );
+        (cfg.antigravity_accounts, active_id)
+    }
+
+    pub(super) fn record_profile_stability(&self, profile_id: &str, ok: bool) {
+        let now_secs = unix_millis_u64() / 1000;
+        let mut tracker = self.stability.lock().unwrap_or_else(|p| p.into_inner());
+        tracker.record(profile_id, ok, now_secs);
+        let _ = tracker.save_atomic();
+    }
+
+    pub fn node_stability_snapshot(&self) -> Vec<NodeStabilityEntry> {
+        let now_secs = unix_millis_u64() / 1000;
+        self.stability
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .snapshot(now_secs)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn node_stability_scores_24h(&self) -> HashMap<String, u8> {
+        let now_secs = unix_millis_u64() / 1000;
+        self.stability
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .scores_24h(now_secs)
     }
 
     // -------------------------------------------------------------------------
@@ -936,6 +989,13 @@ impl AppCoordinator {
             autostart::is_windows_autostart_enabled().unwrap_or(cfg.autostart_enabled)
         };
 
+        let active_ag_id = accounts::resolve_valid_active_account_id(
+            &cfg.antigravity_accounts,
+            cfg.active_antigravity_account_id.as_deref(),
+        );
+        let service_route_statuses = self.service_route_statuses_from_cfg(&cfg);
+        let node_stability = self.node_stability_snapshot();
+
         AppStateSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
             platform: current_platform(),
@@ -954,7 +1014,7 @@ impl AppCoordinator {
             preferred_bridge_port: cfg.preferred_bridge_port,
             preferred_socks_port: cfg.preferred_socks_port,
             antigravity_accounts: cfg.antigravity_accounts,
-            active_antigravity_account_id: cfg.active_antigravity_account_id,
+            active_antigravity_account_id: active_ag_id,
             antigravity_classic_running: !proc_status.classic_pids.is_empty(),
             antigravity_ide_running: !proc_status.ide_pids.is_empty(),
             antigravity_oauth_configured: oauth_configured,
@@ -962,6 +1022,8 @@ impl AppCoordinator {
             autostart_bypass_mode: cfg.autostart_bypass_mode,
             autostart_minimized: cfg.autostart_minimized,
             service_route_overrides: cfg.service_route_overrides,
+            service_route_statuses,
+            node_stability,
         }
     }
 

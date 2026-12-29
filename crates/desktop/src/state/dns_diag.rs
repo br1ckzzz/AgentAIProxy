@@ -491,7 +491,7 @@ impl AppCoordinator {
         let blocked = self.snapshot_config().blocked_countries;
         let port = self.bridge.bound_port();
         let probe = run_service_diagnostics(port, service, &blocked).await;
-        {
+        let active_pid = {
             let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
             if probe.ok {
                 flags.route_verified = true;
@@ -504,6 +504,10 @@ impl AppCoordinator {
                 flags.exit_country = None;
                 flags.last_latency_ms = None;
             }
+            flags.effective_active_profile_id.clone()
+        };
+        if let Some(pid) = active_pid {
+            self.record_profile_stability(&pid, probe.ok);
         }
         self.emit_route_state();
         Ok(probe)

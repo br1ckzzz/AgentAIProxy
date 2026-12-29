@@ -59,6 +59,7 @@ pub type Result<T> = std::result::Result<T, DesktopError>;
 
 pub use state::{
     AppCoordinator, AppStateSnapshot, AutostartSettingsView, CliCommand, CustomAppInput,
-    DpiProbeReportView, DpiStrategyProbeResultView, ProxyProfileView, RouteStateSnapshot,
-    SaveProfileInput, SidecarStatus, parse_cli_args, run_cli_recover,
+    DpiProbeReportView, DpiStrategyProbeResultView, NodeStabilityEntry, ProxyProfileView,
+    RouteStateSnapshot, SaveProfileInput, ServiceRouteHealthState, ServiceRouteStatusEntry,
+    SidecarStatus, parse_cli_args, run_cli_recover,
 };
