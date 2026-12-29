@@ -16,6 +16,7 @@ node_modules/
 # Local notes & scratch
 plan/
 docs/mockups/
+graphify-out/
 
 # Logs & OS artifacts
 *.log

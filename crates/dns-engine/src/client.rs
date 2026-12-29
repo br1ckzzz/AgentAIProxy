@@ -26,12 +26,19 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
+use crate::sanity::is_bogus_answer;
 use crate::{DnsError, Result};
 
 const MAX_DNS_TCP_MSG_BYTES: usize = 65535;
 const MAX_DNS_UDP_MSG_BYTES: usize = 4096;
 const EDNS0_PAD_BLOCK_SIZE: usize = 128;
 const BOOTSTRAP_CACHE_TTL: Duration = Duration::from_secs(300);
+const CLEAN_BOOTSTRAP_DOH_RESOLVERS: &[(&str, &str)] = &[
+    ("1.1.1.1", "cloudflare-dns.com"),
+    ("8.8.8.8", "dns.google"),
+    ("9.9.9.9", "dns.quad9.net"),
+    ("94.140.14.14", "dns.adguard-dns.com"),
+];
 
 #[derive(Debug, Clone)]
 pub struct DnsExchangeResult {
@@ -426,6 +433,24 @@ fn split_host_port(input: &str, default_port: u16) -> Result<(String, u16)> {
     Ok((trimmed.to_string(), default_port))
 }
 
+fn bootstrap_dpi_for_server(server: &DnsServerConfig) -> DpiStrategy {
+    if server.use_dpi_desync {
+        DpiStrategy::AutoCombo
+    } else {
+        DpiStrategy::Off
+    }
+}
+
+fn filter_bootstrap_ips(host: &str, ips: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr> {
+    let mut filtered = Vec::new();
+    for ip in ips {
+        if !is_bogus_answer(host, &[ip]) && !filtered.contains(&ip) {
+            filtered.push(ip);
+        }
+    }
+    filtered
+}
+
 fn resolve_bootstrap_ips<'a>(
     server: &'a DnsServerConfig,
     host: &'a str,
@@ -457,8 +482,8 @@ fn resolve_bootstrap_ips<'a>(
 
         if lower != "localhost" && !lower.ends_with(".local") && !lower.ends_with(".test") {
             let bootstrap_timeout = request_timeout.min(Duration::from_secs(2));
-            let clean_resolvers = [("1.1.1.1", "cloudflare-dns.com"), ("8.8.8.8", "dns.google")];
-            for (ip_str, sni) in clean_resolvers {
+            let bootstrap_dpi = bootstrap_dpi_for_server(server);
+            for &(ip_str, sni) in CLEAN_BOOTSTRAP_DOH_RESOLVERS {
                 if let Ok(ip) = ip_str.parse::<IpAddr>()
                     && let Ok(q) = build_query(host, RecordType::A)
                     && let Ok(Ok((resp, _))) = timeout(
@@ -470,16 +495,18 @@ fn resolve_bootstrap_ips<'a>(
                             "/dns-query",
                             sni,
                             &q,
-                            &DpiStrategy::Off,
+                            &bootstrap_dpi,
                             custom_roots.clone(),
                         ),
                     )
                     .await
                     && let Ok((ips, _)) = parse_a_aaaa_answers(&resp)
-                    && !ips.is_empty()
                 {
-                    resolved = ips;
-                    break;
+                    let valid = filter_bootstrap_ips(host, ips);
+                    if !valid.is_empty() {
+                        resolved = valid;
+                        break;
+                    }
                 }
             }
         }
@@ -492,11 +519,7 @@ fn resolve_bootstrap_ips<'a>(
                     DnsError::UpstreamFailed(format!("bootstrap lookup failed for `{host}`: {e}"))
                 })?
                 .collect();
-            for addr in addrs {
-                if !resolved.contains(&addr.ip()) {
-                    resolved.push(addr.ip());
-                }
-            }
+            resolved = filter_bootstrap_ips(host, addrs.into_iter().map(|a| a.ip()));
         }
 
         if resolved.is_empty() {
@@ -1260,5 +1283,57 @@ mod tests {
         assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 10))]);
         assert_eq!(ttl, 75);
         task.await.unwrap();
+    }
+
+    #[test]
+    fn bootstrap_uses_four_clean_doh_resolvers_and_respects_use_dpi_desync() {
+        assert_eq!(
+            CLEAN_BOOTSTRAP_DOH_RESOLVERS,
+            &[
+                ("1.1.1.1", "cloudflare-dns.com"),
+                ("8.8.8.8", "dns.google"),
+                ("9.9.9.9", "dns.quad9.net"),
+                ("94.140.14.14", "dns.adguard-dns.com"),
+            ]
+        );
+
+        let mut server = DnsServerConfig {
+            id: "test".to_string(),
+            name: "Test".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://dns.example.com/dns-query".to_string(),
+            bootstrap_ips: Vec::new(),
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: true,
+            routing_scope: DnsRoutingScope::GlobalAiDomains,
+            built_in: false,
+        };
+        assert_eq!(bootstrap_dpi_for_server(&server), DpiStrategy::AutoCombo);
+
+        server.use_dpi_desync = false;
+        assert_eq!(bootstrap_dpi_for_server(&server), DpiStrategy::Off);
+    }
+
+    #[test]
+    fn bootstrap_ip_filter_discards_bogus_ips_for_public_hosts_and_keeps_local() {
+        let public = filter_bootstrap_ips(
+            "dns.example.com",
+            [
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::new(10, 10, 34, 35)),
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+                IpAddr::V4(Ipv4Addr::new(2, 26, 229, 27)),
+                IpAddr::V4(Ipv4Addr::new(2, 26, 229, 27)),
+            ],
+        );
+        assert_eq!(public, vec![IpAddr::V4(Ipv4Addr::new(2, 26, 229, 27))]);
+
+        let local = filter_bootstrap_ips("localhost", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        assert_eq!(local, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+        let lan = filter_bootstrap_ips("dns.local", [IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))]);
+        assert_eq!(lan, vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))]);
     }
 }

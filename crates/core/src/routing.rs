@@ -242,6 +242,8 @@ pub struct RoutingConfig {
     pub custom_proxy_domains: Vec<DomainRule>,
     pub direct_bypass_domains: Vec<DomainRule>,
     pub smart_dns_domains: Vec<DomainRule>,
+    #[serde(default = "default_tspu_assist_domains")]
+    pub tspu_assist_domains: Vec<DomainRule>,
     pub updater_domains: Vec<DomainRule>,
     pub block_updater_domains: bool,
     #[serde(default)]
@@ -255,6 +257,7 @@ impl Default for RoutingConfig {
             custom_proxy_domains: Vec::new(),
             direct_bypass_domains: default_direct_bypass_domains(),
             smart_dns_domains: Vec::new(),
+            tspu_assist_domains: default_tspu_assist_domains(),
             updater_domains: default_updater_domains(),
             block_updater_domains: false,
             proxy_all_foreign: false,
@@ -263,6 +266,24 @@ impl Default for RoutingConfig {
 }
 
 impl RoutingConfig {
+    /// Returns `true` if `host` matches a configured TSPU-assist auxiliary domain
+    /// (and is not bypassed via loopback/private IP rules or `direct_bypass_domains`).
+    pub fn is_tspu_assist_host(&self, host: &str) -> bool {
+        let normalized = normalize_host(host);
+        if normalized.is_empty()
+            || is_local_or_private_host(&normalized)
+            || self
+                .direct_bypass_domains
+                .iter()
+                .any(|r| r.matches(&normalized))
+        {
+            return false;
+        }
+        self.tspu_assist_domains
+            .iter()
+            .any(|r| r.matches(&normalized))
+    }
+
     /// Classifies a host (or `host:port` / `[ipv6]:port`) into a `RouteAction`.
     pub fn classify(&self, host: &str) -> RouteAction {
         let normalized = normalize_host(host);
@@ -286,12 +307,16 @@ impl RoutingConfig {
             return RouteAction::BlockUpdater;
         }
 
-        // 3. Custom proxy rules & built-in AI service domains.
+        // 3. Custom proxy rules, built-in AI service domains, & TSPU-assist auxiliary domains.
         if self
             .custom_proxy_domains
             .iter()
             .any(|r| r.matches(&normalized))
             || self.ai_domains.iter().any(|r| r.matches(&normalized))
+            || self
+                .tspu_assist_domains
+                .iter()
+                .any(|r| r.matches(&normalized))
         {
             return RouteAction::Proxy;
         }
@@ -614,6 +639,21 @@ fn default_ai_domains() -> Vec<DomainRule> {
         "undetectable.ai",
         "tabbit.ai",
         "deepl.com",
+    ]
+    .into_iter()
+    .map(DomainRule::suffix)
+    .collect()
+}
+
+/// Auxiliary Google hosts throttled/blocked by TSPU (OCSP, avatars, static assets)
+/// that AI clients need over the local bridge without pulling YouTube/Drive/Storage.
+pub fn default_tspu_assist_domains() -> Vec<DomainRule> {
+    [
+        "play.googleapis.com",
+        "lh3.googleusercontent.com",
+        "pki.goog",
+        "ssl.gstatic.com",
+        "www.gstatic.com",
     ]
     .into_iter()
     .map(DomainRule::suffix)

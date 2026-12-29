@@ -1,8 +1,10 @@
 use agent_ai_proxy_core::{
     AppConfig, AppPaths, ConfigStore, DnsProtocol, DnsRoutingScope, DnsServerConfig, DomainRule,
-    KillOnDropJob, LogLevel, LogRingBuffer, RedactingLogLayer, RouteAction, RoutingConfig,
-    SecretStore, pinned_artifacts, redact_secrets, verify_file_sha256,
+    KillOnDropJob, LogLevel, LogRingBuffer, ProfileKind, ProxyProfile, RedactingLogLayer,
+    RouteAction, RoutingConfig, SecretStore, ensure_builtin_dns_servers, ensure_builtin_profiles,
+    pinned_artifacts, redact_secrets, verify_file_sha256,
 };
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -107,15 +109,17 @@ fn routing_keeps_ru_and_loopback_direct_and_routes_ai_domains() {
     // Heavy non-AI Google / browser hosts must stay Direct so they never congest the AI tunnel
     for non_ai_host in [
         "storage.googleapis.com",
+        "googlevideo.com",
+        "youtube.com",
         "youtube.googleapis.com",
         "youtubei.googleapis.com",
         "fonts.googleapis.com",
         "safebrowsing.googleapis.com",
         "update.googleapis.com",
         "drive.googleapis.com",
+        "drive.google.com",
         "maps.googleapis.com",
         "clients6.google.com",
-        "play.googleapis.com",
     ] {
         assert_eq!(
             routing.classify(non_ai_host),
@@ -710,4 +714,373 @@ fn redacting_layer_strips_log_bridge_build_paths_and_promotes_log_target() {
     assert!(!snap[0].message.contains("log.line"));
     assert!(!snap[0].message.contains("log.module_path"));
     assert!(!snap[0].message.contains("log.target"));
+}
+
+#[test]
+fn builtin_warp_profile_serde_default_and_migration() {
+    let serialized = serde_json::to_string(&ProfileKind::BuiltInWarp).unwrap();
+    assert_eq!(serialized, r#"{"type":"built_in_warp"}"#);
+    let deserialized: ProfileKind = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(deserialized, ProfileKind::BuiltInWarp);
+
+    let default_cfg = AppConfig::default();
+    let warp_pos = default_cfg
+        .profiles
+        .iter()
+        .position(|p| p.id == "builtin-warp")
+        .expect("builtin-warp present in default_profiles");
+    let pool_pos = default_cfg
+        .profiles
+        .iter()
+        .position(|p| p.id == "public-pool")
+        .expect("public-pool present in default_profiles");
+    assert_eq!(warp_pos, pool_pos + 1);
+    let warp = &default_cfg.profiles[warp_pos];
+    assert_eq!(warp.name, "Cloudflare WARP (встроенный AmneziaWG)");
+    assert_eq!(warp.kind, ProfileKind::BuiltInWarp);
+    assert!(warp.enabled);
+
+    // Pinning builtin-warp must survive sanitize()
+    let mut pinned_cfg = AppConfig {
+        active_profile_id: Some("builtin-warp".to_string()),
+        route_pinned: true,
+        ..AppConfig::default()
+    };
+    pinned_cfg.sanitize();
+    assert!(pinned_cfg.route_pinned);
+
+    // Legacy config.v1.json without builtin-warp gets it automatically on load
+    let tmp = tempfile::tempdir().unwrap();
+    let legacy_json = serde_json::json!({
+        "version": 1,
+        "active_profile_id": "public-pool",
+        "profiles": [
+            {
+                "id": "public-pool",
+                "name": "Public Tunnel Pool (Auto)",
+                "kind": { "type": "public_pool" },
+                "enabled": true,
+                "last_latency_ms": null,
+                "last_country": null
+            },
+            {
+                "id": "smart-dns-only",
+                "name": "Smart DNS + DPI Desync",
+                "kind": { "type": "smart_dns_only" },
+                "enabled": true,
+                "last_latency_ms": null,
+                "last_country": null
+            },
+            {
+                "id": "direct",
+                "name": "Direct + DPI Desync",
+                "kind": { "type": "direct" },
+                "enabled": true,
+                "last_latency_ms": null,
+                "last_country": null
+            }
+        ]
+    });
+    std::fs::write(
+        tmp.path().join("config.v1.json"),
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut loaded = ConfigStore::new(tmp.path().to_path_buf())
+        .load_or_default()
+        .unwrap();
+    let ids: Vec<&str> = loaded.profiles.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["public-pool", "builtin-warp", "smart-dns-only", "direct"]
+    );
+
+    // Calling ensure_builtin_profiles again is idempotent
+    ensure_builtin_profiles(&mut loaded.profiles);
+    assert_eq!(
+        loaded
+            .profiles
+            .iter()
+            .filter(|p| p.kind == ProfileKind::BuiltInWarp)
+            .count(),
+        1
+    );
+
+    // Custom profile without public-pool still appends builtin-warp cleanly
+    let mut custom_only = vec![ProxyProfile {
+        id: "my-vps".to_string(),
+        name: "My VPS".to_string(),
+        kind: ProfileKind::Direct,
+        enabled: true,
+        last_latency_ms: None,
+        last_country: None,
+        subscription_id: None,
+    }];
+    ensure_builtin_profiles(&mut custom_only);
+    assert!(custom_only.iter().any(|p| p.id == "builtin-warp"));
+}
+
+#[test]
+fn default_dns_servers_have_verified_bootstrap_ips_and_lunemi_default() {
+    let cfg = AppConfig::default();
+    assert_eq!(cfg.active_dns_id.as_deref(), Some("lunemi-doh"));
+
+    let v4 = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+    let expected: &[(&str, Vec<IpAddr>)] = &[
+        ("lunemi-doh", vec![v4(2, 26, 229, 27)]),
+        ("lunemi-dot", vec![v4(2, 26, 229, 27)]),
+        ("lunemi-doq", vec![v4(2, 26, 229, 27)]),
+        (
+            "magicdns",
+            vec![v4(217, 144, 190, 216), v4(109, 120, 187, 249)],
+        ),
+        (
+            "magicdns-alt",
+            vec![v4(217, 144, 190, 216), v4(109, 120, 187, 249)],
+        ),
+        ("pereval", vec![v4(153, 80, 200, 170)]),
+        (
+            "geohide",
+            vec![
+                v4(45, 131, 64, 204),
+                v4(77, 90, 47, 167),
+                v4(37, 221, 93, 128),
+                v4(37, 221, 93, 141),
+                v4(5, 83, 158, 212),
+            ],
+        ),
+        (
+            "malwlink",
+            vec![v4(164, 5, 224, 81), v4(179, 254, 166, 171)],
+        ),
+        ("xboxdns", vec![v4(111, 88, 96, 57), v4(111, 88, 96, 56)]),
+        (
+            "comss",
+            vec![
+                v4(45, 8, 146, 108),
+                v4(91, 107, 124, 176),
+                v4(94, 250, 253, 55),
+            ],
+        ),
+    ];
+
+    for srv in &cfg.dns_servers {
+        assert!(
+            !srv.bootstrap_ips.is_empty(),
+            "built-in DNS server `{}` must have bootstrap_ips",
+            srv.id
+        );
+    }
+    for (id, ips) in expected {
+        let srv = cfg
+            .dns_servers
+            .iter()
+            .find(|s| s.id == *id)
+            .unwrap_or_else(|| panic!("missing built-in DNS `{id}`"));
+        assert_eq!(srv.bootstrap_ips, *ips, "bootstrap_ips mismatch for `{id}`");
+    }
+}
+
+#[test]
+fn ensure_builtin_dns_servers_hydrates_empty_bootstrap_ips_without_clobbering_user_edits() {
+    let v4 = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+    let tmp = tempfile::tempdir().unwrap();
+    let legacy_json = serde_json::json!({
+        "version": 1,
+        "active_dns_id": "comss",
+        "dns_servers": [
+            {
+                "id": "comss",
+                "name": "Comss.one DNS",
+                "protocol": "doh",
+                "endpoint": "https://dns.comss.one/dns-query",
+                "bootstrap_ips": [],
+                "port": 443,
+                "sni_override": null,
+                "use_dpi_desync": true,
+                "routing_scope": { "scope": "global_ai_domains" },
+                "built_in": true
+            },
+            {
+                "id": "geohide",
+                "name": "GeoHide DNS",
+                "protocol": "doh",
+                "endpoint": "https://dns.geohide.ru/dns-query",
+                "bootstrap_ips": ["1.2.3.4"],
+                "port": 443,
+                "sni_override": null,
+                "use_dpi_desync": true,
+                "routing_scope": { "scope": "global_ai_domains" },
+                "built_in": true
+            },
+            {
+                "id": "user-lunemi",
+                "name": "Custom Lunemi",
+                "protocol": "doh",
+                "endpoint": "https://lunemi.ru/dns-query",
+                "bootstrap_ips": [],
+                "port": 443,
+                "sni_override": null,
+                "use_dpi_desync": true,
+                "routing_scope": { "scope": "global_ai_domains" },
+                "built_in": false
+            }
+        ]
+    });
+    std::fs::write(
+        tmp.path().join("config.v1.json"),
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut loaded = ConfigStore::new(tmp.path().to_path_buf())
+        .load_or_default()
+        .unwrap();
+
+    // Existing active_dns_id must NOT be force-overwritten
+    assert_eq!(loaded.active_dns_id.as_deref(), Some("comss"));
+
+    // Empty built-in comss inherits verified bootstrap_ips
+    let comss = loaded.dns_servers.iter().find(|s| s.id == "comss").unwrap();
+    assert_eq!(
+        comss.bootstrap_ips,
+        vec![
+            v4(45, 8, 146, 108),
+            v4(91, 107, 124, 176),
+            v4(94, 250, 253, 55),
+        ]
+    );
+
+    // User-edited non-empty bootstrap_ips on built-in geohide are preserved
+    let geohide = loaded
+        .dns_servers
+        .iter()
+        .find(|s| s.id == "geohide")
+        .unwrap();
+    assert_eq!(geohide.bootstrap_ips, vec![v4(1, 2, 3, 4)]);
+
+    // User-created (built_in == false) server keeps empty bootstrap_ips
+    let custom = loaded
+        .dns_servers
+        .iter()
+        .find(|s| s.id == "user-lunemi")
+        .unwrap();
+    assert!(custom.bootstrap_ips.is_empty());
+
+    // Direct call remains idempotent
+    ensure_builtin_dns_servers(&mut loaded.dns_servers);
+    assert_eq!(
+        loaded
+            .dns_servers
+            .iter()
+            .find(|s| s.id == "geohide")
+            .unwrap()
+            .bootstrap_ips,
+        vec![v4(1, 2, 3, 4)]
+    );
+}
+
+#[test]
+fn tspu_assist_domains_classification_precedence_and_migration() {
+    let mut routing = RoutingConfig::default();
+
+    for host in [
+        "play.googleapis.com",
+        "lh3.googleusercontent.com",
+        "pki.goog",
+        "c.pki.goog",
+        "ssl.gstatic.com",
+        "www.gstatic.com",
+        "PLAY.GOOGLEAPIS.COM:443.",
+    ] {
+        assert!(
+            routing.is_tspu_assist_host(host),
+            "expected `{host}` to match tspu_assist_domains"
+        );
+        assert_eq!(
+            routing.classify(host),
+            RouteAction::Proxy,
+            "expected `{host}` to classify as Proxy"
+        );
+    }
+
+    // Media & cloud storage must remain strictly Direct
+    for direct_host in [
+        "googlevideo.com",
+        "rr1---sn.googlevideo.com",
+        "youtube.com",
+        "www.youtube.com",
+        "drive.google.com",
+        "storage.googleapis.com",
+    ] {
+        assert!(!routing.is_tspu_assist_host(direct_host));
+        assert_eq!(routing.classify(direct_host), RouteAction::Direct);
+    }
+
+    // TSPU-assist beats SmartDns
+    routing
+        .smart_dns_domains
+        .push(DomainRule::suffix("pki.goog"));
+    assert_eq!(routing.classify("c.pki.goog"), RouteAction::Proxy);
+
+    // BlockUpdater beats TSPU-assist
+    routing.block_updater_domains = true;
+    routing
+        .updater_domains
+        .push(DomainRule::suffix("play.googleapis.com"));
+    assert_eq!(
+        routing.classify("play.googleapis.com"),
+        RouteAction::BlockUpdater
+    );
+
+    // direct_bypass_domains beats both TSPU-assist and BlockUpdater
+    routing
+        .direct_bypass_domains
+        .push(DomainRule::suffix("www.gstatic.com"));
+    assert_eq!(routing.classify("www.gstatic.com"), RouteAction::Direct);
+    assert!(!routing.is_tspu_assist_host("www.gstatic.com"));
+
+    // Migration hydrates missing tspu_assist_domains unless explicitly in direct_bypass_domains
+    let tmp = tempfile::tempdir().unwrap();
+    let partial_json = serde_json::json!({
+        "version": 1,
+        "routing": {
+            "tspu_assist_domains": [
+                { "pattern": "pki.goog", "kind": "suffix" }
+            ],
+            "direct_bypass_domains": [
+                { "pattern": ".ru", "kind": "suffix" },
+                { "pattern": "www.gstatic.com", "kind": "suffix" }
+            ]
+        }
+    });
+    std::fs::write(
+        tmp.path().join("config.v1.json"),
+        serde_json::to_string_pretty(&partial_json).unwrap(),
+    )
+    .unwrap();
+    let loaded = ConfigStore::new(tmp.path().to_path_buf())
+        .load_or_default()
+        .unwrap();
+    assert!(loaded.routing.is_tspu_assist_host("play.googleapis.com"));
+    assert!(
+        loaded
+            .routing
+            .is_tspu_assist_host("lh3.googleusercontent.com")
+    );
+    assert!(loaded.routing.is_tspu_assist_host("c.pki.goog"));
+    assert!(loaded.routing.is_tspu_assist_host("ssl.gstatic.com"));
+    assert!(!loaded.routing.is_tspu_assist_host("www.gstatic.com"));
+    assert_eq!(
+        loaded.routing.classify("www.gstatic.com"),
+        RouteAction::Direct
+    );
+    assert!(
+        !loaded
+            .routing
+            .tspu_assist_domains
+            .iter()
+            .any(|r| r.matches("www.gstatic.com"))
+    );
 }

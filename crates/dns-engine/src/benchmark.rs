@@ -2,6 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_ai_proxy_core::dpi::DpiDesyncStream;
 use agent_ai_proxy_core::{DnsServerConfig, DpiStrategy};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use hickory_proto::op::ResponseCode;
@@ -170,7 +171,8 @@ async fn probe_single_server(
     let tls_ms = median_u32(&mut tls_times_ms);
 
     let api_ok = if verify_api && !bogus_detected && !openai_ips.is_empty() {
-        Some(probe_api_tls_reachability("api.openai.com", &openai_ips).await)
+        let probe_dpi = effective_probe_dpi(server, dpi);
+        Some(probe_api_tls_reachability("api.openai.com", &openai_ips, &probe_dpi).await)
     } else {
         None
     };
@@ -235,8 +237,26 @@ async fn probe_single_server(
     }
 }
 
-async fn probe_api_tls_reachability(sni_host: &str, ips: &[IpAddr]) -> bool {
-    let Ok(tls_cfg) = build_tls_config(vec![b"http/1.1".to_vec()], None) else {
+fn effective_probe_dpi(server: &DnsServerConfig, dpi: &DpiStrategy) -> DpiStrategy {
+    if server.use_dpi_desync && matches!(dpi, DpiStrategy::Off) {
+        DpiStrategy::AutoCombo
+    } else {
+        dpi.clone()
+    }
+}
+
+async fn probe_api_tls_reachability(sni_host: &str, ips: &[IpAddr], dpi: &DpiStrategy) -> bool {
+    probe_api_tls_reachability_internal(sni_host, ips, 443, dpi, None).await
+}
+
+async fn probe_api_tls_reachability_internal(
+    sni_host: &str,
+    ips: &[IpAddr],
+    port: u16,
+    dpi: &DpiStrategy,
+    custom_roots: Option<Arc<rustls::RootCertStore>>,
+) -> bool {
+    let Ok(tls_cfg) = build_tls_config(vec![b"http/1.1".to_vec()], custom_roots) else {
         return false;
     };
     let Ok(server_name) = ServerName::try_from(sni_host.to_string()) else {
@@ -246,9 +266,11 @@ async fn probe_api_tls_reachability(sni_host: &str, ips: &[IpAddr]) -> bool {
 
     for &ip in ips {
         let res = timeout(PROBE_TIMEOUT, async {
-            let tcp = TcpStream::connect(SocketAddr::new(ip, 443)).await?;
+            let tcp = TcpStream::connect(SocketAddr::new(ip, port)).await?;
+            let _ = tcp.set_nodelay(true);
+            let desync = DpiDesyncStream::new(tcp, dpi.clone());
             connector
-                .connect(server_name.clone(), tcp)
+                .connect(server_name.clone(), desync)
                 .await
                 .map_err(std::io::Error::other)
         })
@@ -270,5 +292,115 @@ fn median_u32(values: &mut [u32]) -> Option<u32> {
         Some(values[mid])
     } else {
         Some(values[mid - 1].saturating_add(values[mid]) / 2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_ai_proxy_core::{DnsProtocol, DnsRoutingScope};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::net::Ipv4Addr;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    fn make_self_signed_cert(
+        san: &str,
+    ) -> (
+        Vec<CertificateDer<'static>>,
+        PrivateKeyDer<'static>,
+        Arc<rustls::RootCertStore>,
+    ) {
+        let cert = rcgen::generate_simple_self_signed(vec![san.to_string()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der.clone()).unwrap();
+        (vec![cert_der], key_der, Arc::new(roots))
+    }
+
+    #[test]
+    fn effective_probe_dpi_enforces_autocombo_when_server_uses_dpi_desync() {
+        let mut srv = DnsServerConfig {
+            id: "smart".to_string(),
+            name: "Smart".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://lunemi.ru/dns-query".to_string(),
+            bootstrap_ips: vec![IpAddr::V4(Ipv4Addr::new(2, 26, 229, 27))],
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: true,
+            routing_scope: DnsRoutingScope::GlobalAiDomains,
+            built_in: true,
+        };
+
+        assert_eq!(
+            effective_probe_dpi(&srv, &DpiStrategy::Off),
+            DpiStrategy::AutoCombo
+        );
+        assert_eq!(
+            effective_probe_dpi(&srv, &DpiStrategy::TlsRecordSplit),
+            DpiStrategy::TlsRecordSplit
+        );
+
+        srv.use_dpi_desync = false;
+        assert_eq!(
+            effective_probe_dpi(&srv, &DpiStrategy::Off),
+            DpiStrategy::Off
+        );
+        assert_eq!(
+            effective_probe_dpi(&srv, &DpiStrategy::AutoCombo),
+            DpiStrategy::AutoCombo
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_api_tls_reachability_completes_handshake_through_dpi_desync_stream() {
+        let (certs, key, roots) = make_self_signed_cert("api.openai.com");
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let task = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((tcp, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let _ = acceptor.accept(tcp).await;
+                    });
+                }
+            }
+        });
+
+        let ok = probe_api_tls_reachability_internal(
+            "api.openai.com",
+            &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            addr.port(),
+            &DpiStrategy::AutoCombo,
+            Some(roots.clone()),
+        )
+        .await;
+        assert!(ok);
+
+        let mismatch = probe_api_tls_reachability_internal(
+            "wrong.example.com",
+            &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            addr.port(),
+            &DpiStrategy::AutoCombo,
+            Some(roots),
+        )
+        .await;
+        assert!(!mismatch);
+
+        task.abort();
     }
 }

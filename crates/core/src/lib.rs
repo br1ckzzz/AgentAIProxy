@@ -54,8 +54,8 @@ pub use config::{
     ConfigStore, DnsProtocol, DnsRoutingScope, DnsServerConfig, DpiStrategy,
     MAX_NETWORK_ROUTE_MEMORY, NetworkRouteMemoryEntry, ProfileKind, ProfileSubscription,
     ProxyProfile, SocksVersion, ThemeMode, UiMode, WindowSize, XrayProtocol, XraySummary,
-    default_public_proxy_sources, ensure_builtin_dns_servers, write_atomic_bytes,
-    write_atomic_bytes_with_mode,
+    default_public_proxy_sources, ensure_builtin_dns_servers, ensure_builtin_profiles,
+    write_atomic_bytes, write_atomic_bytes_with_mode,
 };
 pub use dpapi::SecretStore;
 pub use job_object::KillOnDropJob;
@@ -63,7 +63,7 @@ pub use logging::{LogEntry, LogLevel, LogRingBuffer, RedactingLogLayer, redact_s
 pub use paths::AppPaths;
 pub use routing::{
     AiService, AiServiceGroup, DomainMatchKind, DomainRule, RouteAction, RoutingConfig,
-    is_local_or_private_host, normalize_host, service_group_for_host,
+    default_tspu_assist_domains, is_local_or_private_host, normalize_host, service_group_for_host,
 };
 pub use sidecars::{
     PinnedArtifact, SidecarKind, find_artifact, pinned_artifacts, verify_file_sha256,
