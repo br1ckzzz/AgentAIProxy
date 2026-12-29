@@ -76,9 +76,10 @@ function buildReleaseNotes(tag, changelogText) {
   lines.push("");
   lines.push("---");
   lines.push("");
-  lines.push("### Состав релиза (Windows x64 + Linux x64)");
+  lines.push("### Состав релиза (Windows x64 + Linux x64 / ARM64)");
   lines.push(`- \`AgentAIProxy-v${baseVer}-windows-x64.zip\` — портативная сборка для Windows 10/11 x64 (включает \`AgentAIProxy-Recovery.exe\`, сайдкары и расширение браузера).`);
   lines.push(`- \`AgentAIProxy-v${baseVer}-linux-x64.tar.gz\` — нативная сборка для Linux x86_64 (включает \`AgentAIProxy-Recovery\`, \`install.sh\`, \`restore-internet.sh\`, сайдкары и расширение браузера).`);
+  lines.push(`- \`AgentAIProxy-v${baseVer}-linux-arm64.tar.gz\` — нативная сборка для Linux ARM64 / aarch64 (включает \`AgentAIProxy-Recovery\`, \`install.sh\`, \`restore-internet.sh\`, сайдкары и расширение браузера).`);
   lines.push(`- \`AgentAIProxy-v${baseVer}-browser-extension.zip\` — отдельный архив расширения для Chromium-браузеров.`);
   lines.push("- `SHA256SUMS.txt` — единый файл контрольных сумм SHA-256 для проверки и автообновления.");
   lines.push("");
