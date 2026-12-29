@@ -3,14 +3,16 @@ set -euo pipefail
 
 SKIP_UI_BUILD=0
 SKIP_SIDECARS=0
+KEEP_OLD_VERSIONS=0
 
 for arg in "$@"; do
   case "$arg" in
     --skip-ui-build) SKIP_UI_BUILD=1 ;;
     --skip-sidecars) SKIP_SIDECARS=1 ;;
+    --keep-old-versions) KEEP_OLD_VERSIONS=1 ;;
     *)
       echo "Unknown flag: $arg" >&2
-      echo "Usage: $0 [--skip-ui-build] [--skip-sidecars]" >&2
+      echo "Usage: $0 [--skip-ui-build] [--skip-sidecars] [--keep-old-versions]" >&2
       exit 2
       ;;
   esac
@@ -24,7 +26,8 @@ PKG_NAME="AgentAIProxy-v${VERSION}-linux-x64"
 EXT_NAME="AgentAIProxy-v${VERSION}-browser-extension.zip"
 STAGE_ROOT="${ROOT_DIR}/target/package-linux"
 STAGE_DIR="${STAGE_ROOT}/${PKG_NAME}"
-DIST_DIR="${ROOT_DIR}/dist"
+OUT_DIR="${OUT_DIR:-${ROOT_DIR}/dist}"
+DIST_DIR="${OUT_DIR}"
 
 echo "==> Packaging ${PKG_NAME}"
 
@@ -38,6 +41,18 @@ cargo build --release --workspace
 
 rm -rf "$STAGE_ROOT"
 mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/icons" "$STAGE_DIR/browser-extension" "$DIST_DIR"
+
+if [[ "$KEEP_OLD_VERSIONS" -eq 0 ]]; then
+  shopt -s nullglob
+  for old_archive in "${DIST_DIR}"/AgentAIProxy-v*.tar.gz "${DIST_DIR}"/AgentAIProxy-v*.zip; do
+    base="$(basename "$old_archive")"
+    if [[ "$base" != "${PKG_NAME}.tar.gz" && "$base" != "${EXT_NAME}" ]]; then
+      echo "==> Removing old archive ${base}"
+      rm -f "$old_archive"
+    fi
+  done
+  shopt -u nullglob
+fi
 
 cp target/release/AgentAIProxy "$STAGE_DIR/AgentAIProxy"
 cp target/release/AgentAIProxy-Recovery "$STAGE_DIR/AgentAIProxy-Recovery"

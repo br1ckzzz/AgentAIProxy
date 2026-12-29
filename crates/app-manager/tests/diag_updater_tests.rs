@@ -354,6 +354,7 @@ fn client_audit_reports_clean_and_drifted_apps() {
         configured: true,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     };
 
     setup_app_with_paths(&app, &shim_exe, 18080, &backup_dir, None, &[]).unwrap();
@@ -1067,4 +1068,285 @@ fn inspect_hosts_file_distinguishes_clean_extra_and_missing() {
         diagnostics::inspect_hosts_file(dir.path()),
         diagnostics::HostsStatus::Unreadable(_)
     ));
+}
+
+#[test]
+fn updater_target_matrix_strictly_filters_os_and_arch() {
+    use updater::score_release_asset_for_target as score;
+
+    // Windows x86_64 accepts windows x64 zip, strictly rejects arm64 & non-Windows archives.
+    assert!(score("AgentAIProxy-v0.6.5-windows-x64.zip", "windows", "x86_64") > 0);
+    assert!(score("AgentAIProxy-v0.6.5-win64.zip", "windows", "x86_64") > 0);
+    assert!(
+        score("AgentAIProxy-v0.6.5-windows-x64.zip", "windows", "x86_64")
+            > score("AgentAIProxy-v0.6.5-windows.zip", "windows", "x86_64")
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-windows-arm64.zip", "windows", "x86_64"),
+        0
+    );
+    assert_eq!(
+        score(
+            "AgentAIProxy-v0.6.5-windows-aarch64.zip",
+            "windows",
+            "x86_64"
+        ),
+        0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-linux-x64.tar.gz", "windows", "x86_64"),
+        0
+    );
+    assert_eq!(
+        score(
+            "AgentAIProxy-v0.6.5-linux-x86_64.AppImage",
+            "windows",
+            "x86_64"
+        ),
+        0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-macos-x64.dmg", "windows", "x86_64"),
+        0
+    );
+    assert_eq!(
+        score(
+            "AgentAIProxy-v0.6.5-browser-extension.zip",
+            "windows",
+            "x86_64"
+        ),
+        0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-windows-x64.msi", "windows", "x86_64"),
+        0
+    );
+
+    // Windows aarch64 accepts windows arm64/aarch64 zip, strictly rejects x64/amd64/x86_64.
+    assert!(
+        score(
+            "AgentAIProxy-v0.6.5-windows-arm64.zip",
+            "windows",
+            "aarch64"
+        ) > 0
+    );
+    assert!(
+        score(
+            "AgentAIProxy-v0.6.5-windows-aarch64.zip",
+            "windows",
+            "aarch64"
+        ) > 0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-windows-x64.zip", "windows", "aarch64"),
+        0
+    );
+    assert_eq!(
+        score(
+            "AgentAIProxy-v0.6.5-windows-amd64.zip",
+            "windows",
+            "aarch64"
+        ),
+        0
+    );
+    assert_eq!(
+        score(
+            "AgentAIProxy-v0.6.5-windows-x86_64.zip",
+            "windows",
+            "aarch64"
+        ),
+        0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-windows.zip", "windows", "aarch64"),
+        0
+    );
+    assert_eq!(
+        score(
+            "AgentAIProxy-v0.6.5-linux-aarch64.tar.gz",
+            "windows",
+            "aarch64"
+        ),
+        0
+    );
+
+    // Linux x86_64 accepts linux x64/amd64/x86_64 tar.gz/AppImage, rejects arm64 & windows zip.
+    assert!(score("AgentAIProxy-v0.6.5-linux-x64.tar.gz", "linux", "x86_64") > 0);
+    assert!(score("AgentAIProxy-v0.6.5-linux-amd64.tar.gz", "linux", "x86_64") > 0);
+    assert!(
+        score(
+            "AgentAIProxy-v0.6.5-linux-x86_64.AppImage",
+            "linux",
+            "x86_64"
+        ) > 0
+    );
+    assert!(
+        score("AgentAIProxy-v0.6.5-linux-x64.tar.gz", "linux", "x86_64")
+            > score(
+                "AgentAIProxy-v0.6.5-linux-x86_64.AppImage",
+                "linux",
+                "x86_64"
+            )
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-linux-arm64.tar.gz", "linux", "x86_64"),
+        0
+    );
+    assert_eq!(
+        score(
+            "AgentAIProxy-v0.6.5-linux-aarch64.AppImage",
+            "linux",
+            "x86_64"
+        ),
+        0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-windows-x64.zip", "linux", "x86_64"),
+        0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-macos-x64.dmg", "linux", "x86_64"),
+        0
+    );
+    assert_eq!(
+        score(
+            "AgentAIProxy-v0.6.5-browser-extension.zip",
+            "linux",
+            "x86_64"
+        ),
+        0
+    );
+
+    // Linux aarch64 accepts linux arm64/aarch64 tar.gz/AppImage, strictly rejects x64/amd64/x86_64.
+    assert!(
+        score(
+            "AgentAIProxy-v0.6.5-linux-aarch64.tar.gz",
+            "linux",
+            "aarch64"
+        ) > 0
+    );
+    assert!(
+        score(
+            "AgentAIProxy-v0.6.5-linux-arm64.AppImage",
+            "linux",
+            "aarch64"
+        ) > 0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-linux-x64.tar.gz", "linux", "aarch64"),
+        0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-linux-amd64.tar.gz", "linux", "aarch64"),
+        0
+    );
+    assert_eq!(
+        score(
+            "AgentAIProxy-v0.6.5-linux-x86_64.tar.gz",
+            "linux",
+            "aarch64"
+        ),
+        0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-windows-arm64.zip", "linux", "aarch64"),
+        0
+    );
+
+    // macOS x86_64 & aarch64: accepts matching arch or universal, rejects windows zip & wrong arch.
+    assert!(score("AgentAIProxy-v0.6.5-macos-aarch64.dmg", "macos", "aarch64") > 0);
+    assert!(score("AgentAIProxy-v0.6.5-macos-arm64.tar.gz", "macos", "aarch64") > 0);
+    assert!(
+        score(
+            "AgentAIProxy-v0.6.5-macos-universal.dmg",
+            "macos",
+            "aarch64"
+        ) > 0
+    );
+    assert!(
+        score("AgentAIProxy-v0.6.5-macos-aarch64.dmg", "macos", "aarch64")
+            > score(
+                "AgentAIProxy-v0.6.5-macos-universal.dmg",
+                "macos",
+                "aarch64"
+            )
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-macos-x64.dmg", "macos", "aarch64"),
+        0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-windows-x64.zip", "macos", "aarch64"),
+        0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-windows-arm64.zip", "macos", "aarch64"),
+        0
+    );
+    assert_eq!(
+        score(
+            "AgentAIProxy-v0.6.5-linux-aarch64.tar.gz",
+            "macos",
+            "aarch64"
+        ),
+        0
+    );
+
+    assert!(score("AgentAIProxy-v0.6.5-macos-x86_64.dmg", "macos", "x86_64") > 0);
+    assert!(score("AgentAIProxy-v0.6.5-darwin-x64.tar.gz", "macos", "x86_64") > 0);
+    assert!(score("AgentAIProxy-v0.6.5-macos-universal.dmg", "macos", "x86_64") > 0);
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-macos-arm64.dmg", "macos", "x86_64"),
+        0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-windows-x64.zip", "macos", "x86_64"),
+        0
+    );
+
+    // Unsupported OS / arch / 32-bit x86 are always rejected.
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-windows-x86.zip", "windows", "x86_64"),
+        0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.6.5-windows-x64.zip", "freebsd", "x86_64"),
+        0
+    );
+    assert_eq!(
+        score(
+            "AgentAIProxy-v0.6.5-linux-riscv64.tar.gz",
+            "linux",
+            "riscv64"
+        ),
+        0
+    );
+}
+
+#[test]
+fn app_entry_serde_preserves_backward_compatibility_for_icon_data_url() {
+    let legacy_json = r#"{
+        "id": "vscode",
+        "display_name": "VS Code",
+        "family": "vs_code",
+        "exe_path": null,
+        "config_path": null,
+        "is_cli": false,
+        "is_msix": false,
+        "installed": true,
+        "configured": false,
+        "custom": false
+    }"#;
+    let parsed: AppEntry = serde_json::from_str(legacy_json).expect("legacy AppEntry JSON");
+    assert_eq!(parsed.icon_data_url, None);
+    let serialized = serde_json::to_string(&parsed).unwrap();
+    assert!(
+        !serialized.contains("icon_data_url"),
+        "None icon_data_url must be omitted from JSON"
+    );
+
+    let mut with_icon = parsed;
+    with_icon.icon_data_url = Some("data:image/png;base64,AAAA".to_string());
+    let serialized_with = serde_json::to_string(&with_icon).unwrap();
+    assert!(serialized_with.contains("\"icon_data_url\":\"data:image/png;base64,AAAA\""));
 }

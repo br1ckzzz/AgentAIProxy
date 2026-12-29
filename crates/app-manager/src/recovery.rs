@@ -202,6 +202,7 @@ fn collect_recovery_entries(
                     configured: true,
                     custom: true,
                     chromium_flag_only: false,
+                    icon_data_url: None,
                 });
             }
         }

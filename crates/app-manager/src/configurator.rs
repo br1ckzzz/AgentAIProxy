@@ -2501,6 +2501,7 @@ mod tests {
             configured: false,
             custom: true,
             chromium_flag_only: false,
+            icon_data_url: None,
         };
         let b = AppEntry {
             id: "custom-codex-b".to_string(),
@@ -2592,6 +2593,7 @@ mod tests {
             configured: false,
             custom: false,
             chromium_flag_only: false,
+            icon_data_url: None,
         };
         super::repair_desktop_shortcut_record(&app, &records[0], &shim_exe, "cursor").unwrap();
         assert!(super::verify_desktop_shortcut_file(
@@ -2622,6 +2624,7 @@ mod tests {
             configured: false,
             custom: false,
             chromium_flag_only: false,
+            icon_data_url: None,
         };
         let created = super::create_desktop_launcher_shortcut_with_system_dirs(
             &ws_app,

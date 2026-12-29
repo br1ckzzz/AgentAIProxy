@@ -9,6 +9,7 @@ pub mod configurator;
 pub mod diagnostics;
 pub mod extension;
 pub mod external_proxies;
+pub mod icons;
 pub mod launcher;
 mod net_inspect;
 pub mod recovery;
@@ -29,6 +30,9 @@ pub use diagnostics::{
 };
 pub use extension::export_browser_extension;
 pub use external_proxies::{DiscoveredExternalProxy, discover_external_proxies};
+pub use icons::{
+    default_icon_cache_dir, extract_app_icon_data_url, extract_icon_from_exe, populate_app_icons,
+};
 pub use launcher::{
     LaunchOutcome, LaunchSpec, build_interactive_cli_console_command, build_launch_spec,
     launch_via_proxy, launch_with_options, uses_chromium_proxy_flag,
@@ -42,6 +46,7 @@ pub use updater::{
     DEFAULT_GITHUB_REPO, UpdateStatus, check_github_release, check_github_release_with_base,
     check_github_release_with_proxy, download_and_verify_release,
     download_and_verify_release_with_proxy, is_newer_version, lookup_checksum,
+    score_release_asset_for_target,
 };
 
 /// Unified error type for `agent-ai-proxy-app-manager`.
@@ -110,6 +115,8 @@ pub struct AppEntry {
     pub custom: bool,
     #[serde(default)]
     pub chromium_flag_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_data_url: Option<String>,
 }
 
 /// Summary of changes applied by `setup_app`.
