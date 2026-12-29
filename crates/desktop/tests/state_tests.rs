@@ -624,6 +624,11 @@ fn trusted_release_url_rejects_custom_port_and_userinfo_and_asset_name_derivatio
         ),
         "AgentAIProxy-v0.2.0-windows-x64.zip"
     );
+    let expected_arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
     assert_eq!(
         derive_release_asset_name(
             Some("../evil.zip"),
@@ -631,9 +636,9 @@ fn trusted_release_url_rejects_custom_port_and_userinfo_and_asset_name_derivatio
             "https://api.github.com/repos/br1ckzzz/AgentAIProxy/releases/assets/999"
         ),
         if cfg!(windows) {
-            "AgentAIProxy-v0.3.0-windows-x64.zip"
+            format!("AgentAIProxy-v0.3.0-windows-{expected_arch}.zip")
         } else {
-            "AgentAIProxy-v0.3.0-linux-x64.tar.gz"
+            format!("AgentAIProxy-v0.3.0-linux-{expected_arch}.tar.gz")
         }
     );
     assert_eq!(
@@ -651,9 +656,9 @@ fn trusted_release_url_rejects_custom_port_and_userinfo_and_asset_name_derivatio
             "https://api.github.com/repos/br1ckzzz/AgentAIProxy/releases/assets/999"
         ),
         if cfg!(windows) {
-            "AgentAIProxy-windows-x64.zip"
+            format!("AgentAIProxy-windows-{expected_arch}.zip")
         } else {
-            "AgentAIProxy-linux-x64.tar.gz"
+            format!("AgentAIProxy-linux-{expected_arch}.tar.gz")
         }
     );
 }
