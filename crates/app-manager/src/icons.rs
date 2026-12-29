@@ -499,23 +499,31 @@ fn extract_xml_element_text(xml: &str, tag_name: &str) -> Option<String> {
 // Linux .desktop Icon Resolution (Pure Safe Rust, Cross-Platform Testable)
 // =============================================================================
 
-#[cfg(target_os = "linux")]
-fn default_linux_desktop_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
-        dirs.push(xdg_data.join("applications"));
-    } else if let Some(ref h) = home {
-        dirs.push(h.join(".local").join("share").join("applications"));
+#[cfg(any(target_os = "linux", test))]
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dirs.contains(&dir) {
+        dirs.push(dir);
     }
-    dirs.push(PathBuf::from("/usr/local/share/applications"));
-    dirs.push(PathBuf::from("/usr/share/applications"));
-    dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
-    if let Some(ref h) = home {
-        dirs.push(
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn default_linux_desktop_dirs_from(
+    home: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+    xdg_data_dirs: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(xdg_data) = xdg_data_home.filter(|p| !p.as_os_str().is_empty()) {
+        push_unique_dir(&mut dirs, xdg_data.join("applications"));
+    } else if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
+        push_unique_dir(
+            &mut dirs,
+            h.join(".local").join("share").join("applications"),
+        );
+    }
+    if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
+        push_unique_dir(
+            &mut dirs,
             h.join(".local")
                 .join("share")
                 .join("flatpak")
@@ -524,28 +532,42 @@ fn default_linux_desktop_dirs() -> Vec<PathBuf> {
                 .join("applications"),
         );
     }
-    dirs.push(PathBuf::from("/var/lib/snapd/desktop/applications"));
+    push_unique_dir(
+        &mut dirs,
+        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+    );
+    push_unique_dir(
+        &mut dirs,
+        PathBuf::from("/var/lib/snapd/desktop/applications"),
+    );
+    push_unique_dir(&mut dirs, PathBuf::from("/usr/local/share/applications"));
+    push_unique_dir(&mut dirs, PathBuf::from("/usr/share/applications"));
+    if let Some(raw_dirs) = xdg_data_dirs {
+        for raw in raw_dirs.split(':') {
+            let trimmed = raw.trim();
+            if trimmed.starts_with('/') && !trimmed.contains("..") {
+                push_unique_dir(&mut dirs, PathBuf::from(trimmed).join("applications"));
+            }
+        }
+    }
     dirs
 }
 
-#[cfg(target_os = "linux")]
-fn default_linux_icon_dirs() -> Vec<PathBuf> {
+#[cfg(any(target_os = "linux", test))]
+fn default_linux_icon_dirs_from(
+    home: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+    xdg_data_dirs: Option<&str>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
-        dirs.push(xdg_data.join("icons"));
-    } else if let Some(ref h) = home {
-        dirs.push(h.join(".local").join("share").join("icons"));
+    if let Some(xdg_data) = xdg_data_home.filter(|p| !p.as_os_str().is_empty()) {
+        push_unique_dir(&mut dirs, xdg_data.join("icons"));
+    } else if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
+        push_unique_dir(&mut dirs, h.join(".local").join("share").join("icons"));
     }
-    dirs.push(PathBuf::from("/usr/local/share/icons"));
-    dirs.push(PathBuf::from("/usr/share/icons"));
-    dirs.push(PathBuf::from("/usr/share/pixmaps"));
-    dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/icons"));
-    if let Some(ref h) = home {
-        dirs.push(
+    if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
+        push_unique_dir(
+            &mut dirs,
             h.join(".local")
                 .join("share")
                 .join("flatpak")
@@ -554,10 +576,62 @@ fn default_linux_icon_dirs() -> Vec<PathBuf> {
                 .join("icons"),
         );
     }
+    push_unique_dir(
+        &mut dirs,
+        PathBuf::from("/var/lib/flatpak/exports/share/icons"),
+    );
+    push_unique_dir(&mut dirs, PathBuf::from("/var/lib/snapd/desktop/icons"));
+    push_unique_dir(&mut dirs, PathBuf::from("/usr/local/share/icons"));
+    push_unique_dir(&mut dirs, PathBuf::from("/usr/share/icons"));
+    push_unique_dir(&mut dirs, PathBuf::from("/usr/share/pixmaps"));
+    if let Some(raw_dirs) = xdg_data_dirs {
+        for raw in raw_dirs.split(':') {
+            let trimmed = raw.trim();
+            if trimmed.starts_with('/') && !trimmed.contains("..") {
+                let base = PathBuf::from(trimmed);
+                push_unique_dir(&mut dirs, base.join("icons"));
+                push_unique_dir(&mut dirs, base.join("pixmaps"));
+            }
+        }
+    }
+    push_unique_dir(&mut dirs, PathBuf::from("/snap"));
     dirs
 }
 
-/// Resolves a `.desktop` file's `Icon=` entry to an existing PNG or SVG path in `icon_dirs`.
+#[cfg(target_os = "linux")]
+fn default_linux_desktop_dirs() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let xdg_data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let xdg_data_dirs = std::env::var("XDG_DATA_DIRS").ok();
+    default_linux_desktop_dirs_from(
+        home.as_deref(),
+        xdg_data_home.as_deref(),
+        xdg_data_dirs.as_deref(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn default_linux_icon_dirs() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let xdg_data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let xdg_data_dirs = std::env::var("XDG_DATA_DIRS").ok();
+    default_linux_icon_dirs_from(
+        home.as_deref(),
+        xdg_data_home.as_deref(),
+        xdg_data_dirs.as_deref(),
+    )
+}
+
+/// Resolves a `.desktop` file's `Icon=` entry (or AppImage/Snap/XDG icon fallback) to an
+/// existing PNG or SVG path in `icon_dirs`.
 pub fn resolve_linux_desktop_icon(
     exe_path: Option<&Path>,
     app_id: &str,
@@ -569,11 +643,16 @@ pub fn resolve_linux_desktop_icon(
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
         .map(|s| s.to_ascii_lowercase());
+    let exe_stem = exe_path
+        .and_then(|p| p.file_stem())
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase());
     let exe_full = exe_path.map(|p| p.to_string_lossy().to_ascii_lowercase());
     let id_lower = app_id.trim().to_ascii_lowercase();
     let name_lower = display_name.trim().to_ascii_lowercase();
+    let snap_from_exe = exe_path.and_then(extract_snap_name_from_exe);
 
-    let mut best_match: Option<(i32, String)> = None;
+    let mut matches: Vec<(i32, PathBuf, String, Option<String>)> = Vec::new();
 
     for dir in desktop_dirs {
         let Ok(rd) = std::fs::read_dir(dir) else {
@@ -604,48 +683,148 @@ pub fn resolve_linux_desktop_icon(
             };
 
             let mut score = 0i32;
-            if let Some(ref exec) = parsed.exec
-                && let Some(exec_bin) = extract_desktop_exec_binary(exec)
-            {
-                let exec_lower = exec_bin.to_ascii_lowercase();
-                let exec_base = Path::new(&exec_bin)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|s| s.to_ascii_lowercase());
-                if exe_full.as_deref() == Some(exec_lower.as_str()) {
-                    score = score.max(100);
-                } else if exe_name.is_some() && exec_base == exe_name {
-                    score = score.max(85);
+            if let Some(ref exec) = parsed.exec {
+                if let Some(exec_bin) = extract_desktop_exec_binary(exec) {
+                    let exec_lower = exec_bin.to_ascii_lowercase();
+                    let exec_base = Path::new(&exec_bin)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_ascii_lowercase());
+                    if exe_full.as_deref() == Some(exec_lower.as_str()) {
+                        score = score.max(100);
+                    } else if exe_name.is_some() && exec_base == exe_name {
+                        score = score.max(85);
+                    }
+                }
+                let (fp_app_id, fp_cmd) = extract_flatpak_exec_targets(exec);
+                if let Some(ref fp_id) = fp_app_id {
+                    let fp_lower = fp_id.to_ascii_lowercase();
+                    if exe_name.as_deref() == Some(fp_lower.as_str())
+                        || (!id_lower.is_empty() && fp_lower == id_lower)
+                    {
+                        score = score.max(95);
+                    }
+                }
+                if let Some(ref cmd) = fp_cmd {
+                    let cmd_lower = cmd.to_ascii_lowercase();
+                    if exe_name.as_deref() == Some(cmd_lower.as_str()) {
+                        score = score.max(85);
+                    }
                 }
             }
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                let stem_lower = stem.to_ascii_lowercase();
-                if stem_lower == id_lower
-                    || exe_name.as_deref().is_some_and(|ex| {
-                        stem_lower == ex || stem_lower.ends_with(&format!(".{ex}"))
-                    })
+            if let Some(ref fp_id) = parsed.flatpak_id {
+                let fp_lower = fp_id.trim().to_ascii_lowercase();
+                if exe_name.as_deref() == Some(fp_lower.as_str())
+                    || (!id_lower.is_empty() && fp_lower == id_lower)
                 {
-                    score = score.max(70);
+                    score = score.max(95);
                 }
+            }
+
+            let desktop_stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            let snap_from_desktop = parsed
+                .snap_instance
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_safe_icon_segment(s))
+                .map(|s| s.to_ascii_lowercase())
+                .or_else(|| {
+                    desktop_stem
+                        .as_deref()
+                        .and_then(|s| s.split_once('_').map(|(snap, _)| snap))
+                        .filter(|s| is_safe_icon_segment(s))
+                        .map(str::to_string)
+                });
+            if let Some(ref snap_name) = snap_from_desktop
+                && (snap_from_exe.as_deref() == Some(snap_name.as_str())
+                    || exe_name.as_deref() == Some(snap_name.as_str()))
+            {
+                score = score.max(85);
+            }
+
+            if let Some(ref stem_lower) = desktop_stem
+                && ((!id_lower.is_empty() && *stem_lower == id_lower)
+                    || exe_name.as_deref().is_some_and(|ex| {
+                        *stem_lower == ex || stem_lower.ends_with(&format!(".{ex}"))
+                    })
+                    || exe_stem
+                        .as_deref()
+                        .is_some_and(|st| !st.is_empty() && *stem_lower == st))
+            {
+                score = score.max(70);
             }
             if let Some(ref dname) = parsed.name
+                && !name_lower.is_empty()
                 && dname.trim().to_ascii_lowercase() == name_lower
             {
                 score = score.max(60);
             }
 
-            if score > 0
-                && best_match
-                    .as_ref()
-                    .is_none_or(|(best_score, _)| score > *best_score)
-            {
-                best_match = Some((score, icon_val.to_string()));
+            if score > 0 {
+                let snap_hint = snap_from_desktop.or_else(|| snap_from_exe.clone());
+                matches.push((score, path, icon_val.to_string(), snap_hint));
             }
         }
     }
 
-    let (_, icon_name) = best_match?;
-    resolve_icon_name_in_dirs(&icon_name, icon_dirs)
+    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, icon_name, snap_hint) in matches {
+        if let Some(found) =
+            resolve_icon_name_in_dirs_with_snap(&icon_name, icon_dirs, snap_hint.as_deref())
+        {
+            return Some(found);
+        }
+    }
+
+    // Fallback 1: AppImage sidecar PNG/SVG icon next to the `.AppImage` file.
+    if let Some(exe) = exe_path
+        && let Some(found) = resolve_appimage_sidecar_icon(exe, app_id)
+    {
+        return Some(found);
+    }
+
+    // Fallback 2: Snap package `meta/gui` icon when running from `/snap/bin/<snap>` or `/snap/<snap>/...`.
+    if let Some(ref snap) = snap_from_exe {
+        if let Some(found) = resolve_snap_icon_in_dirs(snap, snap, icon_dirs) {
+            return Some(found);
+        }
+        if let Some(found) = resolve_icon_name_in_dirs_with_snap(snap, icon_dirs, Some(snap)) {
+            return Some(found);
+        }
+    }
+
+    // Fallback 3: Direct XDG/Flatpak/Snap icon lookup by `app_id` or binary/AppImage stem.
+    let mut fallback_names: Vec<String> = Vec::new();
+    if !id_lower.is_empty() && is_safe_icon_segment(&id_lower) {
+        fallback_names.push(id_lower);
+    }
+    if let Some(ref ex) = exe_name
+        && !ex.ends_with(".appimage")
+        && is_safe_icon_segment(ex)
+        && !fallback_names.contains(ex)
+    {
+        fallback_names.push(ex.clone());
+    }
+    if let Some(exe) = exe_path
+        && let Some(prefix) = appimage_name_prefix(exe)
+    {
+        let lower = prefix.to_ascii_lowercase();
+        if is_safe_icon_segment(&lower) && !fallback_names.contains(&lower) {
+            fallback_names.push(lower);
+        }
+    }
+    for name in fallback_names {
+        if let Some(found) =
+            resolve_icon_name_in_dirs_with_snap(&name, icon_dirs, snap_from_exe.as_deref())
+        {
+            return Some(found);
+        }
+    }
+
+    None
 }
 
 #[derive(Default)]
@@ -653,6 +832,8 @@ struct DesktopEntryFields {
     name: Option<String>,
     exec: Option<String>,
     icon: Option<String>,
+    flatpak_id: Option<String>,
+    snap_instance: Option<String>,
 }
 
 fn parse_desktop_entry(content: &str) -> DesktopEntryFields {
@@ -673,10 +854,18 @@ fn parse_desktop_entry(content: &str) -> DesktopEntryFields {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
         match k.trim() {
-            "Name" if out.name.is_none() => out.name = Some(v.trim().to_string()),
-            "Exec" if out.exec.is_none() => out.exec = Some(v.trim().to_string()),
-            "Icon" if out.icon.is_none() => out.icon = Some(v.trim().to_string()),
+            "Name" if out.name.is_none() => out.name = Some(val.to_string()),
+            "Exec" if out.exec.is_none() => out.exec = Some(val.to_string()),
+            "Icon" if out.icon.is_none() => out.icon = Some(val.to_string()),
+            "X-Flatpak" if out.flatpak_id.is_none() => out.flatpak_id = Some(val.to_string()),
+            "X-SnapInstanceName" if out.snap_instance.is_none() => {
+                out.snap_instance = Some(val.to_string());
+            }
             _ => {}
         }
     }
@@ -698,6 +887,190 @@ fn extract_desktop_exec_binary(exec_line: &str) -> Option<String> {
     }
 }
 
+/// Extracts `(flatpak_app_id, command)` from `Exec=/usr/bin/flatpak run ... <app_id>`.
+fn extract_flatpak_exec_targets(exec_line: &str) -> (Option<String>, Option<String>) {
+    let mut rest = exec_line.trim();
+    let bin = loop {
+        if rest.is_empty() {
+            return (None, None);
+        }
+        let (tok, after) = split_desktop_token(rest);
+        rest = after.trim_start();
+        if tok == "env" || (tok.contains('=') && !tok.starts_with('/') && !tok.starts_with('.')) {
+            continue;
+        }
+        break tok;
+    };
+
+    let is_flatpak = Path::new(&bin)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("flatpak"));
+    if !is_flatpak {
+        return (None, None);
+    }
+
+    let (subcmd, after_sub) = split_desktop_token(rest);
+    if subcmd != "run" {
+        return (None, None);
+    }
+    rest = after_sub.trim_start();
+
+    let mut command: Option<String> = None;
+    let mut app_id: Option<String> = None;
+    let mut expect_flag_value = false;
+    let mut expect_command_value = false;
+
+    while !rest.is_empty() {
+        let (tok, after) = split_desktop_token(rest);
+        rest = after.trim_start();
+        if tok.is_empty() {
+            break;
+        }
+        if expect_command_value {
+            command = Some(tok);
+            expect_command_value = false;
+            continue;
+        }
+        if expect_flag_value {
+            expect_flag_value = false;
+            continue;
+        }
+        if let Some(cmd_val) = tok.strip_prefix("--command=") {
+            if !cmd_val.is_empty() {
+                command = Some(cmd_val.to_string());
+            }
+            continue;
+        }
+        if tok == "--command" {
+            expect_command_value = true;
+            continue;
+        }
+        if matches!(
+            tok.as_str(),
+            "--branch"
+                | "--arch"
+                | "--commit"
+                | "--cwd"
+                | "--env"
+                | "--filesystem"
+                | "--talk-name"
+                | "--own-name"
+                | "--runtime"
+                | "--runtime-version"
+        ) {
+            expect_flag_value = true;
+            continue;
+        }
+        if tok.starts_with('-') || tok.starts_with('%') || tok == "@@" || tok == "@" {
+            continue;
+        }
+        if app_id.is_none() {
+            app_id = Some(tok);
+            break;
+        }
+    }
+
+    (app_id, command)
+}
+
+fn extract_snap_name_from_exe(exe_path: &Path) -> Option<String> {
+    let parts: Vec<String> = exe_path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(os) => os.to_str().map(str::to_string),
+            _ => None,
+        })
+        .collect();
+
+    for (idx, seg) in parts.iter().enumerate() {
+        if !seg.eq_ignore_ascii_case("snap") {
+            continue;
+        }
+        let next = parts.get(idx + 1)?;
+        if next.eq_ignore_ascii_case("bin") {
+            let bin_name = parts.get(idx + 2)?;
+            let snap = bin_name.split('.').next().unwrap_or(bin_name);
+            if is_safe_icon_segment(snap) {
+                return Some(snap.to_ascii_lowercase());
+            }
+        } else if is_safe_icon_segment(next) {
+            return Some(next.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn appimage_name_prefix(exe_path: &Path) -> Option<String> {
+    let fname = exe_path.file_name()?.to_str()?;
+    if !fname.to_ascii_lowercase().ends_with(".appimage") {
+        return None;
+    }
+    let stem = &fname[..fname.len() - ".appimage".len()];
+    let prefix = stem.split(['-', '_', ' ']).next().unwrap_or(stem).trim();
+    if prefix.len() >= 2 && is_safe_icon_segment(prefix) {
+        Some(prefix.to_string())
+    } else {
+        None
+    }
+}
+
+fn resolve_appimage_sidecar_icon(exe_path: &Path, app_id: &str) -> Option<PathBuf> {
+    let fname = exe_path.file_name()?.to_str()?;
+    if !fname.to_ascii_lowercase().ends_with(".appimage") {
+        return None;
+    }
+    let parent = exe_path.parent()?;
+    if has_parent_dir_component(parent) {
+        return None;
+    }
+
+    let mut stems: Vec<String> = Vec::new();
+    let full_stem = &fname[..fname.len() - ".appimage".len()];
+    if is_safe_icon_segment(full_stem) {
+        stems.push(full_stem.to_string());
+    }
+    let id_clean = app_id.trim();
+    if is_safe_icon_segment(id_clean) && !stems.contains(&id_clean.to_string()) {
+        stems.push(id_clean.to_string());
+    }
+    if let Some(prefix) = appimage_name_prefix(exe_path) {
+        if !stems.contains(&prefix) {
+            stems.push(prefix.clone());
+        }
+        let lower = prefix.to_ascii_lowercase();
+        if !stems.contains(&lower) {
+            stems.push(lower);
+        }
+    }
+
+    for stem in stems {
+        for ext in ["png", "svg"] {
+            let candidate = parent.join(format!("{stem}.{ext}"));
+            if is_usable_icon_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn is_safe_icon_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains("..")
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains('\0')
+        && !seg.chars().any(char::is_control)
+}
+
+fn has_parent_dir_component(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
 fn split_desktop_token(input: &str) -> (String, &str) {
     let s = input.trim_start();
     if let Some(quote) = s.chars().next().filter(|&c| c == '"' || c == '\'') {
@@ -713,10 +1086,83 @@ fn split_desktop_token(input: &str) -> (String, &str) {
     }
 }
 
-fn resolve_icon_name_in_dirs(icon_value: &str, icon_dirs: &[PathBuf]) -> Option<PathBuf> {
-    let trimmed = icon_value.trim();
-    if trimmed.is_empty() {
+fn resolve_snap_placeholder_icon(
+    rel_tail: &str,
+    snap_hint: Option<&str>,
+    icon_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    let snap = snap_hint.filter(|s| is_safe_icon_segment(s))?;
+    let trimmed = rel_tail.trim().trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.contains('\0') {
         return None;
+    }
+    let mut segs = Vec::new();
+    for seg in trimmed.split('/') {
+        if !is_safe_icon_segment(seg) {
+            return None;
+        }
+        segs.push(seg);
+    }
+    for dir in icon_dirs {
+        let current = dir.join(snap).join("current");
+        if !current.is_dir() {
+            continue;
+        }
+        let mut candidate = current;
+        for seg in &segs {
+            candidate.push(seg);
+        }
+        if is_usable_icon_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_snap_icon_in_dirs(
+    snap_name: &str,
+    stem: &str,
+    icon_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    if !is_safe_icon_segment(snap_name) || !is_safe_icon_segment(stem) {
+        return None;
+    }
+    let mut names = vec![stem, "icon"];
+    if snap_name != stem {
+        names.push(snap_name);
+    }
+    for dir in icon_dirs {
+        let gui_dir = dir.join(snap_name).join("current").join("meta").join("gui");
+        if !gui_dir.is_dir() {
+            continue;
+        }
+        for name in &names {
+            for ext in ["png", "svg"] {
+                let candidate = gui_dir.join(format!("{name}.{ext}"));
+                if is_usable_icon_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_icon_name_in_dirs_with_snap(
+    icon_value: &str,
+    icon_dirs: &[PathBuf],
+    snap_hint: Option<&str>,
+) -> Option<PathBuf> {
+    let trimmed = icon_value.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+
+    if let Some(rel) = trimmed
+        .strip_prefix("${SNAP}/")
+        .or_else(|| trimmed.strip_prefix("$SNAP/"))
+    {
+        return resolve_snap_placeholder_icon(rel, snap_hint, icon_dirs);
     }
 
     let as_path = Path::new(trimmed);
@@ -732,11 +1178,12 @@ fn resolve_icon_name_in_dirs(icon_value: &str, icon_dirs: &[PathBuf]) -> Option<
         .unwrap_or(trimmed);
 
     // Reject path traversal in relative icon names.
-    if stem.contains("..") || stem.contains('/') || stem.contains('\\') {
+    if !is_safe_icon_segment(stem) {
         return None;
     }
 
-    // 1. Standard hicolor sizes ordered by visual crispness around 48-64px.
+    // 1. Standard hicolor sizes ordered by visual crispness around 48-64px
+    //    (covers XDG icons, Flatpak exports/share/icons, and Snap desktop/icons).
     const HICOLOR_SUBDIRS: &[(&str, &str)] = &[
         ("hicolor/64x64/apps", "png"),
         ("hicolor/48x48/apps", "png"),
@@ -744,6 +1191,7 @@ fn resolve_icon_name_in_dirs(icon_value: &str, icon_dirs: &[PathBuf]) -> Option<
         ("hicolor/scalable/apps", "svg"),
         ("hicolor/96x96/apps", "png"),
         ("hicolor/256x256/apps", "png"),
+        ("hicolor/512x512/apps", "png"),
         ("hicolor/32x32/apps", "png"),
     ];
 
@@ -770,21 +1218,41 @@ fn resolve_icon_name_in_dirs(icon_value: &str, icon_dirs: &[PathBuf]) -> Option<
         }
     }
 
-    // 3. Fallback: scan top-level theme folders inside each icon_dir (depth 1 theme).
+    // 3. Snap package GUI icons under `<snap_root>/<snap>/current/meta/gui/`.
+    if let Some(snap) = snap_hint
+        && let Some(found) = resolve_snap_icon_in_dirs(snap, stem, icon_dirs)
+    {
+        return Some(found);
+    }
+    if let Some(found) = resolve_snap_icon_in_dirs(stem, stem, icon_dirs) {
+        return Some(found);
+    }
+
+    // 4. Fallback: scan top-level theme folders inside each icon_dir (depth 1 theme).
     for dir in icon_dirs {
+        if dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("snap"))
+        {
+            continue;
+        }
         let Ok(themes) = std::fs::read_dir(dir) else {
             continue;
         };
-        for theme in themes.flatten() {
-            let theme_path = theme.path();
-            if !theme_path.is_dir() {
-                continue;
-            }
+        let mut theme_paths: Vec<PathBuf> = themes
+            .flatten()
+            .map(|t| t.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        theme_paths.sort();
+        for theme_path in theme_paths {
             for (size_dir, ext) in [
                 ("64x64/apps", "png"),
                 ("48x48/apps", "png"),
                 ("128x128/apps", "png"),
                 ("scalable/apps", "svg"),
+                ("256x256/apps", "png"),
             ] {
                 let mut p = theme_path.clone();
                 for seg in size_dir.split('/') {
@@ -802,6 +1270,9 @@ fn resolve_icon_name_in_dirs(icon_value: &str, icon_dirs: &[PathBuf]) -> Option<
 }
 
 fn is_usable_icon_file(path: &Path) -> bool {
+    if has_parent_dir_component(path) {
+        return false;
+    }
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -1805,6 +2276,208 @@ mod tests {
         assert_eq!(resolved_svg, svg_path);
         let url_svg = load_image_file_cached(&resolved_svg, &cache_dir).unwrap();
         assert!(url_svg.starts_with("data:image/svg+xml;base64,"));
+    }
+
+    #[test]
+    fn linux_default_dirs_include_flatpak_snap_and_xdg_roots() {
+        let home = Path::new("/home/alice");
+        let desktop_dirs = default_linux_desktop_dirs_from(
+            Some(home),
+            None,
+            Some("/usr/share:/nix/var/nix/profiles/default/share:relative/ignored"),
+        );
+        assert!(desktop_dirs.contains(&home.join(".local/share/applications")));
+        assert!(
+            desktop_dirs.contains(&home.join(".local/share/flatpak/exports/share/applications"))
+        );
+        assert!(desktop_dirs.contains(&PathBuf::from(
+            "/var/lib/flatpak/exports/share/applications"
+        )));
+        assert!(desktop_dirs.contains(&PathBuf::from("/var/lib/snapd/desktop/applications")));
+        assert!(desktop_dirs.contains(&PathBuf::from("/usr/share/applications")));
+        assert!(desktop_dirs.contains(&PathBuf::from(
+            "/nix/var/nix/profiles/default/share/applications"
+        )));
+        assert!(
+            !desktop_dirs
+                .iter()
+                .any(|p| p.to_string_lossy().contains("relative"))
+        );
+
+        let icon_dirs = default_linux_icon_dirs_from(
+            Some(home),
+            Some(Path::new("/home/alice/.xdg-data")),
+            Some("/opt/share"),
+        );
+        assert!(icon_dirs.contains(&PathBuf::from("/home/alice/.xdg-data/icons")));
+        assert!(icon_dirs.contains(&home.join(".local/share/flatpak/exports/share/icons")));
+        assert!(icon_dirs.contains(&PathBuf::from("/var/lib/flatpak/exports/share/icons")));
+        assert!(icon_dirs.contains(&PathBuf::from("/var/lib/snapd/desktop/icons")));
+        assert!(icon_dirs.contains(&PathBuf::from("/usr/share/icons")));
+        assert!(icon_dirs.contains(&PathBuf::from("/usr/share/pixmaps")));
+        assert!(icon_dirs.contains(&PathBuf::from("/opt/share/icons")));
+        assert!(icon_dirs.contains(&PathBuf::from("/opt/share/pixmaps")));
+        assert!(icon_dirs.contains(&PathBuf::from("/snap")));
+    }
+
+    #[test]
+    fn linux_desktop_icon_resolves_flatpak_snap_appimage_and_rejects_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let png = encode_rgba_png(64, 64, &vec![0x33; 64 * 64 * 4]).unwrap();
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+
+        // 1. Flatpak exported .desktop (`Exec=/usr/bin/flatpak run ... com.vscodium.codium`)
+        //    resolving into user/system flatpak exports/share/icons/hicolor/128x128/apps/
+        let fp_desktop_dir = tmp.path().join("flatpak/exports/share/applications");
+        let fp_icon_dir = tmp.path().join("flatpak/exports/share/icons");
+        std::fs::create_dir_all(&fp_desktop_dir).unwrap();
+        std::fs::create_dir_all(fp_icon_dir.join("hicolor/128x128/apps")).unwrap();
+        let fp_icon = fp_icon_dir.join("hicolor/128x128/apps/com.vscodium.codium.png");
+        std::fs::write(&fp_icon, &png).unwrap();
+        std::fs::write(
+            fp_desktop_dir.join("com.vscodium.codium.desktop"),
+            "[Desktop Entry]\nName=VSCodium\nExec=/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=codium --file-forwarding com.vscodium.codium @@ %F @@\nIcon=com.vscodium.codium\nX-Flatpak=com.vscodium.codium\n",
+        )
+        .unwrap();
+
+        let resolved_fp = resolve_linux_desktop_icon(
+            Some(Path::new(
+                "/var/lib/flatpak/exports/bin/com.vscodium.codium",
+            )),
+            "vscodium",
+            "VSCodium",
+            std::slice::from_ref(&fp_desktop_dir),
+            std::slice::from_ref(&fp_icon_dir),
+        )
+        .expect("should resolve Flatpak icon via flatpak run / X-Flatpak");
+        assert_eq!(resolved_fp, fp_icon);
+
+        // 2. Snap .desktop with `${SNAP}/meta/gui/...` placeholder and `/var/lib/snapd/desktop/icons`
+        let snap_desktop_dir = tmp.path().join("var/lib/snapd/desktop/applications");
+        let snap_desktop_icons = tmp.path().join("var/lib/snapd/desktop/icons");
+        let snap_root = tmp.path().join("snap");
+        std::fs::create_dir_all(&snap_desktop_dir).unwrap();
+        std::fs::create_dir_all(&snap_desktop_icons).unwrap();
+        std::fs::create_dir_all(snap_root.join("code/current/meta/gui")).unwrap();
+        let snap_gui_icon = snap_root.join("code/current/meta/gui/com.visualstudio.code.png");
+        std::fs::write(&snap_gui_icon, &png).unwrap();
+        std::fs::write(
+            snap_desktop_dir.join("code_code.desktop"),
+            "[Desktop Entry]\nX-SnapInstanceName=code\nName=Visual Studio Code\nExec=env BAMF_DESKTOP_FILE_HINT=/var/lib/snapd/desktop/applications/code_code.desktop /snap/bin/code %F\nIcon=${SNAP}/meta/gui/com.visualstudio.code.png\n",
+        )
+        .unwrap();
+
+        let snap_icon_dirs = vec![snap_desktop_icons.clone(), snap_root.clone()];
+        let resolved_snap = resolve_linux_desktop_icon(
+            Some(Path::new("/snap/bin/code")),
+            "vscode",
+            "VS Code",
+            std::slice::from_ref(&snap_desktop_dir),
+            &snap_icon_dirs,
+        )
+        .expect("should resolve Snap ${SNAP}/meta/gui icon");
+        assert_eq!(resolved_snap, snap_gui_icon);
+
+        // 2b. Snap fallback without .desktop file resolving `/snap/<snap>/current/meta/gui/icon.svg`
+        std::fs::create_dir_all(snap_root.join("windsurf/current/meta/gui")).unwrap();
+        let snap_fallback_icon = snap_root.join("windsurf/current/meta/gui/icon.svg");
+        std::fs::write(&snap_fallback_icon, svg).unwrap();
+        let resolved_snap_fallback = resolve_linux_desktop_icon(
+            Some(Path::new("/snap/bin/windsurf")),
+            "windsurf",
+            "Windsurf",
+            &[],
+            &snap_icon_dirs,
+        )
+        .expect("should resolve Snap meta/gui fallback icon without .desktop");
+        assert_eq!(resolved_snap_fallback, snap_fallback_icon);
+
+        // 2c. Snap `/var/lib/snapd/desktop/icons` flat icon lookup
+        let snapd_flat_icon = snap_desktop_icons.join("antigravity.png");
+        std::fs::write(&snapd_flat_icon, &png).unwrap();
+        std::fs::write(
+            snap_desktop_dir.join("antigravity_antigravity.desktop"),
+            "[Desktop Entry]\nX-SnapInstanceName=antigravity\nName=Antigravity\nExec=/snap/bin/antigravity %U\nIcon=antigravity\n",
+        )
+        .unwrap();
+        let resolved_snapd_icon = resolve_linux_desktop_icon(
+            Some(Path::new("/snap/bin/antigravity")),
+            "google-antigravity",
+            "Google Antigravity",
+            std::slice::from_ref(&snap_desktop_dir),
+            &snap_icon_dirs,
+        )
+        .expect("should resolve icon from /var/lib/snapd/desktop/icons");
+        assert_eq!(resolved_snapd_icon, snapd_flat_icon);
+
+        // 3. AppImage sidecar icon without .desktop file
+        let appimage_dir = tmp.path().join("Applications");
+        std::fs::create_dir_all(&appimage_dir).unwrap();
+        let appimage_exe = appimage_dir.join("Cursor-0.45.2-x86_64.AppImage");
+        std::fs::write(&appimage_exe, b"fake-appimage").unwrap();
+        let sidecar_icon = appimage_dir.join("cursor.png");
+        std::fs::write(&sidecar_icon, &png).unwrap();
+
+        let resolved_appimage =
+            resolve_linux_desktop_icon(Some(&appimage_exe), "cursor", "Cursor", &[], &[])
+                .expect("should resolve AppImage sidecar icon");
+        assert_eq!(resolved_appimage, sidecar_icon);
+
+        // 4. Path traversal in Icon= (both relative and ${SNAP}/.. and absolute with ..) is rejected
+        let evil_desktop_dir = tmp.path().join("evil-desktop");
+        std::fs::create_dir_all(&evil_desktop_dir).unwrap();
+        let secret_png = tmp.path().join("secret.png");
+        std::fs::write(&secret_png, &png).unwrap();
+        let traversal_abs = evil_desktop_dir.join("../secret.png");
+        std::fs::write(
+            evil_desktop_dir.join("evil-rel.desktop"),
+            "[Desktop Entry]\nName=EvilRel\nExec=/usr/bin/evilrel\nIcon=../secret.png\n",
+        )
+        .unwrap();
+        std::fs::write(
+            evil_desktop_dir.join("evil-snap.desktop"),
+            "[Desktop Entry]\nX-SnapInstanceName=code\nName=EvilSnap\nExec=/snap/bin/code\nIcon=${SNAP}/../../secret.png\n",
+        )
+        .unwrap();
+        std::fs::write(
+            evil_desktop_dir.join("evil-abs.desktop"),
+            format!(
+                "[Desktop Entry]\nName=EvilAbs\nExec=/usr/bin/evilabs\nIcon={}\n",
+                traversal_abs.display()
+            ),
+        )
+        .unwrap();
+
+        assert!(
+            resolve_linux_desktop_icon(
+                Some(Path::new("/usr/bin/evilrel")),
+                "evilrel",
+                "EvilRel",
+                std::slice::from_ref(&evil_desktop_dir),
+                std::slice::from_ref(&fp_icon_dir),
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_linux_desktop_icon(
+                Some(Path::new("/snap/bin/evilcode")),
+                "evilcode",
+                "EvilSnap",
+                std::slice::from_ref(&evil_desktop_dir),
+                &snap_icon_dirs,
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_linux_desktop_icon(
+                Some(Path::new("/usr/bin/evilabs")),
+                "evilabs",
+                "EvilAbs",
+                std::slice::from_ref(&evil_desktop_dir),
+                &[],
+            )
+            .is_none()
+        );
     }
 
     #[test]

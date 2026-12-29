@@ -449,15 +449,36 @@ async fn spawn_mock_github_server(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn github_release_check_supports_pat_prereleases_and_verified_download() {
-    let stable_asset = if cfg!(target_os = "linux") {
-        "AgentAIProxy-v0.1.5-linux-x64.tar.gz"
+    let (stable_asset, rc_asset) = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        (
+            "AgentAIProxy-v0.1.5-linux-arm64.tar.gz",
+            "AgentAIProxy-v0.2.0-rc.1-linux-arm64.tar.gz",
+        )
+    } else if cfg!(target_os = "linux") {
+        (
+            "AgentAIProxy-v0.1.5-linux-x64.tar.gz",
+            "AgentAIProxy-v0.2.0-rc.1-linux-x64.tar.gz",
+        )
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        (
+            "AgentAIProxy-v0.1.5-macos-arm64.dmg",
+            "AgentAIProxy-v0.2.0-rc.1-macos-arm64.dmg",
+        )
+    } else if cfg!(target_os = "macos") {
+        (
+            "AgentAIProxy-v0.1.5-macos-x64.dmg",
+            "AgentAIProxy-v0.2.0-rc.1-macos-x64.dmg",
+        )
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        (
+            "AgentAIProxy-v0.1.5-windows-arm64.zip",
+            "AgentAIProxy-v0.2.0-rc.1-windows-arm64.zip",
+        )
     } else {
-        "AgentAIProxy-v0.1.5-windows-x64.zip"
-    };
-    let rc_asset = if cfg!(target_os = "linux") {
-        "AgentAIProxy-v0.2.0-rc.1-linux-x64.tar.gz"
-    } else {
-        "AgentAIProxy-v0.2.0-rc.1-windows-x64.zip"
+        (
+            "AgentAIProxy-v0.1.5-windows-x64.zip",
+            "AgentAIProxy-v0.2.0-rc.1-windows-x64.zip",
+        )
     };
     let payload = b"fake-zip-release-payload-bytes".to_vec();
     let digest = hex_sha256(&payload);
@@ -1321,6 +1342,146 @@ fn updater_target_matrix_strictly_filters_os_and_arch() {
         ),
         0
     );
+
+    // v0.7.0 multi-platform release asset names: strict (os, arch) matching and no .zip on Linux.
+    let v070_assets = [
+        "AgentAIProxy-v0.7.0-windows-x64.zip",
+        "AgentAIProxy-v0.7.0-linux-x64.tar.gz",
+        "AgentAIProxy-v0.7.0-linux-arm64.tar.gz",
+        "AgentAIProxy-v0.7.0-linux-x64.zip",
+        "AgentAIProxy-v0.7.0-linux-arm64.zip",
+        "AgentAIProxy-v0.7.0-linux.tar.gz",
+        "AgentAIProxy-v0.7.0-browser-extension.zip",
+        "SHA256SUMS.txt",
+    ];
+    let best_for = |os: &str, arch: &str| {
+        v070_assets
+            .iter()
+            .copied()
+            .filter(|a| score(a, os, arch) > 0)
+            .max_by_key(|a| score(a, os, arch))
+    };
+    assert_eq!(
+        best_for("linux", "x86_64"),
+        Some("AgentAIProxy-v0.7.0-linux-x64.tar.gz")
+    );
+    assert_eq!(
+        best_for("linux", "aarch64"),
+        Some("AgentAIProxy-v0.7.0-linux-arm64.tar.gz")
+    );
+    assert_eq!(
+        best_for("windows", "x86_64"),
+        Some("AgentAIProxy-v0.7.0-windows-x64.zip")
+    );
+
+    // Linux must never select .zip archives, wrong arch, or archless tarball on arm64.
+    assert_eq!(
+        score("AgentAIProxy-v0.7.0-linux-x64.zip", "linux", "x86_64"),
+        0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.7.0-linux-arm64.zip", "linux", "aarch64"),
+        0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.7.0-linux-x64.tar.gz", "linux", "aarch64"),
+        0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.7.0-linux-arm64.tar.gz", "linux", "x86_64"),
+        0
+    );
+    assert_eq!(
+        score("AgentAIProxy-v0.7.0-linux.tar.gz", "linux", "aarch64"),
+        0
+    );
+    assert_eq!(
+        score(
+            "AgentAIProxy-v0.7.0-linux-x64-arm64.tar.gz",
+            "linux",
+            "x86_64"
+        ),
+        0
+    );
+    assert_eq!(
+        score(
+            "AgentAIProxy-v0.7.0-linux-x64-arm64.tar.gz",
+            "linux",
+            "aarch64"
+        ),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn updater_v070_multi_asset_release_picks_exact_host_target() {
+    let release_json = serde_json::json!({
+        "tag_name": "v0.7.0",
+        "prerelease": false,
+        "draft": false,
+        "html_url": "https://github.com/br1ckzzz/AgentAIProxy/releases/tag/v0.7.0",
+        "body": "v0.7.0 multi-platform release",
+        "assets": [
+            {
+                "name": "AgentAIProxy-v0.7.0-browser-extension.zip",
+                "browser_download_url": "https://github.com/br1ckzzz/AgentAIProxy/releases/download/v0.7.0/AgentAIProxy-v0.7.0-browser-extension.zip"
+            },
+            {
+                "name": "AgentAIProxy-v0.7.0-windows-x64.zip",
+                "browser_download_url": "https://github.com/br1ckzzz/AgentAIProxy/releases/download/v0.7.0/AgentAIProxy-v0.7.0-windows-x64.zip"
+            },
+            {
+                "name": "AgentAIProxy-v0.7.0-linux-x64.tar.gz",
+                "browser_download_url": "https://github.com/br1ckzzz/AgentAIProxy/releases/download/v0.7.0/AgentAIProxy-v0.7.0-linux-x64.tar.gz"
+            },
+            {
+                "name": "AgentAIProxy-v0.7.0-linux-arm64.tar.gz",
+                "browser_download_url": "https://github.com/br1ckzzz/AgentAIProxy/releases/download/v0.7.0/AgentAIProxy-v0.7.0-linux-arm64.tar.gz"
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": "https://github.com/br1ckzzz/AgentAIProxy/releases/download/v0.7.0/SHA256SUMS.txt"
+            }
+        ]
+    });
+
+    let (base_url, _rec) = spawn_mock_github_server(vec![(
+        "/repos/br1ckzzz/AgentAIProxy/releases/latest",
+        MockResponse {
+            status: 200,
+            content_type: "application/json",
+            body: release_json.to_string().into_bytes(),
+        },
+    )])
+    .await;
+
+    let status = updater::check_github_release_with_base(
+        &base_url,
+        "br1ckzzz/AgentAIProxy",
+        "0.6.4",
+        false,
+        None,
+    )
+    .await;
+
+    assert!(
+        status.error.is_none(),
+        "unexpected error: {:?}",
+        status.error
+    );
+    assert!(status.update_available);
+    assert_eq!(status.latest_version.as_deref(), Some("v0.7.0"));
+
+    let expected_asset = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some("AgentAIProxy-v0.7.0-linux-x64.tar.gz")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some("AgentAIProxy-v0.7.0-linux-arm64.tar.gz")
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some("AgentAIProxy-v0.7.0-windows-x64.zip")
+    } else {
+        None
+    };
+    assert_eq!(status.asset_name.as_deref(), expected_asset);
 }
 
 #[test]
