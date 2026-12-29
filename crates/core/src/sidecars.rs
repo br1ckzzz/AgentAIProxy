@@ -111,8 +111,8 @@ const USQUE_CURRENT: PinnedArtifact = USQUE_LINUX_ARM64;
 ))]
 const USQUE_CURRENT: PinnedArtifact = USQUE_LINUX_AMD64;
 
-#[cfg(windows)]
-const PINNED_ARTIFACTS: &[PinnedArtifact] = &[
+/// Release-pinned `Windows x64` sidecar artifact manifest (`xray`, `wintun`, `wireproxy`, `usque`).
+pub const PINNED_ARTIFACTS_WINDOWS_AMD64: &[PinnedArtifact] = &[
     PinnedArtifact {
         id: "xray-core",
         kind: SidecarKind::Xray,
@@ -140,11 +140,11 @@ const PINNED_ARTIFACTS: &[PinnedArtifact] = &[
         archive_url: "https://github.com/bropines/awg-wireproxy/releases/download/v2.1.0/awg-wireproxy_2.1.0_windows_amd64.zip",
         archive_sha256: "6d86151aea7befce55ebb2a1b74e0ccaf553c4ae44f224a4e4ceb0c8362ebd40",
     },
-    USQUE_CURRENT,
+    USQUE_WINDOWS_AMD64,
 ];
 
-#[cfg(not(windows))]
-const PINNED_ARTIFACTS: &[PinnedArtifact] = &[
+/// Release-pinned `Linux x86_64` sidecar artifact manifest (`xray`, `wireproxy`, `usque`).
+pub const PINNED_ARTIFACTS_LINUX_AMD64: &[PinnedArtifact] = &[
     PinnedArtifact {
         id: "xray-core",
         kind: SidecarKind::Xray,
@@ -163,8 +163,69 @@ const PINNED_ARTIFACTS: &[PinnedArtifact] = &[
         archive_url: "https://github.com/bropines/awg-wireproxy/releases/download/v2.1.0/awg-wireproxy_2.1.0_linux_amd64.tar.gz",
         archive_sha256: "aa05dbc67198b56417334e4aa8bfca73cd23ba946eb70e1c7205b2319d618311",
     },
+    USQUE_LINUX_AMD64,
+];
+
+/// Release-pinned `Linux ARM64` (`aarch64`) sidecar artifact manifest (`xray`, `wireproxy`, `usque`).
+pub const PINNED_ARTIFACTS_LINUX_ARM64: &[PinnedArtifact] = &[
+    PinnedArtifact {
+        id: "xray-core",
+        kind: SidecarKind::Xray,
+        version: "v26.11.9",
+        file_name: "xray",
+        sha256: "c2d1e66a130556d32089adcf38202fcb6f9027e41fb456cc2cda9a5fabdc093a",
+        archive_url: "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-arm64-v8a.zip",
+        archive_sha256: "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be",
+    },
+    PinnedArtifact {
+        id: "awg-wireproxy",
+        kind: SidecarKind::Wireproxy,
+        version: "v2.1.0",
+        file_name: "wireproxy",
+        sha256: "1521605241633d55108ddd6c7af7323e0b2492d61b6179f7b5a9c83b35a1caa7",
+        archive_url: "https://github.com/bropines/awg-wireproxy/releases/download/v2.1.0/awg-wireproxy_2.1.0_linux_arm64.tar.gz",
+        archive_sha256: "e5fa9c2b675ba250af475ff84f7ef2cac8f61b0ffdb857e8e542fcf9728c6b60",
+    },
+    USQUE_LINUX_ARM64,
+];
+
+#[cfg(windows)]
+const PINNED_ARTIFACTS: &[PinnedArtifact] = &[
+    PINNED_ARTIFACTS_WINDOWS_AMD64[0],
+    PINNED_ARTIFACTS_WINDOWS_AMD64[1],
+    PINNED_ARTIFACTS_WINDOWS_AMD64[2],
     USQUE_CURRENT,
 ];
+
+#[cfg(all(not(windows), target_arch = "aarch64"))]
+const PINNED_ARTIFACTS: &[PinnedArtifact] = &[
+    PINNED_ARTIFACTS_LINUX_ARM64[0],
+    PINNED_ARTIFACTS_LINUX_ARM64[1],
+    USQUE_CURRENT,
+];
+
+#[cfg(all(not(windows), not(target_arch = "aarch64")))]
+const PINNED_ARTIFACTS: &[PinnedArtifact] = &[
+    PINNED_ARTIFACTS_LINUX_AMD64[0],
+    PINNED_ARTIFACTS_LINUX_AMD64[1],
+    USQUE_CURRENT,
+];
+
+/// Looks up the pinned sidecar manifest for a target OS/architecture pair.
+///
+/// Accepts Rust or Go OS/arch names (`"windows" | "linux"`,
+/// `"x86_64" | "amd64" | "x64" | "aarch64" | "arm64"`).
+pub fn pinned_artifacts_for_target(os: &str, arch: &str) -> Option<&'static [PinnedArtifact]> {
+    match (
+        os.trim().to_ascii_lowercase().as_str(),
+        arch.trim().to_ascii_lowercase().as_str(),
+    ) {
+        ("windows", "x86_64" | "amd64" | "x64") => Some(PINNED_ARTIFACTS_WINDOWS_AMD64),
+        ("linux", "x86_64" | "amd64" | "x64") => Some(PINNED_ARTIFACTS_LINUX_AMD64),
+        ("linux", "aarch64" | "arm64") => Some(PINNED_ARTIFACTS_LINUX_ARM64),
+        _ => None,
+    }
+}
 
 /// Looks up the pinned `Diniboy1123/usque v5.0.0` artifact for any of the 6 supported desktop targets.
 ///

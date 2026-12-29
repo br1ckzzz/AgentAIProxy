@@ -262,7 +262,7 @@ fn pinned_sidecars_contain_expected_xray_and_wintun_hashes() {
         assert_eq!(usque.file_name, "usque.exe");
         assert_eq!(usque.version, "v5.0.0");
     }
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_arch = "aarch64")))]
     {
         assert_eq!(artifacts.len(), 3);
         let xray = artifacts.iter().find(|a| a.id == "xray-core").unwrap();
@@ -278,6 +278,31 @@ fn pinned_sidecars_contain_expected_xray_and_wintun_hashes() {
         let usque = artifacts.iter().find(|a| a.id == "usque").unwrap();
         assert_eq!(usque.file_name, "usque");
         assert_eq!(usque.version, "v5.0.0");
+        assert_eq!(
+            usque.sha256,
+            "685eaae54fb08cbc4f4723032801b00ab519ab7216deaa28d9adf403c27f7084"
+        );
+    }
+    #[cfg(all(not(windows), target_arch = "aarch64"))]
+    {
+        assert_eq!(artifacts.len(), 3);
+        let xray = artifacts.iter().find(|a| a.id == "xray-core").unwrap();
+        assert_eq!(
+            xray.sha256,
+            "c2d1e66a130556d32089adcf38202fcb6f9027e41fb456cc2cda9a5fabdc093a"
+        );
+        let wireproxy = artifacts.iter().find(|a| a.id == "awg-wireproxy").unwrap();
+        assert_eq!(
+            wireproxy.sha256,
+            "1521605241633d55108ddd6c7af7323e0b2492d61b6179f7b5a9c83b35a1caa7"
+        );
+        let usque = artifacts.iter().find(|a| a.id == "usque").unwrap();
+        assert_eq!(usque.file_name, "usque");
+        assert_eq!(usque.version, "v5.0.0");
+        assert_eq!(
+            usque.sha256,
+            "4687a8aa4a1a7f897ffffffef8133ee34532b5713c9263601601678f8f320b4a"
+        );
     }
 
     let tmp = tempfile::tempdir().unwrap();
@@ -298,6 +323,110 @@ fn pinned_sidecars_contain_expected_xray_and_wintun_hashes() {
         )
         .unwrap()
     );
+}
+
+#[test]
+fn pinned_sidecars_for_target_covers_linux_x64_and_arm64() {
+    use agent_ai_proxy_core::sidecars::{
+        PINNED_ARTIFACTS_LINUX_AMD64, PINNED_ARTIFACTS_LINUX_ARM64, pinned_artifacts_for_target,
+    };
+
+    for arch in ["x86_64", "amd64", "x64"] {
+        let list = pinned_artifacts_for_target("linux", arch).expect("linux x64 manifest");
+        assert_eq!(list, PINNED_ARTIFACTS_LINUX_AMD64);
+        assert_eq!(list.len(), 3);
+
+        let xray = list.iter().find(|a| a.id == "xray-core").unwrap();
+        assert_eq!(xray.file_name, "xray");
+        assert_eq!(
+            xray.archive_url,
+            "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip"
+        );
+        assert_eq!(
+            xray.archive_sha256,
+            "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
+        );
+        assert_eq!(
+            xray.sha256,
+            "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d"
+        );
+
+        let wp = list.iter().find(|a| a.id == "awg-wireproxy").unwrap();
+        assert_eq!(wp.file_name, "wireproxy");
+        assert_eq!(
+            wp.archive_url,
+            "https://github.com/bropines/awg-wireproxy/releases/download/v2.1.0/awg-wireproxy_2.1.0_linux_amd64.tar.gz"
+        );
+        assert_eq!(
+            wp.archive_sha256,
+            "aa05dbc67198b56417334e4aa8bfca73cd23ba946eb70e1c7205b2319d618311"
+        );
+        assert_eq!(
+            wp.sha256,
+            "619f3e7b4aa6e9f6af38a826f30578d0e2eca9f932e93f518220884e9b7e10a6"
+        );
+
+        let usque = list.iter().find(|a| a.id == "usque").unwrap();
+        assert_eq!(usque.file_name, "usque");
+        assert_eq!(
+            usque.archive_sha256,
+            "5a59df1db181e4bb3b8f362534c033d5a547477656c231b6bea906b01ce7be72"
+        );
+        assert_eq!(
+            usque.sha256,
+            "685eaae54fb08cbc4f4723032801b00ab519ab7216deaa28d9adf403c27f7084"
+        );
+    }
+
+    for arch in ["aarch64", "arm64"] {
+        let list = pinned_artifacts_for_target("linux", arch).expect("linux arm64 manifest");
+        assert_eq!(list, PINNED_ARTIFACTS_LINUX_ARM64);
+        assert_eq!(list.len(), 3);
+
+        let xray = list.iter().find(|a| a.id == "xray-core").unwrap();
+        assert_eq!(xray.file_name, "xray");
+        assert_eq!(
+            xray.archive_url,
+            "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-arm64-v8a.zip"
+        );
+        assert_eq!(
+            xray.archive_sha256,
+            "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be"
+        );
+        assert_eq!(
+            xray.sha256,
+            "c2d1e66a130556d32089adcf38202fcb6f9027e41fb456cc2cda9a5fabdc093a"
+        );
+
+        let wp = list.iter().find(|a| a.id == "awg-wireproxy").unwrap();
+        assert_eq!(wp.file_name, "wireproxy");
+        assert_eq!(
+            wp.archive_url,
+            "https://github.com/bropines/awg-wireproxy/releases/download/v2.1.0/awg-wireproxy_2.1.0_linux_arm64.tar.gz"
+        );
+        assert_eq!(
+            wp.archive_sha256,
+            "e5fa9c2b675ba250af475ff84f7ef2cac8f61b0ffdb857e8e542fcf9728c6b60"
+        );
+        assert_eq!(
+            wp.sha256,
+            "1521605241633d55108ddd6c7af7323e0b2492d61b6179f7b5a9c83b35a1caa7"
+        );
+
+        let usque = list.iter().find(|a| a.id == "usque").unwrap();
+        assert_eq!(usque.file_name, "usque");
+        assert_eq!(
+            usque.archive_sha256,
+            "8139041c0eaf372c2dd5408c3be0bfee56b736d50aba4d03ef1856b135783531"
+        );
+        assert_eq!(
+            usque.sha256,
+            "4687a8aa4a1a7f897ffffffef8133ee34532b5713c9263601601678f8f320b4a"
+        );
+    }
+
+    assert!(pinned_artifacts_for_target("windows", "x64").is_some());
+    assert!(pinned_artifacts_for_target("linux", "riscv64").is_none());
 }
 
 #[test]

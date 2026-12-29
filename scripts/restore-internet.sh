@@ -4,16 +4,81 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+stop_owned_processes() {
+  local recovery_ran="$1"
+  local data_bin_dir="${XDG_DATA_HOME:-$HOME/.local/share}/AgentAIProxy/bin"
+  local script_bin_dir="${SCRIPT_DIR}/bin"
+  local pids=()
+
+  if [[ -d /proc ]]; then
+    local proc_dir pid exe base cmd
+    for proc_dir in /proc/[0-9]*; do
+      pid="${proc_dir#/proc/}"
+      [[ "$pid" == "$$" ]] && continue
+      if [[ "$EUID" -ne 0 && ! -O "$proc_dir" ]]; then
+        continue
+      fi
+      exe="$(readlink "$proc_dir/exe" 2>/dev/null || true)"
+      exe="${exe% (deleted)}"
+      [[ -n "$exe" ]] || continue
+      base="${exe##*/}"
+      cmd="$(tr '\0' ' ' < "$proc_dir/cmdline" 2>/dev/null || true)"
+
+      case "$base" in
+        AgentAIProxy|agent-ai-elevated-helper)
+          if [[ "$recovery_ran" -eq 0 ]]; then
+            pids+=("$pid")
+          fi
+          ;;
+        usque|xray|wireproxy)
+          if [[ "$exe" == "$script_bin_dir/"* || "$exe" == "$data_bin_dir/"* \
+             || "$exe" == *AgentAIProxy* || "$exe" == *agentaiproxy* \
+             || "$cmd" == *AgentAIProxy* || "$cmd" == *agentaiproxy* ]]; then
+            pids+=("$pid")
+          fi
+          ;;
+      esac
+    done
+  elif [[ "$recovery_ran" -eq 0 ]] && command -v pkill >/dev/null 2>&1; then
+    for name in AgentAIProxy agent-ai-elevated-helper; do
+      pkill -x "$name" >/dev/null 2>&1 || true
+    done
+    for name in usque xray wireproxy; do
+      pkill -f "${script_bin_dir}/${name}" >/dev/null 2>&1 || true
+      pkill -f "${data_bin_dir}/${name}" >/dev/null 2>&1 || true
+    done
+    return 0
+  fi
+
+  if [[ "${#pids[@]}" -gt 0 ]]; then
+    echo "--> Stopping AgentAIProxy-owned background processes (${pids[*]})"
+    kill "${pids[@]}" >/dev/null 2>&1 || true
+    sleep 0.2
+    for pid in "${pids[@]}"; do
+      if kill -0 "$pid" >/dev/null 2>&1; then
+        kill -9 "$pid" >/dev/null 2>&1 || true
+      fi
+    done
+  fi
+}
+
 echo "==> AgentAIProxy emergency internet recovery (Linux)"
 
 # 1. Run standalone Recovery binary (no WebKitGTK needed) or fallback to main binary --recover.
+RECOVERY_RAN=0
 if [[ -x "$SCRIPT_DIR/AgentAIProxy-Recovery" ]]; then
   echo "--> Running $SCRIPT_DIR/AgentAIProxy-Recovery --quiet"
   "$SCRIPT_DIR/AgentAIProxy-Recovery" --quiet || true
+  RECOVERY_RAN=1
 elif [[ -x "$SCRIPT_DIR/AgentAIProxy" ]]; then
   echo "--> Running $SCRIPT_DIR/AgentAIProxy --recover"
   "$SCRIPT_DIR/AgentAIProxy" --recover || true
+  RECOVERY_RAN=1
 fi
+
+# 1a. Best-effort scoped fallback cleanup for AgentAIProxy-owned sidecars (usque, xray, wireproxy)
+#     and main/helper binaries when AgentAIProxy-Recovery is unavailable.
+stop_owned_processes "$RECOVERY_RAN"
 
 # 1b. Clean up stale agentaiproxy0 TUN route/interface if left behind.
 if command -v ip >/dev/null 2>&1; then
