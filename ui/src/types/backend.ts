@@ -95,6 +95,42 @@ export interface LogEntry {
   message: string;
 }
 
+export type ProfileKind =
+  | { type: "direct" }
+  | { type: "smart_dns_only" }
+  | { type: "public_pool" }
+  | { type: "built_in_warp" }
+  | { type: string; [key: string]: unknown };
+
+export type ServiceRouteHealthState =
+  | "following_main"
+  | "starting"
+  | "healthy"
+  | "degraded"
+  | "failed"
+  | "paused"
+  | "smart_dns";
+
+export interface ServiceRouteStatusEntry {
+  group: AiServiceGroup;
+  profile_id?: string | null;
+  profile_name: string;
+  state: ServiceRouteHealthState;
+  exit_country?: string | null;
+  exit_ip?: string | null;
+  latency_ms?: number | null;
+  detail?: string | null;
+  last_checked_ms?: number | null;
+}
+
+export interface NodeStabilityEntry {
+  profile_id: string;
+  uptime_1h_pct?: number | null;
+  samples_1h: number;
+  uptime_24h_pct?: number | null;
+  samples_24h: number;
+}
+
 export interface ProxyProfileView {
   id: string;
   name: string;
@@ -200,6 +236,8 @@ export interface AppStateSnapshot {
   autostart_bypass_mode?: AutostartBypassMode;
   autostart_minimized?: boolean;
   service_route_overrides?: Partial<Record<AiServiceGroup, string>>;
+  service_route_statuses?: ServiceRouteStatusEntry[];
+  node_stability?: NodeStabilityEntry[];
 }
 
 export interface AntigravityModelQuota {
@@ -320,6 +358,7 @@ export interface AppEntry {
   configured: boolean;
   custom: boolean;
   chromium_flag_only: boolean;
+  icon_data_url?: string | null;
 }
 
 export interface SetupReport {
@@ -354,6 +393,7 @@ export type RouteTier =
   | "private_profile"
   | "direct_dpi"
   | "smart_dns_dpi"
+  | "built_in_warp"
   | "public_pool";
 
 export interface AutoRouteProgress {
@@ -417,6 +457,7 @@ export interface AutoRouteResult {
   target_label: string;
   probe: ServiceProbeResult;
   selected_tunnel: VerifiedTunnel | null;
+  selected_dns_id?: string | null;
   rolled_back: boolean;
   attempts: AutoRouteAttempt[];
 }

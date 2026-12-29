@@ -15,6 +15,7 @@ import {
   updateAppPaths,
   verifyRepairApp,
 } from "../api/tauri";
+import { AppIconSlot } from "../components/AppIconSlot";
 import { AutostartStrip } from "../components/AutostartStrip";
 import { HelpTip } from "../components/HelpTip";
 import { ModelResponseCard } from "../components/ModelResponseCard";
@@ -31,6 +32,7 @@ import type {
   RouteStateSnapshot,
   ServiceProbeResult,
 } from "../types/backend";
+import { humanizeMessage } from "../utils/humanizeError";
 import {
   formatAppFamily,
   formatCountryBadge,
@@ -581,9 +583,11 @@ export function AppsPage({
                       setSelectedId(app.id);
                     }}
                   >
-                    <div className="app-avatar" aria-hidden="true">
-                      {initials}
-                    </div>
+                    <AppIconSlot
+                      iconDataUrl={app.icon_data_url}
+                      monogram={initials}
+                      className="app-avatar"
+                    />
                     <div className="app-meta">
                       <span className="app-name">{app.display_name}</span>
                       <span className="app-sub">
@@ -992,7 +996,11 @@ export function AppsPage({
                       {formatCountryBadge(lastProbe.exit_country)}{" "}
                       {lastProbe.exit_ip ? `(${lastProbe.exit_ip})` : ""}
                     </div>
-                    {lastProbe.failure && <div style={{ marginTop: 4 }}>{lastProbe.failure}</div>}
+                    {lastProbe.failure && (
+                      <div style={{ marginTop: 4 }}>
+                        {humanizeMessage(lastProbe.failure, "error").explanation}
+                      </div>
+                    )}
                     {lastProbe.details.length > 0 && (
                       <ul style={{ margin: "6px 0 0 18px", padding: 0 }}>
                         {lastProbe.details.map((d) => {

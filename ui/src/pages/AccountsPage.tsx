@@ -14,8 +14,10 @@ import type {
   AntigravityAccount,
   AntigravityModelQuota,
   AntigravityQuotaGroup,
+  AntigravitySwitchResult,
   AppStateSnapshot,
 } from "../types/backend";
+import { humanizeError, humanizeMessage } from "../utils/humanizeError";
 
 interface AccountsPageProps {
   state: AppStateSnapshot;
@@ -423,6 +425,42 @@ function renderModelChip(m: AntigravityModelQuota) {
   );
 }
 
+export function isAccountActive(
+  acc: AntigravityAccount,
+  activeId: string | null | undefined,
+  allAccounts?: AntigravityAccount[],
+): boolean {
+  const needle = activeId?.trim();
+  if (!needle) return false;
+  if (acc.id === needle) return true;
+  if (allAccounts && allAccounts.some((a) => a.id === needle)) {
+    return false;
+  }
+  const lowNeedle = needle.toLowerCase();
+  if (acc.id.toLowerCase() === lowNeedle) return true;
+  return acc.email.trim().toLowerCase() === lowNeedle;
+}
+
+export function formatAccountSwitchToast(res: AntigravitySwitchResult): string {
+  const parts: string[] = [];
+  if (res.classic) {
+    parts.push(
+      res.classic.restarted_client
+        ? "Classic перезапущен"
+        : "Classic обновлён на лету (окно не закрывалось)",
+    );
+  }
+  if (res.ide) {
+    parts.push(
+      res.ide.restarted_client ? "IDE перезапущена" : "IDE обновлена",
+    );
+  }
+  if (parts.length > 0) {
+    return `Аккаунт переключён на ${res.email} (${parts.join("; ")}).`;
+  }
+  return `Аккаунт переключён на ${res.email}.`;
+}
+
 export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPageProps) {
   const [accounts, setAccounts] = useState<AntigravityAccount[]>(state.antigravity_accounts);
   const [switchTarget, setSwitchTarget] = useState<SwitchTargetOption>("classic");
@@ -556,11 +594,10 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
         target: switchTarget,
         allowRestartFallback: true,
       });
-      const notes = [res.classic?.detail, res.ide?.detail].filter(Boolean).join(" | ");
-      onNotify("success", notes || `Переключено на ${res.email}.`);
+      onNotify("success", formatAccountSwitchToast(res));
       await reloadAccounts();
     } catch (err) {
-      onNotify("error", String(err));
+      onNotify("error", humanizeError(err).explanation);
     } finally {
       setBusyKey(null);
     }
@@ -711,7 +748,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
       ) : (
         <div style={{ display: "grid", gap: "12px", flexShrink: 0, minWidth: 0 }}>
           {accounts.map((acc) => {
-            const isActive = state.active_antigravity_account_id === acc.id;
+            const isActive = isAccountActive(acc, state.active_antigravity_account_id, accounts);
             const info = acc.quota;
             const override = planOverrides[acc.id] ?? "auto";
             const plan = resolveAccountPlan(acc, override);
@@ -723,14 +760,18 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
             );
             const isExpanded = Boolean(expandedModels[acc.id]);
             const visibleError =
-              info?.error && !info.error.includes("401") ? info.error : null;
+              info?.error && !info.error.includes("401")
+                ? humanizeMessage(info.error, "warn").explanation
+                : null;
             const quotaGroups = sortQuotaGroups(info?.groups ?? []);
             const updatedLabel = formatUpdatedAgo(info?.fetched_at_ms);
 
             return (
               <section
                 key={acc.id}
-                className={`card${isActive ? " profile-card active" : ""}`}
+                className={`card account-card${isActive ? " profile-card active" : ""}`}
+                data-active={isActive ? "true" : "false"}
+                aria-current={isActive ? "true" : undefined}
                 style={{ flexShrink: 0 }}
               >
                 <div className="card-header" style={{ flexWrap: "wrap", gap: "10px" }}>
@@ -738,7 +779,12 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                     <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
                       <strong style={{ fontSize: "1rem" }}>{acc.email}</strong>
                       {acc.name && <span className="card-subtitle">({acc.name})</span>}
-                      {isActive && <span className="pill pill-success">Активный</span>}
+                      {isActive && (
+                        <span className="pill pill-success pill-active-account">
+                          <span className="active-account-dot" aria-hidden="true" />
+                          Активный
+                        </span>
+                      )}
                       {plan.label && <span className="pill pill-accent">Подписка: {plan.label}</span>}
                       {info?.token_expired === true && (
                         <span className="pill pill-warn" role="status">

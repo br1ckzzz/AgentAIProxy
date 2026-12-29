@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { launchApp, recoverInternet, setupApp, toggleSplitWintun } from "../api/tauri";
+import { AppIconSlot } from "../components/AppIconSlot";
 import { AutostartStrip } from "../components/AutostartStrip";
 import { ModelResponseCard } from "../components/ModelResponseCard";
 import type {
@@ -9,6 +10,7 @@ import type {
   RecoveryReport,
   RouteStateSnapshot,
 } from "../types/backend";
+import { humanizeError } from "../utils/humanizeError";
 import { appNeedsSplitTunnel, formatCountryBadge, formatLatency } from "../utils/uiHelpers";
 
 interface SimpleHomePageProps {
@@ -172,7 +174,7 @@ export function SimpleHomePage({
         } catch (tunErr) {
           onNotify(
             "warn",
-            `Для «${app.display_name}» не удалось включить Split-Tunnel TUN (${String(tunErr)}) — пробуем запуск через Proxy ENV.`,
+            `Для «${app.display_name}» не удалось включить Split-Tunnel TUN: ${humanizeError(tunErr, "warn").explanation} Пробуем запуск через Proxy ENV.`,
           );
         }
       }
@@ -368,9 +370,11 @@ export function SimpleHomePage({
                 key={app.id}
                 className={`simple-app-tile${app.configured ? " configured" : ""}`}
               >
-                <div className={`simple-app-badge fam-${app.family}`} aria-hidden="true">
-                  {appMonogram(app)}
-                </div>
+                <AppIconSlot
+                  iconDataUrl={app.icon_data_url}
+                  monogram={appMonogram(app)}
+                  className={`simple-app-badge fam-${app.family}`}
+                />
                 <div className="simple-app-meta">
                   <span className="simple-app-name" title={app.display_name}>
                     {app.display_name}

@@ -11,7 +11,9 @@ import type {
   DpiStrategy,
   LogEntry,
   LogLevel,
+  NodeStabilityEntry,
   ProbeFailureKind,
+  ProxyProfileView,
   RouteTier,
 } from "../types/backend";
 
@@ -750,9 +752,52 @@ export function formatRouteTier(tier: RouteTier): string {
     private_profile: "Приватный профиль",
     direct_dpi: "Напрямую + DPI-обход",
     smart_dns_dpi: "Smart DNS + DPI-обход",
+    built_in_warp: "Cloudflare WARP (AmneziaWG)",
     public_pool: "Публичный туннель",
   };
   return map[tier];
+}
+
+export function isBuiltInWarpProfile(
+  profile: Pick<ProxyProfileView, "id" | "kind_label">,
+): boolean {
+  const id = profile.id.trim().toLowerCase();
+  const kind = profile.kind_label.trim().toLowerCase();
+  return (
+    id === "builtin-warp" ||
+    id === "built-in-warp" ||
+    id === "built_in_warp" ||
+    kind === "builtinwarp" ||
+    kind === "built_in_warp"
+  );
+}
+
+export function formatNodeStability(
+  entry: NodeStabilityEntry | undefined,
+): { label: string; tone: "success" | "warn" | "danger"; title: string } | null {
+  if (!entry) return null;
+  const has24h = entry.samples_24h > 0 && entry.uptime_24h_pct !== null && entry.uptime_24h_pct !== undefined;
+  const has1h = entry.samples_1h > 0 && entry.uptime_1h_pct !== null && entry.uptime_1h_pct !== undefined;
+  if (!has24h && !has1h) return null;
+
+  const pct = has24h ? Math.round(entry.uptime_24h_pct as number) : Math.round(entry.uptime_1h_pct as number);
+  const label = has24h ? `${pct}% · 24ч` : `${pct}% · 1ч`;
+  const tone: "success" | "warn" | "danger" =
+    pct >= 95 ? "success" : pct >= 75 ? "warn" : "danger";
+
+  const titleParts: string[] = [];
+  if (has24h) {
+    titleParts.push(`${Math.round(entry.uptime_24h_pct as number)}% за 24ч (${entry.samples_24h} проб)`);
+  }
+  if (has1h) {
+    titleParts.push(`${Math.round(entry.uptime_1h_pct as number)}% за 1ч (${entry.samples_1h} проб)`);
+  }
+
+  return {
+    label,
+    tone,
+    title: `Стабильность узла: ${titleParts.join(", ")}`,
+  };
 }
 
 export function formatServiceLabel(service: AiService): string {

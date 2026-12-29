@@ -32,6 +32,7 @@ import type {
   SaveProfileInput,
   ScanProgress,
   ServiceProbeResult,
+  ServiceRouteStatusEntry,
   SetupReport,
   SidecarKind,
   SidecarStatus,
@@ -623,6 +624,21 @@ export const setServiceRouteOverride = (
   profileId: string | null,
 ): Promise<Partial<Record<AiServiceGroup, string>>> =>
   callBackend("set_service_route_override", { group, profileId }, () => ({}));
+
+export const probeServiceRoute = (
+  group: AiServiceGroup,
+): Promise<ServiceRouteStatusEntry> =>
+  callBackend("probe_service_route", { group }, () => ({
+    group,
+    profile_id: null,
+    profile_name: "Основной профиль",
+    state: "following_main",
+    exit_country: "NL",
+    exit_ip: "203.0.113.10",
+    latency_ms: 142,
+    detail: "Режим предпросмотра",
+    last_checked_ms: Date.now(),
+  }));
 
 export const saveBridgePorts = (
   bridgePort: number | null,
