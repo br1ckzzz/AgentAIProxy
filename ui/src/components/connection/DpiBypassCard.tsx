@@ -134,7 +134,7 @@ export function DpiBypassCard({
           </div>
         )}
 
-        {dpiMode === "external_packet_engine" && (
+        {dpiMode === "external_packet_engine" && platform !== "linux" && (
           <div className="field">
             <label htmlFor="dpi-preset">Пресет WinDivert (winws.exe)</label>
             <select
@@ -162,9 +162,9 @@ export function DpiBypassCard({
           onChange={(e) => onChangeAutoApplyLaunch(e.target.checked)}
         />
         <span>
-          При удачной проверке сразу включать системный маршрут (PAC Windows, переменные среды
-          прокси, обновление расширения браузера). Патчинг отдельных программ — вручную во вкладке
-          «Приложения».
+          {platform === "linux"
+            ? "При удачной проверке сразу включать системный маршрут (системный PAC GNOME/KDE, переменные среды прокси, обновление расширения браузера). Настройка отдельных программ — вручную во вкладке «Приложения»."
+            : "При удачной проверке сразу включать системный маршрут (PAC Windows, переменные среды прокси, обновление расширения браузера). Патчинг отдельных программ — вручную во вкладке «Приложения»."}
         </span>
       </label>
 

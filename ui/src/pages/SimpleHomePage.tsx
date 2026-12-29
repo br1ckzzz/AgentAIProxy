@@ -288,8 +288,12 @@ export function SimpleHomePage({
           await setupApp(app.id);
           autoConfigured = true;
           void onScanApps();
-        } catch {
-          // Proceed with direct proxy launch even if persistent setup is unsupported.
+        } catch (setupErr) {
+          onNotify(
+            "error",
+            `Не удалось настроить «${app.display_name}» перед запуском: ${humanizeError(setupErr).explanation}`,
+          );
+          return;
         }
       }
       let splitTunAutoEnabled = false;
@@ -341,7 +345,9 @@ export function SimpleHomePage({
       setRecoveryPreview(null);
       await Promise.all([onRefreshState(), onScanApps()]);
       if (report.succeeded) {
-        const hadProxyEnv = report.actions.some((a) => a.includes("HKCU\\Environment"));
+        const hadProxyEnv = report.actions.some(
+          (a) => a.includes("HKCU\\Environment") || a.includes("environment.d"),
+        );
         onNotify(
           "success",
           hadProxyEnv
@@ -661,7 +667,11 @@ export function SimpleHomePage({
               <span>Быстрый запуск программ</span>
               <HelpTip
                 label="Как работает быстрый запуск программ"
-                text="Запускает выбранную ИИ-программу через локальный мост :18080, при необходимости автоматически выполняет настройку ярлыка/конфига и включает Split-Tunnel TUN для MSIX/CLI-инструментов."
+                text={
+                  isLinux
+                    ? "Запускает выбранную ИИ-программу через локальный мост :18080, при необходимости автоматически выполняет настройку ярлыка/конфига и включает Split-Tunnel TUN для CLI-инструментов."
+                    : "Запускает выбранную ИИ-программу через локальный мост :18080, при необходимости автоматически выполняет настройку ярлыка/конфига и включает Split-Tunnel TUN для MSIX/CLI-инструментов."
+                }
               />
             </h2>
           </div>

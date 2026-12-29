@@ -26,15 +26,18 @@ const AI_SERVICES: AiService[] = ["antigravity", "gemini", "codex", "claude", "c
 
 interface DiagnosticsPageProps {
   selectedService: AiService;
+  platform?: string;
   onSelectService: (service: AiService) => void;
   onNotify: (kind: "info" | "success" | "warn" | "error", text: string) => void;
 }
 
 export function DiagnosticsPage({
   selectedService,
+  platform,
   onSelectService,
   onNotify,
 }: DiagnosticsPageProps) {
+  const isLinux = platform === "linux";
   const [busy, setBusy] = useState<string | null>(null);
   const [serviceProbe, setServiceProbe] = useState<ServiceProbeResult | null>(null);
   const [clientAudits, setClientAudits] = useState<ClientAuditItem[] | null>(null);
@@ -105,8 +108,16 @@ export function DiagnosticsPage({
     }
 
     if (nrptStatus) {
-      lines.push("[4] Проверка системного DNS (NRPT):");
-      lines.push(`  Правила в реестре: ${nrptStatus.rules_present ? "есть" : "не найдены"}`);
+      lines.push(
+        isLinux
+          ? "[4] Проверка системного Split-DNS (systemd-resolved):"
+          : "[4] Проверка системного DNS (NRPT):",
+      );
+      lines.push(
+        isLinux
+          ? `  Правила Split-DNS: ${nrptStatus.rules_present ? "есть" : "не найдены"}`
+          : `  Правила в реестре: ${nrptStatus.rules_present ? "есть" : "не найдены"}`,
+      );
       lines.push(`  Фактически применены (198.18.0.0/15): ${nrptStatus.effective ? "да" : "нет"}`);
       lines.push(
         `  Тест (${nrptStatus.test_domain}): ${nrptStatus.resolved_ips.length > 0 ? nrptStatus.resolved_ips.join(", ") : "—"}`,
@@ -120,12 +131,14 @@ export function DiagnosticsPage({
 
     if (!serviceProbe && !clientAudits && !conflicts && !nrptStatus) {
       lines.push(
-        "Нажмите «Проверить маршрут», «Проверить клиенты», «Браузеры, порт 53 и VPN» или «Проверить DNS (NRPT)» для запуска диагностики.",
+        isLinux
+          ? "Нажмите «Проверить маршрут», «Проверить клиенты», «Браузеры, порт 53 и VPN» или «Проверить Split-DNS» для запуска диагностики."
+          : "Нажмите «Проверить маршрут», «Проверить клиенты», «Браузеры, порт 53 и VPN» или «Проверить DNS (NRPT)» для запуска диагностики.",
       );
     }
 
     return redactPreviewText(lines.join("\n"));
-  }, [selectedService, serviceProbe, clientAudits, conflicts, nrptStatus]);
+  }, [isLinux, selectedService, serviceProbe, clientAudits, conflicts, nrptStatus]);
 
   const handleRunService = async () => {
     setBusy("service");
@@ -264,7 +277,11 @@ export function DiagnosticsPage({
             disabled={busy !== null}
             onClick={() => void handleCheckNrpt()}
           >
-            {busy === "nrpt" ? "Проверка…" : "Проверить DNS (NRPT)"}
+            {busy === "nrpt"
+              ? "Проверка…"
+              : isLinux
+                ? "Проверить Split-DNS"
+                : "Проверить DNS (NRPT)"}
           </button>
         </div>
       </div>
@@ -370,7 +387,11 @@ export function DiagnosticsPage({
 
               <div className="card">
                 <div className="toolbar">
-                  <strong>Проверка системного DNS (NRPT)</strong>
+                  <strong>
+                    {isLinux
+                      ? "Проверка системного Split-DNS (systemd-resolved)"
+                      : "Проверка системного DNS (NRPT)"}
+                  </strong>
                   {nrptStatus ? (
                     <span
                       className={`pill ${
@@ -394,7 +415,8 @@ export function DiagnosticsPage({
                 {nrptStatus ? (
                   <div style={{ fontSize: 12.5, color: "var(--text-secondary)", display: "flex", flexDirection: "column", gap: 4 }}>
                     <div>
-                      Правила в реестре: <strong>{nrptStatus.rules_present ? "есть" : "не найдены"}</strong>
+                      {isLinux ? "Правила Split-DNS:" : "Правила в реестре:"}{" "}
+                      <strong>{nrptStatus.rules_present ? "есть" : "не найдены"}</strong>
                     </div>
                     <div>
                       Подсеть 198.18.0.0/15:{" "}
@@ -422,8 +444,9 @@ export function DiagnosticsPage({
                   </div>
                 ) : (
                   <div className="card-subtitle">
-                    Нажмите «Проверить DNS (NRPT)», чтобы убедиться, что правила в реестре реально
-                    работают и направляют ИИ-домены в 198.18.0.0/15.
+                    {isLinux
+                      ? "Нажмите «Проверить Split-DNS», чтобы убедиться, что правила systemd-resolved работают и направляют ИИ-домены в 198.18.0.0/15."
+                      : "Нажмите «Проверить DNS (NRPT)», чтобы убедиться, что правила в реестре реально работают и направляют ИИ-домены в 198.18.0.0/15."}
                   </div>
                 )}
               </div>

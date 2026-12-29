@@ -5,6 +5,7 @@ interface SidebarProps {
   uiMode?: UiMode;
   activeTab: TabId;
   onSelectTab: (tab: TabId) => void;
+  platform?: string;
   theme?: ThemeMode;
   onChangeTheme?: (theme: ThemeMode) => void;
   version: string;
@@ -123,6 +124,7 @@ export function Sidebar({
   uiMode = "simple",
   activeTab,
   onSelectTab,
+  platform,
   version,
   updateStatus,
   checkingUpdate,
@@ -150,6 +152,7 @@ export function Sidebar({
   const [showPat, setShowPat] = useState(false);
   const [savingPat, setSavingPat] = useState(false);
 
+  const isLinux = platform === "linux";
   const hasUpdate = Boolean(updateStatus?.update_available && !updateStatus?.error);
   const lastCheckedLabel =
     updateStatus && updateStatus.checked_at_unix > 0
@@ -304,7 +307,9 @@ export function Sidebar({
                 </span>
               )}
               {githubPatConfigured && (
-                <span className="pill pill-success">GitHub PAT сохранён (DPAPI)</span>
+                <span className="pill pill-success">
+                  {isLinux ? "GitHub PAT сохранён (ChaCha20)" : "GitHub PAT сохранён (DPAPI)"}
+                </span>
               )}
             </div>
             <div style={{ fontSize: "11.5px", color: "var(--muted)", marginTop: -4 }}>
@@ -347,7 +352,9 @@ export function Sidebar({
                 </button>
               </div>
               <span style={{ fontSize: "11.5px", color: "var(--muted)" }}>
-                Хранится в зашифрованном виде через Windows DPAPI и никогда не отображается обратно.
+                {isLinux
+                  ? "Хранится в зашифрованном виде в локальном хранилище (ChaCha20) и никогда не отображается обратно."
+                  : "Хранится в зашифрованном виде через Windows DPAPI и никогда не отображается обратно."}
               </span>
             </div>
 

@@ -2,6 +2,7 @@ import type { SidecarKind, SidecarStatus } from "../../types/backend";
 import { HelpTip } from "../HelpTip";
 
 export interface AdvancedRoutingCardProps {
+  platform?: string;
   advancedOpen: boolean;
   onToggleOpen: () => void;
   sidecars: SidecarStatus[];
@@ -35,6 +36,7 @@ export interface AdvancedRoutingCardProps {
 }
 
 export function AdvancedRoutingCard({
+  platform,
   advancedOpen,
   onToggleOpen,
   sidecars,
@@ -66,6 +68,7 @@ export function AdvancedRoutingCard({
   onSaveBridgePorts,
   onSaveAdvanced,
 }: AdvancedRoutingCardProps) {
+  const isLinux = platform === "linux";
   return (
     <section className="card">
       <button
@@ -151,24 +154,37 @@ export function AdvancedRoutingCard({
             <div className="switch-card">
               <div className="switch-card-info">
                 <span className="switch-card-title field-label-inline">
-                  <span>Переменные среды прокси Windows (опционально)</span>
+                  <span>
+                    {isLinux
+                      ? "Переменные среды прокси (~/.config/environment.d, опционально)"
+                      : "Переменные среды прокси Windows (опционально)"}
+                  </span>
                   <HelpTip
                     label="Зачем нужны глобальные переменные HTTP_PROXY/HTTPS_PROXY"
-                    text="Выключено по умолчанию: программы, запущенные через AgentAIProxy, получают прокси изолированно. Включайте только для консольных ИИ-утилит, запускаемых вручную без AgentAIProxy — глобальный Proxy ENV затрагивает все новые программы в Windows."
+                    text={
+                      isLinux
+                        ? "Выключено по умолчанию: программы, запущенные через AgentAIProxy, получают прокси изолированно. Включайте только для консольных ИИ-утилит, запускаемых вручную без AgentAIProxy — глобальный Proxy ENV затрагивает новые программы в пользовательской сессии Linux."
+                        : "Выключено по умолчанию: программы, запущенные через AgentAIProxy, получают прокси изолированно. Включайте только для консольных ИИ-утилит, запускаемых вручную без AgentAIProxy — глобальный Proxy ENV затрагивает все новые программы в Windows."
+                    }
                   />
                 </span>
                 <span className="switch-card-desc">
                   По умолчанию выкл., чтобы браузеры и лишние программы не шли в мост. Включение
                   запишет <span className="mono">HTTP_PROXY</span> /{" "}
                   <span className="mono">HTTPS_PROXY</span> в{" "}
-                  <span className="mono">HKCU\Environment</span>.
+                  <span className="mono">
+                    {isLinux ? "~/.config/environment.d/99-agentaiproxy.conf" : "HKCU\\Environment"}
+                  </span>
+                  .
                 </span>
               </div>
               <button
                 type="button"
                 role="switch"
                 aria-checked={windowsProxyEnvEnabled}
-                aria-label="Переменные среды прокси Windows"
+                aria-label={
+                  isLinux ? "Переменные среды прокси Linux" : "Переменные среды прокси Windows"
+                }
                 className={`toggle${windowsProxyEnvEnabled ? " on" : ""}`}
                 disabled={isBusy}
                 onClick={onToggleWindowsProxyEnv}
@@ -236,7 +252,11 @@ export function AdvancedRoutingCard({
               <textarea
                 id="rules-wintun-exes"
                 className="textarea"
-                placeholder={"Пусто: все ИИ-программы (браузеры, Steam, Discord, Telegram обходят TUN напрямую)\nИли укажите список: codex*.exe, claude*.exe, !docker.exe"}
+                placeholder={
+                  isLinux
+                    ? "Пусто: все ИИ-программы (браузеры, Steam, Discord, Telegram обходят TUN напрямую)\nИли укажите список: codex*, claude*, !docker"
+                    : "Пусто: все ИИ-программы (браузеры, Steam, Discord, Telegram обходят TUN напрямую)\nИли укажите список: codex*.exe, claude*.exe, !docker.exe"
+                }
                 value={wintunExesText}
                 onChange={(e) => onChangeWintunExesText(e.target.value)}
               />
@@ -247,22 +267,39 @@ export function AdvancedRoutingCard({
                   disabled={isBusy}
                   onClick={() =>
                     onChangeWintunExesText(
-                      [
-                        "codex*.exe",
-                        "ChatGPT.exe",
-                        "Antigravity.exe",
-                        "language_server*.exe",
-                        "claude*.exe",
-                        "Cursor.exe",
-                        "Code.exe",
-                        "Windsurf.exe",
-                        "VSCodium.exe",
-                        "msedgewebview2.exe",
-                        "node.exe",
-                        "python.exe",
-                        "git.exe",
-                        "gemini.exe",
-                      ].join("\n"),
+                      (isLinux
+                        ? [
+                            "codex*",
+                            "chatgpt",
+                            "antigravity",
+                            "language_server*",
+                            "claude*",
+                            "cursor",
+                            "code",
+                            "windsurf",
+                            "vscodium",
+                            "node",
+                            "python3",
+                            "git",
+                            "gemini",
+                          ]
+                        : [
+                            "codex*.exe",
+                            "ChatGPT.exe",
+                            "Antigravity.exe",
+                            "language_server*.exe",
+                            "claude*.exe",
+                            "Cursor.exe",
+                            "Code.exe",
+                            "Windsurf.exe",
+                            "VSCodium.exe",
+                            "msedgewebview2.exe",
+                            "node.exe",
+                            "python.exe",
+                            "git.exe",
+                            "gemini.exe",
+                          ]
+                      ).join("\n"),
                     )
                   }
                 >

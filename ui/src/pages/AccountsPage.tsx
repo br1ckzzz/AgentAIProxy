@@ -86,10 +86,10 @@ function saveHideLegacy(val: boolean) {
   }
 }
 
-function sourceLabel(source: string): string {
+function sourceLabel(source: string, isLinux = false): string {
   switch (source) {
     case "classic":
-      return "Classic (Credential Manager)";
+      return isLinux ? "Classic (Secret Service)" : "Classic (Credential Manager)";
     case "ide":
       return "Antigravity IDE (SQLite)";
     case "antigravity_manager_db":
@@ -632,8 +632,10 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
               Смена Google-аккаунта на лету: в Antigravity Classic обновляются ключи{" "}
               <code>gemini:antigravity-unified</code> и <code>gemini:antigravity</code> и
               перезапускается только фоновый <code>language_server</code> (окно не закрывается), в
-              Antigravity IDE база <code>state.vscdb</code> обновляется с безопасным перезапуском.
-              Токены шифруются через DPAPI.
+              Antigravity IDE база <code>state.vscdb</code> обновляется с безопасным перезапуском.{" "}
+              {state.platform === "linux"
+                ? "Токены шифруются локально (ChaCha20)."
+                : "Токены шифруются через DPAPI."}
             </p>
           </div>
           <div className="toolbar-group" style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
@@ -791,7 +793,7 @@ export function AccountsPage({ state, onRefreshState, onNotify }: AccountsPagePr
                           Квоты из кэша ({formatCacheDate(info.fetched_at_ms)}) — токен истёк
                         </span>
                       )}
-                      <span className="pill">{sourceLabel(acc.source)}</span>
+                      <span className="pill">{sourceLabel(acc.source, state.platform === "linux")}</span>
                     </div>
                     {(acc.project_id || updatedLabel) && (
                       <div

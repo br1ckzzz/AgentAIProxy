@@ -554,7 +554,9 @@ export function AppsPage({
       setRecoveryPreview(null);
       await Promise.all([onRefreshState(), onScanApps()]);
       if (report.succeeded) {
-        const hadProxyEnv = report.actions.some((a) => a.includes("HKCU\\Environment"));
+        const hadProxyEnv = report.actions.some(
+          (a) => a.includes("HKCU\\Environment") || a.includes("environment.d"),
+        );
         onNotify(
           "success",
           hadProxyEnv
@@ -632,6 +634,7 @@ export function AppsPage({
       <div className="extended-top-bento">
         <RouteBanner
           route={route}
+          platform={platform}
           selectedService={selectedService}
           onSelectService={onSelectService}
           autoRouting={autoRouting}
@@ -834,7 +837,11 @@ export function AppsPage({
             </button>
             <HelpTip
               label="Когда нажимать «Восстановить интернет»"
-              text="Аварийный сброс: вернёт обычные настройки прокси и DNS Windows, если что-то в сети перестало открываться."
+              text={
+                isLinux
+                  ? "Аварийный сброс: вернёт обычные настройки прокси и DNS Linux, если что-то в сети перестало открываться."
+                  : "Аварийный сброс: вернёт обычные настройки прокси и DNS Windows, если что-то в сети перестало открываться."
+              }
             />
           </div>
           <button
@@ -1018,14 +1025,29 @@ export function AppsPage({
                   </button>
                   <HelpTip
                     label="Что делает «Настроить запуск»"
-                    text="Прописывает локальный мост в конфиг или ярлык программы с резервной копией, не изменяя её .exe-файл. Откат доступен одной кнопкой."
+                    text={
+                      isLinux
+                        ? "Прописывает локальный мост в конфиг или пользовательский .desktop-ярлык с резервной копией, не изменяя бинарные файлы программы. Откат доступен одной кнопкой."
+                        : "Прописывает локальный мост в конфиг или ярлык программы с резервной копией, не изменяя её .exe-файл. Откат доступен одной кнопкой."
+                    }
                   />
 
                   <button
                     type="button"
                     className="btn btn-success"
-                    disabled={busyAction !== null || !selectedApp.installed || !routeReady}
-                    title={!routeReady ? routeNotReadyReason : undefined}
+                    disabled={
+                      busyAction !== null ||
+                      !selectedApp.installed ||
+                      !selectedApp.configured ||
+                      !routeReady
+                    }
+                    title={
+                      !selectedApp.configured
+                        ? "Сначала нажмите «Настроить запуск»"
+                        : !routeReady
+                          ? routeNotReadyReason
+                          : undefined
+                    }
                     onClick={() =>
                       void runSelectedAction("launch", async () => {
                         let preflightNote: string | null = null;
@@ -1208,22 +1230,24 @@ export function AppsPage({
                     </div>
                     <div className="inline-alert warn" role="note" style={{ fontSize: 11.5 }}>
                       <strong>Внимание:</strong> Отключает HTTP_PROXY/HTTPS_PROXY/NODE_USE_ENV_PROXY —
-                      ломает дочерние процессы (например, codex.exe и список проектов в Codex Desktop).
+                      ломает дочерние процессы (например, {isLinux ? "codex" : "codex.exe"} и список проектов в Codex Desktop).
                     </div>
                   </div>
                 )}
 
                 {selectedApp.family === "codex" && (
                   <div className="inline-alert warn" style={{ fontSize: 12 }}>
-                    <strong>Подсказка для Codex (Windows Sandbox):</strong> в обычном режиме
-                    песочницы (<span className="mono">Workspace-write</span>) дочерние команды{" "}
+                    <strong>
+                      {isLinux ? "Подсказка для Codex (Sandbox):" : "Подсказка для Codex (Windows Sandbox):"}
+                    </strong>{" "}
+                    в обычном режиме песочницы (<span className="mono">Workspace-write</span>) дочерние команды{" "}
                     <span className="mono">git</span> не имеют доступа к{" "}
                     <span className="mono">127.0.0.1</span> и пользовательским папкам. Для
                     установки скиллов/пакетов переключите сессию Codex в режим{" "}
                     <strong>Full access</strong> или включите галочку{" "}
                     <span className="mono">--proxy-server</span> без{" "}
                     <span className="mono">HTTP_PROXY</span> / режим{" "}
-                    <strong>Split-Tunnel Wintun</strong>.
+                    <strong>{isLinux ? "Split-Tunnel TUN" : "Split-Tunnel Wintun"}</strong>.
                   </div>
                 )}
 
@@ -1257,7 +1281,11 @@ export function AppsPage({
                         id="selected-app-cfg"
                         className="input mono"
                         disabled={busyAction !== null || selectedApp.configured}
-                        placeholder="Например, C:\Users\...\settings.json"
+                        placeholder={
+                          isLinux
+                            ? "Например, ~/.config/Cursor/User/settings.json"
+                            : "Например, C:\\Users\\...\\settings.json"
+                        }
                         value={editConfigPath}
                         onChange={(e) => setEditConfigPath(e.target.value)}
                       />
@@ -1302,10 +1330,22 @@ export function AppsPage({
                 )}
 
                 <div className="inline-alert">
-                  Настройка изменяет только пользовательские ярлыки (`.lnk`), CLI-обёртки в{" "}
-                  <span className="mono">%LOCALAPPDATA%\AgentAIProxy\shims</span> и настройки
-                  прокси в конфигах IDE с резервной копией SHA-256. Исполняемые файлы сторонних
-                  программ не модифицируются.
+                  {isLinux ? (
+                    <>
+                      Настройка изменяет только пользовательские ярлыки (
+                      <span className="mono">~/.local/share/applications/*.desktop</span>),
+                      CLI-обёртки в <span className="mono">~/.local/share/AgentAIProxy/shims</span>{" "}
+                      и настройки прокси в конфигах IDE с резервной копией SHA-256. Исполняемые
+                      файлы сторонних программ не модифицируются.
+                    </>
+                  ) : (
+                    <>
+                      Настройка изменяет только пользовательские ярлыки (`.lnk`), CLI-обёртки в{" "}
+                      <span className="mono">%LOCALAPPDATA%\AgentAIProxy\shims</span> и настройки
+                      прокси в конфигах IDE с резервной копией SHA-256. Исполняемые файлы сторонних
+                      программ не модифицируются.
+                    </>
+                  )}
                 </div>
 
                 {selectedApp.is_msix && (
@@ -1422,12 +1462,16 @@ export function AppsPage({
             </div>
 
             <div className="field">
-              <label htmlFor="custom-app-exe">Путь к исполняемому файлу (.exe / .cmd)</label>
+              <label htmlFor="custom-app-exe">
+                {isLinux
+                  ? "Путь к исполняемому файлу (бинарник / .AppImage / .sh)"
+                  : "Путь к исполняемому файлу (.exe / .cmd)"}
+              </label>
               <div className="input-with-btn">
                 <input
                   id="custom-app-exe"
                   className="input mono"
-                  placeholder="C:\Path\To\App.exe"
+                  placeholder={isLinux ? "/usr/bin/app или ~/Applications/App.AppImage" : "C:\\Path\\To\\App.exe"}
                   value={customExePath}
                   onChange={(e) => setCustomExePath(e.target.value)}
                 />
@@ -1448,7 +1492,7 @@ export function AppsPage({
                 <input
                   id="custom-app-cfg"
                   className="input mono"
-                  placeholder="C:\Users\...\settings.json"
+                  placeholder={isLinux ? "~/.config/app/settings.json" : "C:\\Users\\...\\settings.json"}
                   value={customConfigPath}
                   onChange={(e) => setCustomConfigPath(e.target.value)}
                 />

@@ -137,6 +137,21 @@ const ERROR_RULES: readonly ErrorPatternRule[] = [
   },
   {
     test: (low) =>
+      (low.includes("resolvectl") || low.includes("systemd-resolved")) &&
+      (low.includes("fail") ||
+        low.includes("error") ||
+        low.includes("ошибк") ||
+        low.includes("denied") ||
+        low.includes("not found") ||
+        low.includes("inactive") ||
+        low.includes("не применил") ||
+        low.includes("сбой")),
+    title: "Ошибка системного Split-DNS (systemd-resolved)",
+    explanation:
+      "Правила Split-DNS не применились через systemd-resolved. Проверьте конфликт со сторонним DNS/VPN в разделе «Диагностика» или используйте режим системного PAC без TUN.",
+  },
+  {
+    test: (low) =>
       /\bnrpt\b/.test(low) &&
       (low.includes("не применил") ||
         low.includes("ошибк") ||

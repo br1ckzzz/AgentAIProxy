@@ -31,6 +31,7 @@ interface DnsPageProps {
   servers: DnsServerConfig[];
   activeDnsId: string | null;
   systemNrptEnabled: boolean;
+  platform?: string;
   benchRows: Record<string, DnsBenchRow>;
   benchmarking: boolean;
   onStartBenchmark: (serverIds?: string[], verifyApi?: boolean) => Promise<DnsBenchRow[]>;
@@ -56,6 +57,7 @@ export function DnsPage({
   servers,
   activeDnsId,
   systemNrptEnabled,
+  platform,
   benchRows,
   benchmarking,
   onStartBenchmark,
@@ -63,6 +65,7 @@ export function DnsPage({
   onRefreshState,
   onNotify,
 }: DnsPageProps) {
+  const isLinux = platform === "linux";
   const [verifyApi, setVerifyApi] = useState(false);
   const [sortByBench, setSortByBench] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -285,7 +288,10 @@ export function DnsPage({
       setResetModalOpen(false);
       setResetConfirmChecked(false);
       await onRefreshState();
-      onNotify("success", msg || "Полный сброс DNS и NRPT выполнен.");
+      onNotify(
+        "success",
+        msg || (isLinux ? "Полный сброс системного DNS выполнен." : "Полный сброс DNS и NRPT выполнен."),
+      );
     } catch (err) {
       onNotify("error", String(err));
     } finally {
@@ -315,7 +321,11 @@ export function DnsPage({
               <span>DNS-серверы и встроенный замер скорости</span>
               <HelpTip
                 label="Как используются DNS-серверы из списка"
-                text="Зашифрованные DNS (DoH / DoT / DoQ, включая Lunemi и Comss) используются для режима «Smart DNS + DPI», замера скорости и NRPT. При работе через VLESS, AmneziaWG или HTTP/SOCKS5h домены резолвятся на удалённом сервере и не нагружают этот список."
+                text={
+                  isLinux
+                    ? "Зашифрованные DNS (DoH / DoT / DoQ, включая Lunemi и Comss) используются для режима «Smart DNS + DPI», замера скорости и Split-DNS (systemd-resolved). При работе через VLESS, AmneziaWG или HTTP/SOCKS5h домены резолвятся на удалённом сервере и не нагружают этот список."
+                    : "Зашифрованные DNS (DoH / DoT / DoQ, включая Lunemi и Comss) используются для режима «Smart DNS + DPI», замера скорости и NRPT. При работе через VLESS, AmneziaWG или HTTP/SOCKS5h домены резолвятся на удалённом сервере и не нагружают этот список."
+                }
               />
             </h2>
             <p className="card-subtitle">
@@ -602,14 +612,17 @@ export function DnsPage({
         </div>
       </section>
 
-      {/* Windows DNS / NRPT Card */}
+      {/* System DNS (NRPT / systemd-resolved) Card */}
       <section className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">DNS в Windows</h2>
+            <h2 className="card-title">
+              {isLinux ? "Системный Split-DNS (systemd-resolved)" : "DNS в Windows"}
+            </h2>
             <p className="card-subtitle">
-              Сессионный NRPT перенаправляет только ИИ-домены и автоматически снимается при выходе
-              или сбое. Перед любыми изменениями создаётся снимок для отката.
+              {isLinux
+                ? "Сессионный Split-DNS через systemd-resolved (agentaiproxy0) перенаправляет только ИИ-домены и автоматически откатывается при выходе или сбое. Перед изменениями создаётся снимок для отката."
+                : "Сессионный NRPT перенаправляет только ИИ-домены и автоматически снимается при выходе или сбое. Перед любыми изменениями создаётся снимок для отката."}
             </p>
           </div>
         </div>
@@ -617,22 +630,35 @@ export function DnsPage({
         <div className="switch-card">
           <div className="switch-card-info">
             <span className="switch-card-title field-label-inline">
-              <span>Включить DNS для ИИ (NRPT)</span>
+              <span>
+                {isLinux ? "Включить Split-DNS для ИИ (systemd-resolved)" : "Включить DNS для ИИ (NRPT)"}
+              </span>
               <HelpTip
-                label="Что делает системный DNS для ИИ (NRPT)"
-                text="Настраивает правила Windows NRPT только для ИИ-доменов — обычный интернет и DNS вашего Wi-Fi/Ethernet не меняются, а при выходе правила удаляются автоматически."
+                label={
+                  isLinux
+                    ? "Что делает системный Split-DNS для ИИ"
+                    : "Что делает системный DNS для ИИ (NRPT)"
+                }
+                text={
+                  isLinux
+                    ? "Настраивает Split-DNS (resolvectl) на интерфейсе agentaiproxy0 только для ИИ-доменов — обычный интернет и DNS вашего Wi-Fi/Ethernet не меняются, а при выходе выполняется revert и сброс кэша."
+                    : "Настраивает правила Windows NRPT только для ИИ-доменов — обычный интернет и DNS вашего Wi-Fi/Ethernet не меняются, а при выходе правила удаляются автоматически."
+                }
               />
             </span>
             <span className="switch-card-desc">
-              Создаёт правила NRPT только для ИИ-доменов (обычный интернет и DNS Wi-Fi/Ethernet не
-              затрагиваются). При закрытии приложения правила удаляются автоматически.
+              {isLinux
+                ? "Создаёт правила Split-DNS только для ИИ-доменов (обычный интернет и DNS Wi-Fi/Ethernet не затрагиваются). При закрытии приложения правила откатываются автоматически."
+                : "Создаёт правила NRPT только для ИИ-доменов (обычный интернет и DNS Wi-Fi/Ethernet не затрагиваются). При закрытии приложения правила удаляются автоматически."}
             </span>
           </div>
           <button
             type="button"
             role="switch"
             aria-checked={systemNrptEnabled}
-            aria-label="Включить DNS для ИИ (NRPT)"
+            aria-label={
+              isLinux ? "Включить Split-DNS для ИИ (systemd-resolved)" : "Включить DNS для ИИ (NRPT)"
+            }
             className={`toggle${systemNrptEnabled ? " on" : ""}`}
             disabled={busyKey !== null}
             onClick={async () => {
@@ -642,7 +668,13 @@ export function DnsPage({
                 await onRefreshState();
                 onNotify(
                   "success",
-                  enabled ? "DNS для ИИ (NRPT) включён." : "DNS для ИИ (NRPT) выключен.",
+                  enabled
+                    ? isLinux
+                      ? "Split-DNS для ИИ (systemd-resolved) включён."
+                      : "DNS для ИИ (NRPT) включён."
+                    : isLinux
+                      ? "Split-DNS для ИИ (systemd-resolved) выключен."
+                      : "DNS для ИИ (NRPT) выключен.",
                 );
               } catch (err) {
                 onNotify("error", String(err));
@@ -693,7 +725,7 @@ export function DnsPage({
               setResetModalOpen(true);
             }}
           >
-            Полный сброс DNS и NRPT…
+            {isLinux ? "Полный сброс Split-DNS и DNS…" : "Полный сброс DNS и NRPT…"}
           </button>
         </div>
       </section>
@@ -897,7 +929,9 @@ export function DnsPage({
         >
           <div className="modal">
             <div className="modal-header">
-              <h3 className="modal-title">Ручная настройка DNS адаптеров Windows</h3>
+              <h3 className="modal-title">
+                {isLinux ? "Ручная настройка DNS сетевых интерфейсов" : "Ручная настройка DNS адаптеров Windows"}
+              </h3>
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
@@ -959,7 +993,11 @@ export function DnsPage({
                 disabled={busyKey !== null}
                 onClick={() => void handleApplyManualDns()}
               >
-                {busyKey === "manual_dns" ? "Применение…" : "Применить (UAC)"}
+                {busyKey === "manual_dns"
+                  ? "Применение…"
+                  : isLinux
+                    ? "Применить (pkexec)"
+                    : "Применить (UAC)"}
               </button>
               <button
                 type="button"
@@ -973,20 +1011,26 @@ export function DnsPage({
         </div>
       )}
 
-      {/* Double-Confirmed Full Reset DNS & NRPT Modal */}
+      {/* Double-Confirmed Full Reset DNS Modal */}
       {resetModalOpen && (
         <div
           className="modal-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-label="Подтверждение полного сброса DNS и NRPT"
+          aria-label={
+            isLinux
+              ? "Подтверждение полного сброса Split-DNS и DNS"
+              : "Подтверждение полного сброса DNS и NRPT"
+          }
           onClick={(e) => {
             if (e.target === e.currentTarget && busyKey === null) setResetModalOpen(false);
           }}
         >
           <div className="modal">
             <div className="modal-header">
-              <h3 className="modal-title">Полный сброс DNS и NRPT</h3>
+              <h3 className="modal-title">
+                {isLinux ? "Полный сброс Split-DNS и DNS" : "Полный сброс DNS и NRPT"}
+              </h3>
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
@@ -999,8 +1043,9 @@ export function DnsPage({
             </div>
 
             <div className="inline-alert danger">
-              Внимание: эта операция сбросит настройки DNS сетевых адаптеров на автоматические
-              (DHCP) и удалит правила NRPT (предварительно сохранив резервный снимок).
+              {isLinux
+                ? "Внимание: эта операция откатит правила Split-DNS (systemd-resolved / resolvectl revert), сбросит кэш DNS и восстановит исходный /etc/resolv.conf (предварительно сохранив снимок)."
+                : "Внимание: эта операция сбросит настройки DNS сетевых адаптеров на автоматические (DHCP) и удалит правила NRPT (предварительно сохранив резервный снимок)."}
             </div>
 
             <label className="checkbox-row">
@@ -1009,7 +1054,11 @@ export function DnsPage({
                 checked={resetConfirmChecked}
                 onChange={(e) => setResetConfirmChecked(e.target.checked)}
               />
-              <span>Я понимаю последствия и хочу выполнить полный сброс DNS и NRPT</span>
+              <span>
+                {isLinux
+                  ? "Я понимаю последствия и хочу выполнить полный сброс системного DNS"
+                  : "Я понимаю последствия и хочу выполнить полный сброс DNS и NRPT"}
+              </span>
             </label>
 
             <div className="modal-footer">

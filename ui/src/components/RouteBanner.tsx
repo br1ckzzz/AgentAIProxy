@@ -9,6 +9,7 @@ import {
 
 interface RouteBannerProps {
   route: RouteStateSnapshot;
+  platform?: string;
   selectedService?: AiService;
   onSelectService?: (service: AiService) => void;
   autoRouting: boolean;
@@ -28,6 +29,7 @@ interface RouteBannerProps {
 
 export function RouteBanner({
   route,
+  platform,
   autoRouting,
   autoRouteProgress,
   togglingConnection = false,
@@ -42,6 +44,7 @@ export function RouteBanner({
   onTogglePublicPool,
   onOpenSettings,
 }: RouteBannerProps) {
+  const isLinux = platform === "linux";
   const paused = Boolean(route.bridge_paused);
   const pinned = Boolean(route.route_pinned);
   const killSwitchEnabled = Boolean(route.kill_switch_enabled);
@@ -127,7 +130,9 @@ export function RouteBanner({
           {!showQuickModes && route.split_wintun_enabled && (
             <span className="pill pill-success">Split-TUN</span>
           )}
-          {route.system_nrpt_enabled && <span className="pill pill-accent">NRPT DNS</span>}
+          {route.system_nrpt_enabled && (
+            <span className="pill pill-accent">{isLinux ? "Split-DNS" : "NRPT DNS"}</span>
+          )}
           {pinned && <span className="pill pill-accent">Закреплён</span>}
         </div>
 

@@ -6,13 +6,13 @@
 
 **Локальный инструмент для точечной маршрутизации ИИ-приложений, IDE и CLI в обход гео-ограничений — без модификации бинарников и без замедления обычного интернета.**
 
-[![Release](https://img.shields.io/badge/version-v0.6.4_(в_разработке)-2563eb?style=flat-square)](https://github.com/br1ckzzz/AgentAIProxy/releases)
+[![Release](https://img.shields.io/badge/version-v0.7.0-2563eb?style=flat-square)](https://github.com/br1ckzzz/AgentAIProxy/releases)
 [![Status](https://img.shields.io/badge/status-active_development-f59e0b?style=flat-square)](#статус-проекта)
 [![Rust](https://img.shields.io/badge/Rust-2024-000000?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white)](https://v2.tauri.app/)
 [![React](https://img.shields.io/badge/React_19-TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://react.dev/)
 [![Windows](https://img.shields.io/badge/Windows-10%2F11_x64-0078D6?style=flat-square&logo=windows&logoColor=white)](#платформы-и-ветки-разработки)
-[![Linux](https://img.shields.io/badge/Linux-x86__64-FCC624?style=flat-square&logo=linux&logoColor=black)](#платформы-и-ветки-разработки)
+[![Linux](https://img.shields.io/badge/Linux-x64_%7C_arm64-FCC624?style=flat-square&logo=linux&logoColor=black)](#платформы-и-ветки-разработки)
 [![License](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
 
 [Скачать релиз](https://github.com/br1ckzzz/AgentAIProxy/releases) · [История изменений](CHANGELOG.md) · [Telegram-канал и DNS](https://t.me/lunemi_dns)
@@ -23,7 +23,7 @@
 
 ## Статус проекта
 
-> **Внимание:** `AgentAIProxy` сейчас находится в активной разработке (предрелизная ветка `0.6.x`), это ещё не финальный релиз `1.0`. Интерфейс, маршрутизация и поддержка платформ регулярно дорабатываются по обратной связи пользователей.
+> **Внимание:** `AgentAIProxy` сейчас находится в активной разработке (ветка `0.7.x`), это ещё не финальный релиз `1.0`. Интерфейс, маршрутизация и поддержка платформ регулярно дорабатываются по обратной связи пользователей.
 >
 > Новости обновлений, обсуждения и бесплатный DNS: **[https://t.me/lunemi_dns](https://t.me/lunemi_dns)**
 
@@ -112,7 +112,8 @@ Google позволяет официально проверить и запро�
 
 ## Платформы и ветки разработки
 
-- **`main`** — **Windows 10/11 x64 + Linux x86_64** (единая основная ветка; каждый релиз автоматически включает сборки для обеих платформ, расширение браузера и общий `SHA256SUMS.txt`; детали Linux-версии — в [`docs/LINUX_PORT.md`](docs/LINUX_PORT.md)).
+- **`main`** — **Windows 10/11 x64 + Linux x64 / arm64 (`aarch64`)** (единая основная ветка `v0.7.0`; каждый релиз автоматически включает сборки для Windows x64, Linux x64 и Linux arm64, расширение браузера и общий `SHA256SUMS.txt`).
+- **Linux (`x64` и `arm64`):** нативная сборка с `usque v5.0.0` (WARP MASQUE HTTP/3), `xray`, `wireproxy`, Split-TUN (`/dev/net/tun` `agentaiproxy0`) и Split-DNS (`systemd-resolved`). Опциональные системные утилиты: `wl-clipboard` (Wayland) или `xclip`/`xsel` (X11) для копирования адреса прокси из трея, `libsecret-tools` для синхронизации Antigravity Classic через Keyring/KWallet, `polkit` (`pkexec`) и `iproute2` для Split-TUN/Split-DNS. Подробности — в [`docs/LINUX_PORT.md`](docs/LINUX_PORT.md).
 - **`macos`** — **macOS** (ветка в планах; требуется тестирование на реальном устройстве).
 
 ---

@@ -46,10 +46,10 @@ export function HelpTip({
 
       const triggerRect = trigger.getBoundingClientRect();
       const popRect = popover.getBoundingClientRect();
-      const popWidth = popRect.width || 260;
-      const popHeight = popRect.height || 100;
       const vw = window.innerWidth || 800;
       const vh = window.innerHeight || 600;
+      const popWidth = Math.min(popRect.width || 260, Math.max(120, vw - EDGE_PAD * 2));
+      const popHeight = Math.min(popRect.height || 100, Math.max(60, vh - EDGE_PAD * 2));
 
       const spaceBelow = vh - triggerRect.bottom - EDGE_PAD;
       const spaceAbove = triggerRect.top - EDGE_PAD;

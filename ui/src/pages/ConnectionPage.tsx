@@ -659,7 +659,12 @@ export function ConnectionPage({
 
       setEditorOpen(false);
       await onRefreshAll();
-      onNotify("success", `Профиль «${name}» сохранён (секреты зашифрованы через DPAPI).`);
+      onNotify(
+        "success",
+        isLinux
+          ? `Профиль «${name}» сохранён (секреты зашифрованы локально через ChaCha20).`
+          : `Профиль «${name}» сохранён (секреты зашифрованы через DPAPI).`,
+      );
     } catch (err) {
       setEditorError(humanizeError(err).explanation);
     } finally {
@@ -888,7 +893,7 @@ export function ConnectionPage({
       p.security,
       p.last_country ? formatCountryBadge(p.last_country) : null,
       p.last_latency_ms !== null ? formatLatency(p.last_latency_ms) : null,
-      p.has_secret ? "DPAPI" : null,
+      p.has_secret ? (isLinux ? "ChaCha20" : "DPAPI") : null,
     ].filter(Boolean);
     const ping = pingResults[p.id];
 
@@ -1015,7 +1020,9 @@ export function ConnectionPage({
       prepSummaryParts.push("✓ Расширение обновлено");
     }
     if (lastActionResult.launch_prep.wintun_enabled) {
-      prepSummaryParts.push("✓ Split-Tunnel Wintun включён");
+      prepSummaryParts.push(
+        isLinux ? "✓ Split-Tunnel TUN включён" : "✓ Split-Tunnel Wintun включён",
+      );
     }
     if (lastActionResult.launch_prep.configured_apps.length > 0) {
       prepSummaryParts.push(
@@ -1105,7 +1112,10 @@ export function ConnectionPage({
             </h2>
             <p className="card-subtitle">
               VLESS (Vision / REALITY / TLS / gRPC / XHTTP / WS), VMess, Trojan, Shadowsocks,
-              HTTP/HTTPS и SOCKS4/5/5s. Секреты шифруются через Windows DPAPI.
+              HTTP/HTTPS и SOCKS4/5/5s.{" "}
+              {isLinux
+                ? "Секреты шифруются локально (ChaCha20)."
+                : "Секреты шифруются через Windows DPAPI."}
             </p>
           </div>
           <div className="toolbar-group">
@@ -1858,6 +1868,7 @@ export function ConnectionPage({
 
       {/* Section 4: Collapsible Advanced Settings */}
       <AdvancedRoutingCard
+        platform={state.platform}
         advancedOpen={advancedOpen}
         onToggleOpen={() => setAdvancedOpen((v) => !v)}
         sidecars={state.sidecars}
@@ -1933,8 +1944,12 @@ export function ConnectionPage({
               onNotify(
                 "success",
                 enabled
-                  ? "Пользовательские переменные прокси Windows записаны."
-                  : "Переменные прокси Windows очищены.",
+                  ? isLinux
+                    ? "Переменные прокси (~/.config/environment.d) записаны."
+                    : "Пользовательские переменные прокси Windows записаны."
+                  : isLinux
+                    ? "Переменные прокси (~/.config/environment.d) очищены."
+                    : "Переменные прокси Windows очищены.",
               );
             } catch (err) {
               onNotify("error", String(err));
@@ -1949,6 +1964,7 @@ export function ConnectionPage({
 
       {/* Structured VLESS / Private Proxy Editor Modal */}
       <ProfileEditorModal
+        platform={state.platform}
         open={editorOpen}
         editingId={editingId}
         editingHasSecret={editingHasSecret}

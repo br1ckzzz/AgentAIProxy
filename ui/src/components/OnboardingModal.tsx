@@ -6,44 +6,53 @@ export const ONBOARDING_STORAGE_KEY = "agentaiproxy.onboarding_done_v1";
 interface OnboardingModalProps {
   open: boolean;
   currentMode?: UiMode;
+  platform?: string;
   onSelectMode?: (mode: UiMode) => void;
   onClose: (dontShowAgain: boolean) => void;
   onOpenConnection: () => void;
   onSelectTab?: (tab: TabId) => void;
 }
 
-const GUIDE_SECTIONS: ReadonlyArray<{ id: TabId; title: string; desc: string }> = [
-  {
-    id: "apps",
-    title: "Приложения",
-    desc: "ИИ-программы (Antigravity, Codex, Claude, Cursor, CLI), проверка ответа моделей и запуск.",
-  },
-  {
-    id: "connection",
-    title: "Подключение",
-    desc: "Узлы, подписки, DPI-обход, Kill Switch, Wintun и экспорт/импорт настроек.",
-  },
-  {
-    id: "accounts",
-    title: "Аккаунты",
-    desc: "Переключение Google-аккаунтов Antigravity (Classic/IDE) и просмотр квот.",
-  },
-  {
-    id: "dns",
-    title: "DNS",
-    desc: "Выбор зашифрованных DNS (DoH/DoT/DoQ) и системный NRPT для ИИ-доменов.",
-  },
-  {
-    id: "logs",
-    title: "Журнал",
-    desc: "События программы и живой трафик через мост (экспорт без секретов).",
-  },
-  {
-    id: "diagnostics",
-    title: "Диагностика",
-    desc: "Проверка доступности ИИ-сервисов, аудит клиентов и проверка NRPT / конфликтов.",
-  },
-];
+function getGuideSections(isLinux: boolean): ReadonlyArray<{ id: TabId; title: string; desc: string }> {
+  return [
+    {
+      id: "apps",
+      title: "Приложения",
+      desc: "ИИ-программы (Antigravity, Codex, Claude, Cursor, CLI), проверка ответа моделей и запуск.",
+    },
+    {
+      id: "connection",
+      title: "Подключение",
+      desc: isLinux
+        ? "Узлы, подписки, DPI-обход, Kill Switch, Split-TUN и экспорт/импорт настроек."
+        : "Узлы, подписки, DPI-обход, Kill Switch, Wintun и экспорт/импорт настроек.",
+    },
+    {
+      id: "accounts",
+      title: "Аккаунты",
+      desc: "Переключение Google-аккаунтов Antigravity (Classic/IDE) и просмотр квот.",
+    },
+    {
+      id: "dns",
+      title: "DNS",
+      desc: isLinux
+        ? "Выбор зашифрованных DNS (DoH/DoT/DoQ) и системный Split-DNS (systemd-resolved) для ИИ-доменов."
+        : "Выбор зашифрованных DNS (DoH/DoT/DoQ) и системный NRPT для ИИ-доменов.",
+    },
+    {
+      id: "logs",
+      title: "Журнал",
+      desc: "События программы и живой трафик через мост (экспорт без секретов).",
+    },
+    {
+      id: "diagnostics",
+      title: "Диагностика",
+      desc: isLinux
+        ? "Проверка доступности ИИ-сервисов, аудит клиентов и проверка Split-DNS / конфликтов."
+        : "Проверка доступности ИИ-сервисов, аудит клиентов и проверка NRPT / конфликтов.",
+    },
+  ];
+}
 
 const GOOGLE_REGION_LINKS = [
   {
@@ -132,43 +141,47 @@ interface ErrorRefItem {
   action: string;
 }
 
-const ERROR_REFERENCE: ReadonlyArray<ErrorRefItem> = [
-  {
-    code: "#3501 · SUBSCRIPTION_REQUIRED",
-    title: "Нет доступа или лицензии у аккаунта",
-    scope: "account",
-    cause: "Сетевой обход уже сработал — ограничение стоит на самом аккаунте сервиса.",
-    action: "Проверьте активный план/подписку или переключите аккаунт во вкладке «Аккаунты».",
-  },
-  {
-    code: "Verification Required · Not eligible",
-    title: "Требуется подтверждение профиля",
-    scope: "account",
-    cause: "Сервис принял IP, но просит подтвердить возраст/личность или сменить регион профиля.",
-    action: "Пройдите проверку аккаунта Google (ссылки ниже) или войдите в другой аккаунт.",
-  },
-  {
-    code: "Quota exceeded · 429 · Rate limit",
-    title: "Исчерпан лимит запросов модели",
-    scope: "account",
-    cause: "Закончилась доступная квота выбранной модели на текущем аккаунте.",
-    action: "Подождите сброса окна лимита, выберите другую модель или переключите аккаунт.",
-  },
-  {
-    code: "Region not supported · 403",
-    title: "Сервер выхода в заблокированном регионе",
-    scope: "network",
-    cause: "Выбранный прокси-узел определяется в неподдерживаемой стране или сайт открыт мимо расширения.",
-    action: "Нажмите «Глубокий подбор» / «Автоподбор» или задайте отдельный маршрут для сервиса.",
-  },
-  {
-    code: "Зависание сети · конфликт VPN / DNS",
-    title: "Сторонний VPN или старый DNS-кэш",
-    scope: "network",
-    cause: "Чужой VPN/NRPT перехватывает ИИ-домены или в ОС остались старые DNS-записи.",
-    action: "Откройте «Диагностику» для проверки конфликтов или нажмите «Восстановить интернет».",
-  },
-];
+function getErrorReference(isLinux: boolean): ReadonlyArray<ErrorRefItem> {
+  return [
+    {
+      code: "#3501 · SUBSCRIPTION_REQUIRED",
+      title: "Нет доступа или лицензии у аккаунта",
+      scope: "account",
+      cause: "Сетевой обход уже сработал — ограничение стоит на самом аккаунте сервиса.",
+      action: "Проверьте активный план/подписку или переключите аккаунт во вкладке «Аккаунты».",
+    },
+    {
+      code: "Verification Required · Not eligible",
+      title: "Требуется подтверждение профиля",
+      scope: "account",
+      cause: "Сервис принял IP, но просит подтвердить возраст/личность или сменить регион профиля.",
+      action: "Пройдите проверку аккаунта Google (ссылки ниже) или войдите в другой аккаунт.",
+    },
+    {
+      code: "Quota exceeded · 429 · Rate limit",
+      title: "Исчерпан лимит запросов модели",
+      scope: "account",
+      cause: "Закончилась доступная квота выбранной модели на текущем аккаунте.",
+      action: "Подождите сброса окна лимита, выберите другую модель или переключите аккаунт.",
+    },
+    {
+      code: "Region not supported · 403",
+      title: "Сервер выхода в заблокированном регионе",
+      scope: "network",
+      cause: "Выбранный прокси-узел определяется в неподдерживаемой стране или сайт открыт мимо расширения.",
+      action: "Нажмите «Глубокий подбор» / «Автоподбор» или задайте отдельный маршрут для сервиса.",
+    },
+    {
+      code: "Зависание сети · конфликт VPN / DNS",
+      title: "Сторонний VPN или старый DNS-кэш",
+      scope: "network",
+      cause: isLinux
+        ? "Чужой VPN или системный DNS (systemd-resolved / /etc/resolv.conf) перехватывает ИИ-домены или в ОС остались старые DNS-записи."
+        : "Чужой VPN/NRPT перехватывает ИИ-домены или в ОС остались старые DNS-записи.",
+      action: "Откройте «Диагностику» для проверки конфликтов или нажмите «Восстановить интернет».",
+    },
+  ];
+}
 
 function CheckOutlineIcon() {
   return (
@@ -190,11 +203,15 @@ function CheckOutlineIcon() {
 export function OnboardingModal({
   open,
   currentMode = "simple",
+  platform,
   onSelectMode,
   onClose,
   onOpenConnection,
   onSelectTab,
 }: OnboardingModalProps) {
+  const isLinux = platform === "linux";
+  const guideSections = getGuideSections(isLinux);
+  const errorReference = getErrorReference(isLinux);
   const [dontShowAgain, setDontShowAgain] = useState(true);
   const [selectedMode, setSelectedMode] = useState<UiMode>(currentMode);
   const [activeView, setActiveView] = useState<"modes" | "routing" | "errors">("modes");
@@ -373,7 +390,7 @@ export function OnboardingModal({
               обход уже работает и переустановка программы не требуется.
             </p>
             <div className="error-ref-list">
-              {ERROR_REFERENCE.map((item) => (
+              {errorReference.map((item) => (
                 <div key={item.code} className="error-ref-item">
                   <div className="error-ref-head">
                     <span className="error-ref-title">{item.title}</span>
@@ -478,7 +495,7 @@ export function OnboardingModal({
               <summary>Разделы программы и проверка региона Google-аккаунта</summary>
               <div className="onboarding-more-body">
                 <div className="onboarding-sections-grid">
-                  {GUIDE_SECTIONS.map((sec) => (
+                  {guideSections.map((sec) => (
                     <button
                       key={sec.id}
                       type="button"

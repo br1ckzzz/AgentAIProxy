@@ -20,6 +20,8 @@ const mockApi = vi.hoisted(() => ({
   autoRouteServiceGroup: vi.fn(),
   checkModelResponseLive: vi.fn(),
   launchApp: vi.fn(),
+  listAntigravityAccounts: vi.fn(),
+  listSubscriptions: vi.fn(),
   onDeepSweepProgress: vi.fn(),
   probeServiceRoute: vi.fn(),
   recoverInternet: vi.fn(),
@@ -36,8 +38,13 @@ import { OnboardingModal } from "../components/OnboardingModal";
 import { RouteBanner } from "../components/RouteBanner";
 import { Sidebar } from "../components/Sidebar";
 import { ServiceRoutesCard } from "../components/connection/ServiceRoutesCard";
+import { AccountsPage } from "../pages/AccountsPage";
 import { AppsPage } from "../pages/AppsPage";
+import { ConnectionPage } from "../pages/ConnectionPage";
+import { DiagnosticsPage } from "../pages/DiagnosticsPage";
+import { DnsPage } from "../pages/DnsPage";
 import { SimpleHomePage } from "../pages/SimpleHomePage";
+import { humanizeError } from "../utils/humanizeError";
 
 const BASE_ROUTE: AppStateSnapshot["route"] = {
   active_profile_id: "nl-vless",
@@ -622,5 +629,291 @@ describe("OnboardingModal 3-tab guide & manual VPN fallback footnote", () => {
     fireEvent.click(screen.getByRole("button", { name: "Открыть «Узлы»" }));
     expect(onClose).toHaveBeenCalledWith(true);
     expect(onOpenConnection).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Unconfigured client launch guard (#13)", () => {
+  it("disables «Запустить через прокси» in AppsPage when configured is false and enables when configured is true + routeReady", () => {
+    const unconfiguredApp: AppEntry = {
+      ...SAMPLE_APPS[0],
+      id: "antigravity-unconf",
+      configured: false,
+    };
+
+    const { rerender } = render(
+      <AppsPage
+        route={BASE_ROUTE}
+        blockUpdaters={false}
+        apps={[unconfiguredApp]}
+        scanningApps={false}
+        selectedService="antigravity"
+        onSelectService={vi.fn()}
+        autoRouting={false}
+        autoRouteProgress={null}
+        onRunAutoRoute={vi.fn()}
+        onTogglePublicPool={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onScanApps={vi.fn().mockResolvedValue(undefined)}
+        onRefreshState={vi.fn().mockResolvedValue(undefined)}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    const launchBtn = screen.getByRole("button", {
+      name: "Запустить через прокси",
+    }) as HTMLButtonElement;
+    expect(launchBtn.disabled).toBe(true);
+    expect(launchBtn.getAttribute("title")).toBe("Сначала нажмите «Настроить запуск»");
+
+    rerender(
+      <AppsPage
+        route={BASE_ROUTE}
+        blockUpdaters={false}
+        apps={[{ ...unconfiguredApp, configured: true }]}
+        scanningApps={false}
+        selectedService="antigravity"
+        onSelectService={vi.fn()}
+        autoRouting={false}
+        autoRouteProgress={null}
+        onRunAutoRoute={vi.fn()}
+        onTogglePublicPool={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onScanApps={vi.fn().mockResolvedValue(undefined)}
+        onRefreshState={vi.fn().mockResolvedValue(undefined)}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    const enabledBtn = screen.getByRole("button", {
+      name: "Запустить через прокси",
+    }) as HTMLButtonElement;
+    expect(enabledBtn.disabled).toBe(false);
+    expect(enabledBtn.getAttribute("title")).toBeNull();
+  });
+
+  it("aborts launch in SimpleHomePage and reports error when setupApp fails on an unconfigured app", async () => {
+    const unconfiguredApp: AppEntry = {
+      ...SAMPLE_APPS[0],
+      id: "antigravity-unconf",
+      configured: false,
+    };
+    mockApi.setupApp.mockRejectedValueOnce(new Error("permission denied writing .desktop"));
+    const onNotify = vi.fn();
+
+    render(
+      <SimpleHomePage
+        route={BASE_ROUTE}
+        apps={[unconfiguredApp]}
+        autoRouting={false}
+        togglingConnection={false}
+        togglingMode={null}
+        modelCheckResult={null}
+        checkingModels={false}
+        onCheckModels={vi.fn()}
+        onRunAutoRoute={vi.fn()}
+        onToggleConnection={vi.fn()}
+        onTogglePin={vi.fn()}
+        onScanApps={vi.fn().mockResolvedValue(undefined)}
+        onRefreshState={vi.fn().mockResolvedValue(undefined)}
+        onNotify={onNotify}
+        platform="linux"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Запуск" }));
+    await waitFor(() => {
+      expect(mockApi.setupApp).toHaveBeenCalledWith("antigravity-unconf");
+      expect(mockApi.launchApp).not.toHaveBeenCalled();
+      expect(onNotify).toHaveBeenCalledWith(
+        "error",
+        expect.stringContaining("Не удалось настроить"),
+      );
+    });
+  });
+});
+
+describe("Linux v0.7.0 UI parity wording guards", () => {
+  it("avoids Windows-only jargon (DPAPI, NRPT, UAC, HKCU, WinDivert, Wintun) when platform is linux", () => {
+    mockApi.listSubscriptions.mockResolvedValue([]);
+    mockApi.listAntigravityAccounts.mockResolvedValue([]);
+
+    const linuxState: AppStateSnapshot = {
+      version: "0.7.0",
+      platform: "linux",
+      theme: "light",
+      ui_mode: "extended",
+      check_prereleases: false,
+      github_pat_configured: true,
+      route: { ...BASE_ROUTE, system_nrpt_enabled: true },
+      routing: {
+        ai_domains: [],
+        custom_proxy_domains: [],
+        direct_bypass_domains: [],
+        smart_dns_domains: [],
+        updater_domains: [],
+        block_updater_domains: false,
+      },
+      active_dns_id: "lunemi-doh",
+      public_sources: [],
+      blocked_countries: ["RU"],
+      wintun_allowed_exes: null,
+      sidecars: [],
+      latest_update: null,
+      preferred_bridge_port: 18080,
+      preferred_socks_port: 18081,
+      antigravity_accounts: [
+        {
+          id: "acc-1",
+          email: "linux@example.com",
+          name: "Linux User",
+          project_id: null,
+          expiry_iso: null,
+          source: "classic",
+          last_used_ms: 0,
+          quota: null,
+        },
+      ],
+      active_antigravity_account_id: "acc-1",
+      antigravity_classic_running: false,
+      antigravity_ide_running: false,
+      antigravity_oauth_configured: false,
+      autostart_enabled: false,
+      autostart_bypass_mode: "without_bypass",
+      autostart_minimized: true,
+    };
+
+    // 1. Sidebar update modal
+    const { container: sb } = render(
+      <Sidebar
+        uiMode="extended"
+        activeTab="apps"
+        onSelectTab={vi.fn()}
+        platform="linux"
+        version="0.7.0"
+        updateStatus={null}
+        checkingUpdate={false}
+        applyingUpdate={false}
+        includePrereleases={false}
+        githubPatConfigured={true}
+        onTogglePrereleases={vi.fn()}
+        onCheckUpdates={vi.fn()}
+        onApplyUpdate={vi.fn()}
+        onSaveGithubPat={vi.fn().mockResolvedValue(undefined)}
+        updateModalOpen={true}
+      />,
+    );
+    expect(sb.textContent).toContain("ChaCha20");
+    expect(sb.textContent).not.toContain("DPAPI");
+    cleanup();
+
+    // 2. RouteBanner
+    const { container: rb } = render(
+      <RouteBanner
+        route={{ ...BASE_ROUTE, system_nrpt_enabled: true }}
+        platform="linux"
+        autoRouting={false}
+        autoRouteProgress={null}
+        onRunAutoRoute={vi.fn()}
+        onTogglePublicPool={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+    expect(rb.textContent).toContain("Split-DNS");
+    expect(rb.textContent).not.toContain("NRPT");
+    cleanup();
+
+    // 3. DnsPage
+    const { container: dp } = render(
+      <DnsPage
+        servers={SAMPLE_DNS}
+        activeDnsId="lunemi-doh"
+        systemNrptEnabled={false}
+        platform="linux"
+        benchRows={{}}
+        benchmarking={false}
+        onStartBenchmark={vi.fn().mockResolvedValue([])}
+        onRefreshDns={vi.fn().mockResolvedValue(undefined)}
+        onRefreshState={vi.fn().mockResolvedValue(undefined)}
+        onNotify={vi.fn()}
+      />,
+    );
+    expect(dp.textContent).toContain("systemd-resolved");
+    expect(dp.textContent).not.toContain("NRPT");
+    expect(dp.textContent).not.toContain("DNS в Windows");
+    cleanup();
+
+    // 4. DiagnosticsPage
+    const { container: diag } = render(
+      <DiagnosticsPage
+        selectedService="antigravity"
+        platform="linux"
+        onSelectService={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+    expect(diag.textContent).toContain("Проверить Split-DNS");
+    expect(diag.textContent).not.toContain("NRPT");
+    cleanup();
+
+    // 5. AccountsPage
+    const { container: acc } = render(
+      <AccountsPage
+        state={linuxState}
+        onRefreshState={vi.fn().mockResolvedValue(undefined)}
+        onNotify={vi.fn()}
+      />,
+    );
+    expect(acc.textContent).toContain("Classic (Secret Service)");
+    expect(acc.textContent).toContain("ChaCha20");
+    expect(acc.textContent).not.toContain("DPAPI");
+    expect(acc.textContent).not.toContain("Credential Manager");
+    cleanup();
+
+    // 6. ConnectionPage (including expanded AdvancedRoutingCard)
+    const { container: cp } = render(
+      <ConnectionPage
+        state={linuxState}
+        profiles={SAMPLE_PROFILES}
+        dnsServers={SAMPLE_DNS}
+        apps={SAMPLE_APPS}
+        selectedService="antigravity"
+        onSelectService={vi.fn()}
+        autoApplyLaunch={true}
+        onChangeAutoApplyLaunch={vi.fn()}
+        autoRouteProgress={null}
+        onClearAutoRouteProgress={vi.fn()}
+        tunnelScanProgress={null}
+        onRefreshApps={vi.fn().mockResolvedValue(undefined)}
+        onRefreshAll={vi.fn().mockResolvedValue(undefined)}
+        onNotify={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Дополнительные настройки/i }));
+    expect(cp.textContent).toContain("~/.config/environment.d");
+    expect(cp.textContent).toContain("ChaCha20");
+    expect(cp.textContent).not.toContain("DPAPI");
+    expect(cp.textContent).not.toContain("HKCU");
+    expect(cp.textContent).not.toContain("WinDivert");
+    expect(cp.textContent).not.toContain("Wintun");
+    cleanup();
+
+    // 7. OnboardingModal
+    const { container: ob } = render(
+      <OnboardingModal
+        open={true}
+        currentMode="simple"
+        platform="linux"
+        onClose={vi.fn()}
+        onOpenConnection={vi.fn()}
+      />,
+    );
+    expect(ob.textContent).not.toContain("NRPT");
+    expect(ob.textContent).not.toContain("Wintun");
+    cleanup();
+
+    // 8. humanizeError for Linux systemd-resolved
+    const res = humanizeError("resolvectl failed: systemd-resolved inactive");
+    expect(res.title).toContain("Split-DNS");
+    expect(res.explanation).toContain("systemd-resolved");
   });
 });

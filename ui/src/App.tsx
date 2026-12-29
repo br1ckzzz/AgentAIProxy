@@ -111,7 +111,7 @@ interface ToastItem {
   action?: ToastAction;
 }
 
-function getHeaderTitle(uiMode: UiMode, activeTab: TabId): string {
+function getHeaderTitle(uiMode: UiMode, activeTab: TabId, platform?: string): string {
   if (uiMode === "simple" || activeTab === "apps") return "AgentAIProxy";
   switch (activeTab) {
     case "connection":
@@ -119,7 +119,7 @@ function getHeaderTitle(uiMode: UiMode, activeTab: TabId): string {
     case "accounts":
       return "Аккаунты";
     case "dns":
-      return "DNS и NRPT";
+      return platform === "linux" ? "DNS и Split-DNS" : "DNS и NRPT";
     case "logs":
       return "Журнал и трафик";
     case "diagnostics":
@@ -568,9 +568,11 @@ export function App() {
     try {
       const configured = await saveGithubPat(pat);
       setState((prev) => (prev ? { ...prev, github_pat_configured: configured } : prev));
+      const storageLabel =
+        state?.platform === "linux" ? "локальном хранилище (ChaCha20)" : "Windows DPAPI";
       notify(
         "success",
-        configured ? "GitHub PAT сохранён в Windows DPAPI." : "GitHub PAT удалён.",
+        configured ? `GitHub PAT сохранён в ${storageLabel}.` : "GitHub PAT удалён.",
       );
     } catch (err) {
       notify("error", String(err));
@@ -821,11 +823,16 @@ export function App() {
     try {
       await toggleSplitWintun(enabled);
       await refreshAll();
+      const isLinux = state?.platform === "linux";
       notify(
         enabled ? "success" : "info",
         enabled
-          ? "Split-Tunnel Wintun включён (только ИИ-домены через виртуальный адаптер)."
-          : "Split-Tunnel Wintun выключен.",
+          ? isLinux
+            ? "Split-Tunnel TUN (agentaiproxy0) включён (только ИИ-домены через виртуальный адаптер)."
+            : "Split-Tunnel Wintun включён (только ИИ-домены через виртуальный адаптер)."
+          : isLinux
+            ? "Split-Tunnel TUN выключен."
+            : "Split-Tunnel Wintun выключен.",
       );
     } catch (err) {
       notify("error", String(err));
@@ -985,6 +992,7 @@ export function App() {
         uiMode={uiMode}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
+        platform={state.platform}
         version={state.version}
         updateStatus={updateStatus}
         checkingUpdate={checkingUpdate}
@@ -1007,7 +1015,7 @@ export function App() {
       <main className="main-viewport">
         <header className="top-bar">
           <div className="top-bar-left">
-            <h1 className="top-bar-title">{getHeaderTitle(uiMode, activeTab)}</h1>
+            <h1 className="top-bar-title">{getHeaderTitle(uiMode, activeTab, state.platform)}</h1>
             <div className="mode-switch" role="group" aria-label="Режим интерфейса">
               <button
                 type="button"
@@ -1161,6 +1169,7 @@ export function App() {
             servers={dnsServers}
             activeDnsId={state.active_dns_id}
             systemNrptEnabled={state.route.system_nrpt_enabled}
+            platform={state.platform}
             benchRows={benchRows}
             benchmarking={benchmarking}
             onStartBenchmark={handleStartDnsBenchmark}
@@ -1181,6 +1190,7 @@ export function App() {
         {activeTab === "diagnostics" && (
           <DiagnosticsPage
             selectedService={selectedService}
+            platform={state.platform}
             onSelectService={setSelectedService}
             onNotify={notify}
           />
@@ -1189,6 +1199,7 @@ export function App() {
         <OnboardingModal
           open={guideOpen}
           currentMode={uiMode}
+          platform={state.platform}
           onSelectMode={(mode) => void handleChangeUiMode(mode)}
           onClose={handleCloseGuide}
           onOpenConnection={() => {

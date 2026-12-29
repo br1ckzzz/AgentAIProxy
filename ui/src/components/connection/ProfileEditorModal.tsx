@@ -16,6 +16,7 @@ export type EditorProtocol =
   | "socks5s";
 
 export interface ProfileEditorModalProps {
+  platform?: string;
   open: boolean;
   editingId: string | null;
   editingHasSecret: boolean;
@@ -44,6 +45,7 @@ export interface ProfileEditorModalProps {
 }
 
 export function ProfileEditorModal({
+  platform,
   open,
   editingId,
   editingHasSecret,
@@ -73,6 +75,9 @@ export function ProfileEditorModal({
   if (!open) {
     return null;
   }
+  const isLinux = platform === "linux";
+  const secretStorageLabel = isLinux ? "локальном хранилище (ChaCha20)" : "DPAPI";
+  const secretPlaceholder = isLinux ? "Сохранён (ChaCha20)" : "Сохранён в DPAPI";
 
   return (
     <div
@@ -102,8 +107,8 @@ export function ProfileEditorModal({
 
         {editingHasSecret && (
           <div className="inline-alert">
-            Секрет профиля сохранён в DPAPI и не отображается. Оставьте поля секретов пустыми, чтобы
-            сохранить текущий ключ/пароль, или введите новые данные для замены.
+            Секрет профиля сохранён в {secretStorageLabel} и не отображается. Оставьте поля секретов
+            пустыми, чтобы сохранить текущий ключ/пароль, или введите новые данные для замены.
           </div>
         )}
 
@@ -182,7 +187,7 @@ export function ProfileEditorModal({
                   id="vless-uuid"
                   type={showEditorSecrets ? "text" : "password"}
                   className="input mono"
-                  placeholder={editingHasSecret ? "Сохранён в DPAPI" : "xxxxxxxx-xxxx-..."}
+                  placeholder={editingHasSecret ? secretPlaceholder : "xxxxxxxx-xxxx-..."}
                   value={vless.uuid}
                   onChange={(e) => onChangeVless((s) => ({ ...s, uuid: e.target.value }))}
                 />
@@ -470,7 +475,7 @@ export function ProfileEditorModal({
               <input
                 id="proxy-user"
                 className="input mono"
-                placeholder={editingHasSecret ? "Сохранён в DPAPI" : ""}
+                placeholder={editingHasSecret ? secretPlaceholder : ""}
                 value={proxyUser}
                 onChange={(e) => onChangeProxyUser(e.target.value)}
               />
@@ -481,7 +486,7 @@ export function ProfileEditorModal({
                 id="proxy-pass"
                 type={showEditorSecrets ? "text" : "password"}
                 className="input mono"
-                placeholder={editingHasSecret ? "Сохранён в DPAPI" : ""}
+                placeholder={editingHasSecret ? secretPlaceholder : ""}
                 value={proxyPass}
                 onChange={(e) => onChangeProxyPass(e.target.value)}
               />
