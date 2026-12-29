@@ -1915,3 +1915,336 @@ async fn service_route_statuses_and_probe_track_overrides_and_stability() {
     .await
     .expect("test timed out");
 }
+
+#[tokio::test]
+async fn brand_new_config_defaults_to_light_sand_theme_and_exposes_usque_sidecar() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        let state = coord.get_app_state().await;
+        assert_eq!(state.theme, ThemeMode::Light);
+
+        let usque = state
+            .sidecars
+            .iter()
+            .find(|s| s.kind == agent_ai_proxy_core::SidecarKind::Usque)
+            .expect("usque sidecar must be exposed in AppStateSnapshot.sidecars");
+        assert_eq!(usque.id, "usque");
+        assert_eq!(usque.version, "v5.0.0");
+        assert_eq!(
+            usque.file_name,
+            if cfg!(windows) { "usque.exe" } else { "usque" }
+        );
+        assert!(!usque.installed);
+
+        coord.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn set_service_route_config_and_auto_route_service_group_isolate_per_service_settings() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        use agent_ai_proxy_core::AiServiceGroup;
+
+        // 1. Apply per-service Smart DNS + DPI override for OpenAi.
+        let status = coord
+            .set_service_route_config(
+                AiServiceGroup::OpenAi,
+                Some("smart-dns-only".to_string()),
+                Some("lunemi-doh".to_string()),
+                Some(DpiStrategy::TlsRecordSplit),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status.group, AiServiceGroup::OpenAi);
+        assert_eq!(status.profile_id.as_deref(), Some("smart-dns-only"));
+        assert_eq!(
+            status.state,
+            agent_ai_proxy_desktop::ServiceRouteHealthState::SmartDns
+        );
+        assert!(
+            status.profile_name.contains("Lunemi"),
+            "expected Lunemi in profile_name, got `{}`",
+            status.profile_name
+        );
+
+        let snap = coord.get_app_state().await;
+        assert_eq!(
+            snap.service_route_overrides
+                .get(&AiServiceGroup::OpenAi)
+                .map(String::as_str),
+            Some("smart-dns-only")
+        );
+        assert_eq!(
+            snap.routing
+                .service_dns_overrides
+                .get(&AiServiceGroup::OpenAi)
+                .map(String::as_str),
+            Some("lunemi-doh")
+        );
+        assert_eq!(
+            snap.routing
+                .service_dpi_overrides
+                .get(&AiServiceGroup::OpenAi),
+            Some(&DpiStrategy::TlsRecordSplit)
+        );
+
+        // 2. Reject invalid profile ID, public-pool, or unknown DNS server ID.
+        assert!(
+            coord
+                .set_service_route_config(
+                    AiServiceGroup::Google,
+                    Some("nonexistent".to_string()),
+                    None,
+                    None,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            coord
+                .set_service_route_config(
+                    AiServiceGroup::Google,
+                    Some("public-pool".to_string()),
+                    None,
+                    None,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            coord
+                .set_service_route_config(
+                    AiServiceGroup::Google,
+                    Some("smart-dns-only".to_string()),
+                    Some("nonexistent-dns".to_string()),
+                    None,
+                )
+                .await
+                .is_err()
+        );
+
+        // 3. Auto-route Google without disturbing OpenAi's override.
+        let google_auto = coord
+            .auto_route_service_group(AiServiceGroup::Google)
+            .await
+            .unwrap();
+        assert_eq!(google_auto.group, AiServiceGroup::Google);
+        assert_eq!(google_auto.profile_id.as_deref(), Some("builtin-warp"));
+        assert!(google_auto.profile_name.contains("WARP MASQUE"));
+
+        let snap2 = coord.get_app_state().await;
+        assert_eq!(
+            snap2
+                .service_route_overrides
+                .get(&AiServiceGroup::Google)
+                .map(String::as_str),
+            Some("builtin-warp")
+        );
+        assert_eq!(
+            snap2
+                .service_route_overrides
+                .get(&AiServiceGroup::OpenAi)
+                .map(String::as_str),
+            Some("smart-dns-only")
+        );
+        assert_eq!(
+            snap2
+                .routing
+                .service_dns_overrides
+                .get(&AiServiceGroup::OpenAi)
+                .map(String::as_str),
+            Some("lunemi-doh")
+        );
+
+        // 4. Clearing OpenAi resets all three maps for OpenAi while leaving Google intact.
+        let cleared = coord
+            .set_service_route_config(AiServiceGroup::OpenAi, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            cleared.state,
+            agent_ai_proxy_desktop::ServiceRouteHealthState::FollowingMain
+        );
+        let snap3 = coord.get_app_state().await;
+        assert!(
+            !snap3
+                .service_route_overrides
+                .contains_key(&AiServiceGroup::OpenAi)
+        );
+        assert!(
+            !snap3
+                .routing
+                .service_dns_overrides
+                .contains_key(&AiServiceGroup::OpenAi)
+        );
+        assert!(
+            !snap3
+                .routing
+                .service_dpi_overrides
+                .contains_key(&AiServiceGroup::OpenAi)
+        );
+        assert_eq!(
+            snap3
+                .service_route_overrides
+                .get(&AiServiceGroup::Google)
+                .map(String::as_str),
+            Some("builtin-warp")
+        );
+
+        coord.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn deep_strategy_sweep_is_non_mutating_and_apply_deep_sweep_result_applies_hybrid_atomically()
+{
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        use agent_ai_proxy_core::AiServiceGroup;
+        use agent_ai_proxy_net_engine::autoroute::{DeepSweepMode, DeepSweepRecommendation};
+
+        // Pause bridge beforehand to confirm sweep does not resume or mutate it.
+        coord.set_bridge_connected(false).await.unwrap();
+        let before = coord.get_app_state().await;
+        assert!(before.route.bridge_paused);
+        assert!(before.service_route_overrides.is_empty());
+
+        let sweep = coord.run_deep_strategy_sweep(true).await.unwrap();
+        assert!(sweep.ok);
+        assert_eq!(sweep.steps.len(), 5);
+        assert_eq!(sweep.steps[0].id, "private_profiles");
+        assert_eq!(sweep.steps[1].id, "warp_masque");
+        assert_eq!(sweep.steps[2].id, "smart_dns_dpi");
+        assert_eq!(sweep.steps[3].id, "hybrid_compose");
+        assert_eq!(sweep.steps[4].id, "public_pool");
+        assert_eq!(sweep.recommendation.mode, DeepSweepMode::Hybrid);
+        assert_eq!(
+            sweep.recommendation.main_profile_id.as_deref(),
+            Some("builtin-warp")
+        );
+        assert_eq!(
+            sweep
+                .recommendation
+                .service_profile_overrides
+                .get(&AiServiceGroup::OpenAi)
+                .map(String::as_str),
+            Some("smart-dns-only")
+        );
+        assert_eq!(
+            sweep
+                .recommendation
+                .service_dns_overrides
+                .get(&AiServiceGroup::OpenAi)
+                .map(String::as_str),
+            Some("lunemi-doh")
+        );
+        assert_eq!(
+            sweep
+                .recommendation
+                .service_dpi_overrides
+                .get(&AiServiceGroup::OpenAi),
+            Some(&DpiStrategy::TlsRecordSplit)
+        );
+
+        // Active route/config must still be untouched before Apply!
+        let after_sweep = coord.get_app_state().await;
+        assert!(after_sweep.route.bridge_paused);
+        assert!(after_sweep.service_route_overrides.is_empty());
+
+        // Reject mode=None cleanly.
+        let empty_rec = DeepSweepRecommendation {
+            mode: DeepSweepMode::None,
+            summary: "none".to_string(),
+            main_profile_id: None,
+            main_dns_server_id: None,
+            main_dpi_strategy: None,
+            service_profile_overrides: Default::default(),
+            service_dns_overrides: Default::default(),
+            service_dpi_overrides: Default::default(),
+            covered_groups: Vec::new(),
+            missing_groups: vec![AiServiceGroup::Google],
+        };
+        assert!(coord.apply_deep_sweep_result(empty_rec).await.is_err());
+
+        // Apply hybrid recommendation: resumes bridge, activates main profile, applies per-service overrides.
+        let applied_route = coord
+            .apply_deep_sweep_result(sweep.recommendation.clone())
+            .await
+            .unwrap();
+        assert!(!applied_route.bridge_paused);
+        assert!(applied_route.route_ready);
+        assert_eq!(
+            applied_route.active_profile_id.as_deref(),
+            Some("builtin-warp")
+        );
+
+        let after_apply = coord.get_app_state().await;
+        assert_eq!(
+            after_apply
+                .service_route_overrides
+                .get(&AiServiceGroup::OpenAi)
+                .map(String::as_str),
+            Some("smart-dns-only")
+        );
+        assert_eq!(
+            after_apply
+                .routing
+                .service_dns_overrides
+                .get(&AiServiceGroup::OpenAi)
+                .map(String::as_str),
+            Some("lunemi-doh")
+        );
+        assert_eq!(
+            after_apply
+                .routing
+                .service_dpi_overrides
+                .get(&AiServiceGroup::OpenAi),
+            Some(&DpiStrategy::TlsRecordSplit)
+        );
+
+        // Applying a Single recommendation clears previous hybrid per-service overrides.
+        let single_rec = DeepSweepRecommendation {
+            mode: DeepSweepMode::Single,
+            summary: "Single Smart DNS".to_string(),
+            main_profile_id: Some("smart-dns-only".to_string()),
+            main_dns_server_id: Some("comss".to_string()),
+            main_dpi_strategy: Some(DpiStrategy::AutoCombo),
+            service_profile_overrides: Default::default(),
+            service_dns_overrides: Default::default(),
+            service_dpi_overrides: Default::default(),
+            covered_groups: vec![AiServiceGroup::Google, AiServiceGroup::OpenAi],
+            missing_groups: Vec::new(),
+        };
+        let applied_single = coord.apply_deep_sweep_result(single_rec).await.unwrap();
+        assert_eq!(
+            applied_single.active_profile_id.as_deref(),
+            Some("smart-dns-only")
+        );
+        let after_single = coord.get_app_state().await;
+        assert_eq!(after_single.active_dns_id.as_deref(), Some("comss"));
+        assert!(after_single.service_route_overrides.is_empty());
+        assert!(after_single.routing.service_dns_overrides.is_empty());
+        assert!(after_single.routing.service_dpi_overrides.is_empty());
+
+        coord.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}

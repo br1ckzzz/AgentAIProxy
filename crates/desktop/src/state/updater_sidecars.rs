@@ -675,6 +675,8 @@ impl AppCoordinator {
                 *client_guard = None;
             }
             self.bridge.clear_service_upstreams();
+            self.bridge.clear_service_dpis();
+            self.bridge.clear_service_dns_lookups();
             self.stop_secondary_xrays().await;
             let updated = {
                 let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
@@ -722,6 +724,7 @@ impl AppCoordinator {
             SidecarKind::Xray => &self.sidecar_download_locks[0],
             SidecarKind::Wintun => &self.sidecar_download_locks[1],
             SidecarKind::Wireproxy => &self.sidecar_download_locks[2],
+            SidecarKind::Usque => &self.sidecar_download_locks[3],
         }
     }
 
@@ -1021,53 +1024,66 @@ impl AppCoordinator {
             return Ok(None);
         }
 
-        // 2. Check portable binary adjacent to AgentAIProxy.exe (`<dir>\<name>` or `<dir>\bin\<name>`)
+        // 2. Check portable/bundled binary adjacent to AgentAIProxy.exe
+        // (`<dir>\bin\<name>`, `<dir>\resources\bin\<name>`, `<dir>\<name>`, and dev `resources\bin\<name>`)
+        let mut candidates = Vec::with_capacity(4);
         if let Ok(install_dir) = self.resolve_install_dir() {
-            let candidates = [
-                install_dir.join("bin").join(artifact.file_name),
-                install_dir.join(artifact.file_name),
-            ];
-            let target_dest = target.clone();
-            let bin_dir_create = bin_dir.clone();
-            let copied_from = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>> {
-                for cand in candidates {
-                    if cand.is_file() && verify_file_sha256(&cand, expected_sha).unwrap_or(false) {
-                        std::fs::create_dir_all(&bin_dir_create)?;
-                        let bytes = std::fs::read(&cand)?;
-                        agent_ai_proxy_core::write_atomic_bytes_with_mode(
-                            &target_dest,
-                            &bytes,
-                            Some(0o755),
-                        )?;
-                        return Ok(Some(cand));
-                    }
-                }
-                Ok(None)
-            })
-            .await
-            .map_err(|e| DesktopError::Archive(format!("portable sidecar check failed: {e}")))??;
+            candidates.push(install_dir.join("bin").join(artifact.file_name));
+            candidates.push(
+                install_dir
+                    .join("resources")
+                    .join("bin")
+                    .join(artifact.file_name),
+            );
+            candidates.push(install_dir.join(artifact.file_name));
+        }
+        candidates.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("resources")
+                .join("bin")
+                .join(artifact.file_name),
+        );
 
-            if let Some(src) = copied_from {
-                if let Ok(meta) = tokio::fs::metadata(&target).await {
-                    self.record_sidecar_hash_cache(
-                        artifact.kind,
-                        meta.len(),
-                        meta.modified().ok(),
-                        true,
-                    );
+        let target_dest = target.clone();
+        let bin_dir_create = bin_dir.clone();
+        let copied_from = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>> {
+            for cand in candidates {
+                if cand.is_file() && verify_file_sha256(&cand, expected_sha).unwrap_or(false) {
+                    std::fs::create_dir_all(&bin_dir_create)?;
+                    let bytes = std::fs::read(&cand)?;
+                    agent_ai_proxy_core::write_atomic_bytes_with_mode(
+                        &target_dest,
+                        &bytes,
+                        Some(0o755),
+                    )?;
+                    return Ok(Some(cand));
                 }
-                self.logger.push(
-                    LogLevel::Info,
-                    "Sidecars",
-                    format!(
-                        "Synced bundled {} {} from {} (SHA-256 OK)",
-                        artifact.id,
-                        artifact.version,
-                        src.display()
-                    ),
-                );
-                return Ok(Some(target));
             }
+            Ok(None)
+        })
+        .await
+        .map_err(|e| DesktopError::Archive(format!("portable sidecar check failed: {e}")))??;
+
+        if let Some(src) = copied_from {
+            if let Ok(meta) = tokio::fs::metadata(&target).await {
+                self.record_sidecar_hash_cache(
+                    artifact.kind,
+                    meta.len(),
+                    meta.modified().ok(),
+                    true,
+                );
+            }
+            self.logger.push(
+                LogLevel::Info,
+                "Sidecars",
+                format!(
+                    "Synced bundled {} {} from {} (SHA-256 OK)",
+                    artifact.id,
+                    artifact.version,
+                    src.display()
+                ),
+            );
+            return Ok(Some(target));
         }
 
         Ok(None)

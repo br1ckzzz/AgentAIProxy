@@ -29,6 +29,7 @@ pub const EVENT_ROUTE_STATE_CHANGED: &str = "route-state-changed";
 pub const EVENT_UPDATE_STATUS: &str = "update-status";
 pub const EVENT_OPEN_UPDATE_MODAL: &str = "open-update-modal";
 pub const EVENT_TRAFFIC_EVENT: &str = "traffic-event";
+pub const EVENT_DEEP_SWEEP_PROGRESS: &str = "deep-sweep-progress";
 
 /// Parsed startup CLI mode handled before constructing the Tauri GUI window.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -14,7 +14,9 @@ use agent_ai_proxy_core::{
 };
 use agent_ai_proxy_dns_engine::DnsBenchRow;
 use agent_ai_proxy_net_engine::TrafficEvent;
-use agent_ai_proxy_net_engine::autoroute::AutoRouteResult;
+use agent_ai_proxy_net_engine::autoroute::{
+    AutoRouteResult, DeepSweepRecommendation, DeepSweepResult,
+};
 use agent_ai_proxy_net_engine::finder::VerifiedTunnel;
 use agent_ai_proxy_net_engine::probe::{EndpointProbeDetail, ServiceProbeResult};
 use tauri::State;
@@ -526,6 +528,50 @@ pub async fn set_service_route_override(
 ) -> CmdResult<BTreeMap<AiServiceGroup, String>> {
     state
         .set_service_route_override(group, profile_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn set_service_route_config(
+    state: State<'_, Arc<AppCoordinator>>,
+    group: AiServiceGroup,
+    profile_id: Option<String>,
+    dns_server_id: Option<String>,
+    dpi_strategy: Option<DpiStrategy>,
+) -> CmdResult<ServiceRouteStatusEntry> {
+    state
+        .set_service_route_config(group, profile_id, dns_server_id, dpi_strategy)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn auto_route_service_group(
+    state: State<'_, Arc<AppCoordinator>>,
+    group: AiServiceGroup,
+) -> CmdResult<ServiceRouteStatusEntry> {
+    state.auto_route_service_group(group).await.map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn run_deep_strategy_sweep(
+    state: State<'_, Arc<AppCoordinator>>,
+    include_public_pool: Option<bool>,
+) -> CmdResult<DeepSweepResult> {
+    state
+        .run_deep_strategy_sweep(include_public_pool.unwrap_or(false))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn apply_deep_sweep_result(
+    state: State<'_, Arc<AppCoordinator>>,
+    recommendation: DeepSweepRecommendation,
+) -> CmdResult<RouteStateSnapshot> {
+    state
+        .apply_deep_sweep_result(recommendation)
         .await
         .map_err(map_err)
 }

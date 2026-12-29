@@ -68,7 +68,8 @@ impl AppCoordinator {
         self.dns_candidate_resolver
             .set_servers(updated.dns_servers.clone());
         self.dns_router
-            .update_servers(updated.dns_servers, updated.active_dns_id);
+            .update_servers(updated.dns_servers.clone(), updated.active_dns_id.clone());
+        self.sync_service_dpi_and_dns_overrides(&updated);
         self.sync_elevated_runtime_if_active().await;
         Ok(server)
     }
@@ -94,13 +95,18 @@ impl AppCoordinator {
             if cfg.active_dns_id.as_deref() == Some(target) {
                 cfg.active_dns_id = cfg.dns_servers.first().map(|s| s.id.clone());
             }
+            cfg.routing
+                .service_dns_overrides
+                .retain(|_, id| id != target);
             cfg.clone()
         };
+        *self.routing.write().unwrap_or_else(|p| p.into_inner()) = updated.routing.clone();
         self.persist_config(&updated)?;
         self.dns_candidate_resolver
             .set_servers(updated.dns_servers.clone());
         self.dns_router
-            .update_servers(updated.dns_servers, updated.active_dns_id);
+            .update_servers(updated.dns_servers.clone(), updated.active_dns_id.clone());
+        self.sync_service_dpi_and_dns_overrides(&updated);
         self.sync_elevated_runtime_if_active().await;
         Ok(())
     }
@@ -150,7 +156,8 @@ impl AppCoordinator {
         self.dns_candidate_resolver
             .set_servers(updated.dns_servers.clone());
         self.dns_router
-            .update_servers(updated.dns_servers, updated.active_dns_id);
+            .update_servers(updated.dns_servers.clone(), updated.active_dns_id.clone());
+        self.sync_service_dpi_and_dns_overrides(&updated);
         self.sync_elevated_runtime_if_active().await;
         Ok(parsed)
     }

@@ -28,9 +28,6 @@ use agent_ai_proxy_net_engine::probe::{
     probe_tcp_endpoint, verify_service_via_proxy,
 };
 use agent_ai_proxy_net_engine::upstream::UpstreamTarget;
-use agent_ai_proxy_net_engine::warp::{
-    WarpHopMode, WarpStartConfig, start_and_verify_builtin_warp,
-};
 use agent_ai_proxy_net_engine::xray_supervisor::XraySupervisor;
 use agent_ai_proxy_net_engine::xray_uri::parse_share_uri;
 use tauri::Emitter;
@@ -49,6 +46,7 @@ impl AppCoordinator {
             let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
         }
         let cfg = self.snapshot_config();
+        self.sync_service_dpi_and_dns_overrides(&cfg);
         if !cfg.service_route_overrides.is_empty() {
             let _ = self.apply_service_route_overrides_locked(&cfg).await;
             self.emit_route_state();
@@ -194,36 +192,23 @@ impl AppCoordinator {
                 if self.is_test {
                     (
                         UpstreamTarget::Direct,
-                        "builtin-warp (test mode)".to_string(),
+                        "WARP MASQUE (test mode)".to_string(),
                         None,
                         DpiStrategy::Off,
                     )
                 } else {
-                    let wp_bin = self.ensure_sidecar_ready(SidecarKind::Wireproxy).await?;
-                    let xray_bin = self.ensure_sidecar_ready(SidecarKind::Xray).await.ok();
-                    let warp_cfg = WarpStartConfig {
-                        wireproxy_bin: &wp_bin,
-                        xray_bin: xray_bin.as_deref(),
-                        allow_unpinned: false,
-                        secrets: self.secrets.as_ref(),
-                        service: AiService::Antigravity,
-                        blocked_countries: &cfg.blocked_countries,
-                        routing: Arc::clone(&self.routing),
-                        dpi: &cfg.dpi_strategy,
-                        probe_timeout: AUTO_ROUTE_PROBE_TIMEOUT,
-                        dns_resolver: Some(Arc::clone(&self.dns_candidate_resolver)
-                            as Arc<dyn AsyncDnsCandidateResolver>),
-                        logger: Some(Arc::clone(&self.logger)),
-                    };
-                    let outcome = start_and_verify_builtin_warp(&warp_cfg).await?;
+                    let outcome = self
+                        .start_builtin_warp_with_masque_fallback(
+                            AiService::Antigravity,
+                            &cfg,
+                            AUTO_ROUTE_PROBE_TIMEOUT,
+                        )
+                        .await?;
                     let port = outcome.supervisor.socks_port();
-                    let hop_tag = match outcome.hop_mode {
-                        WarpHopMode::OneHop => "1-hop",
-                        WarpHopMode::TwoHop => "2-hop",
-                    };
+                    let label = format_warp_transport_label(&outcome);
                     (
                         UpstreamTarget::Xray { socks_port: port },
-                        format!("warp({hop_tag})://{}", outcome.endpoint),
+                        label,
                         Some(outcome.supervisor),
                         DpiStrategy::Off,
                     )
@@ -943,6 +928,9 @@ impl AppCoordinator {
                     .join(if cfg!(windows) { "xray.exe" } else { "xray" });
             p.is_file().then_some(p)
         };
+        if has_enabled_warp && !self.is_test {
+            let _ = self.ensure_sidecar_ready(SidecarKind::Usque).await;
+        }
         let wireproxy_bin = if (has_enabled_awg || has_enabled_warp) && !self.is_test {
             match self.ensure_sidecar_ready(SidecarKind::Wireproxy).await {
                 Ok(p) => Some(p),
@@ -1079,11 +1067,88 @@ impl AppCoordinator {
                 if let Some(mut sup) = stale_xray {
                     let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
                 }
-                self.sync_kill_switch_trip_from_state();
-                self.emit_route_state();
-                return Err(err.into());
+                if !self.is_test && has_enabled_warp && !cfg.route_pinned {
+                    if let Ok(warp_out) = self
+                        .start_builtin_warp_with_masque_fallback(
+                            service,
+                            &cfg,
+                            AUTO_ROUTE_PROBE_TIMEOUT,
+                        )
+                        .await
+                    {
+                        let port = warp_out.supervisor.socks_port();
+                        let label = format_warp_transport_label(&warp_out);
+                        self.bridge
+                            .swap_upstream(UpstreamTarget::Xray { socks_port: port });
+                        self.bridge.swap_dpi(DpiStrategy::Off);
+                        *temp_xray_slot.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(warp_out.supervisor);
+                        AutoRouteResult {
+                            selected_profile_id: Some("builtin-warp".to_string()),
+                            tier: RouteTier::BuiltInWarp,
+                            target_label: label.clone(),
+                            probe: warp_out.probe,
+                            selected_tunnel: None,
+                            selected_dns_id: None,
+                            rolled_back: false,
+                            attempts: vec![AutoRouteAttempt {
+                                tier: RouteTier::BuiltInWarp,
+                                candidate_label: label,
+                                ok: true,
+                                rolled_back: false,
+                                detail: "WARP MASQUE HTTP/3 PQ verified".to_string(),
+                            }],
+                        }
+                    } else {
+                        self.sync_kill_switch_trip_from_state();
+                        self.emit_route_state();
+                        return Err(err.into());
+                    }
+                } else {
+                    self.sync_kill_switch_trip_from_state();
+                    self.emit_route_state();
+                    return Err(err.into());
+                }
             }
         };
+
+        // If AutoRouter failed (non-error outcome) or fell back to PublicPool when BuiltInWarp
+        // is enabled, give `usque` WARP MASQUE HTTP/3 PQ a fast rescue shot.
+        if !self.is_test
+            && has_enabled_warp
+            && !cfg.route_pinned
+            && (!res.probe.ok || res.tier == RouteTier::PublicPool)
+            && let Ok(warp_out) = self
+                .start_builtin_warp_with_masque_fallback(service, &cfg, AUTO_ROUTE_PROBE_TIMEOUT)
+                .await
+        {
+            let port = warp_out.supervisor.socks_port();
+            let label = format_warp_transport_label(&warp_out);
+            self.bridge
+                .swap_upstream(UpstreamTarget::Xray { socks_port: port });
+            self.bridge.swap_dpi(DpiStrategy::Off);
+            let old_temp = temp_xray_slot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .replace(warp_out.supervisor);
+            if let Some(mut sup) = old_temp {
+                let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
+            }
+            res.attempts.push(AutoRouteAttempt {
+                tier: RouteTier::BuiltInWarp,
+                candidate_label: label.clone(),
+                ok: true,
+                rolled_back: false,
+                detail: format!("{} ({} мс)", label, warp_out.probe.latency_ms),
+            });
+            res.selected_profile_id = Some("builtin-warp".to_string());
+            res.tier = RouteTier::BuiltInWarp;
+            res.target_label = label;
+            res.probe = warp_out.probe;
+            res.selected_tunnel = None;
+            res.selected_dns_id = None;
+            res.rolled_back = false;
+        }
 
         if res.probe.ok {
             let new_xray = temp_xray_slot
@@ -1300,6 +1365,7 @@ impl AppCoordinator {
         self.persist_config(&updated)?;
         self.bridge.swap_dpi(strategy.clone());
         self.dns_router.update_dpi(strategy.clone());
+        self.sync_service_dpi_and_dns_overrides(&updated);
         self.sync_elevated_runtime_if_active().await;
 
         self.emit_route_state();
@@ -1575,6 +1641,7 @@ impl AppCoordinator {
         };
         *self.routing.write().unwrap_or_else(|p| p.into_inner()) = routing.clone();
         self.dns_router.clear_cache();
+        self.sync_service_dpi_and_dns_overrides(&updated);
         self.persist_config(&updated)?;
         let _ = self.export_browser_extension_cmd(None);
         self.sync_elevated_runtime_if_active().await;
@@ -1655,6 +1722,8 @@ impl AppCoordinator {
             self.bridge.set_full_proxy_mode(false);
             self.bridge.set_paused(true);
             self.bridge.clear_service_upstreams();
+            self.bridge.clear_service_dpis();
+            self.bridge.clear_service_dns_lookups();
             self.bridge.disconnect_active_connections();
             self.stop_secondary_xrays().await;
             self.stop_xray_sidecar().await;

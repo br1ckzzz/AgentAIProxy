@@ -25,11 +25,14 @@ use agent_ai_proxy_elevated_helper::{ElevatedClient, HelperError, HelperRequest,
 use agent_ai_proxy_net_engine::amnezia::{ImportedAmneziaPayload, parse_amnezia_or_wireguard};
 use agent_ai_proxy_net_engine::bridge::{
     AsyncDnsCandidateResolver, AsyncDomainLookup, CleanDnsLookupAdapter, LocalProxyBridge,
+    ServerPinnedDnsLookup,
 };
 use agent_ai_proxy_net_engine::finder::{TunnelCache, parse_proxy_uri_to_upstream};
 use agent_ai_proxy_net_engine::probe::probe_tcp_endpoint;
 use agent_ai_proxy_net_engine::upstream::UpstreamTarget;
-use agent_ai_proxy_net_engine::warp::{WarpStartConfig, start_and_verify_builtin_warp};
+use agent_ai_proxy_net_engine::warp::{
+    WarpStartConfig, WarpStartOutcome, start_and_verify_builtin_warp_with_masque,
+};
 use agent_ai_proxy_net_engine::xray_supervisor::XraySupervisor;
 use agent_ai_proxy_net_engine::xray_uri::parse_share_uri;
 use base64::Engine as _;
@@ -41,6 +44,7 @@ use crate::{DesktopError, Result};
 
 mod accounts;
 mod apps;
+mod deep_sweep;
 mod dns_diag;
 mod helpers;
 mod network_memory;
@@ -374,7 +378,7 @@ pub struct AppCoordinator {
     last_network_fingerprint: Mutex<Option<String>>,
     sidecar_hash_cache: Mutex<HashMap<SidecarKind, SidecarHashCacheEntry>>,
     antigravity_proc_cache: Mutex<Option<(Instant, AntigravityProcessStatus)>>,
-    sidecar_download_locks: [AsyncMutex<()>; 3],
+    sidecar_download_locks: [AsyncMutex<()>; 4],
     route_op_lock: AsyncMutex<()>,
     elevated_client: AsyncMutex<Option<ElevatedClient>>,
     logger: Arc<LogRingBuffer>,
@@ -429,7 +433,11 @@ impl AppCoordinator {
         is_test: bool,
     ) -> Result<Self> {
         let config_store = ConfigStore::new(paths.config_dir.clone());
-        let cfg = config_store.load_or_default()?;
+        let is_brand_new_config = !config_store.config_path().exists();
+        let mut cfg = config_store.load_or_default()?;
+        if is_brand_new_config && cfg.theme == ThemeMode::System {
+            cfg.theme = ThemeMode::Light;
+        }
         let secrets = Arc::new(SecretStore::open(paths.secrets_file())?);
         let routing = Arc::new(RwLock::new(cfg.routing.clone()));
 
@@ -560,6 +568,7 @@ impl AppCoordinator {
                 AsyncMutex::new(()),
                 AsyncMutex::new(()),
                 AsyncMutex::new(()),
+                AsyncMutex::new(()),
             ],
             route_op_lock: AsyncMutex::new(()),
             elevated_client: AsyncMutex::new(None),
@@ -599,9 +608,10 @@ impl AppCoordinator {
             }
         }
 
-        if !coord.is_test {
+        {
             let init_cfg = coord.snapshot_config();
-            if !init_cfg.service_route_overrides.is_empty() {
+            coord.sync_service_dpi_and_dns_overrides(&init_cfg);
+            if !coord.is_test && !init_cfg.service_route_overrides.is_empty() {
                 let _ = coord.apply_service_route_overrides_locked(&init_cfg).await;
             }
         }
@@ -1566,6 +1576,8 @@ impl AppCoordinator {
     pub async fn shutdown(&self) {
         let _ = self.log_forward_stop.send(true);
         self.bridge.clear_service_upstreams();
+        self.bridge.clear_service_dpis();
+        self.bridge.clear_service_dns_lookups();
         self.stop_secondary_xrays().await;
         self.stop_xray_sidecar().await;
 
@@ -1644,6 +1656,8 @@ impl AppCoordinator {
         }
 
         self.bridge.clear_service_upstreams();
+        self.bridge.clear_service_dpis();
+        self.bridge.clear_service_dns_lookups();
         self.stop_secondary_xrays().await;
         self.stop_xray_sidecar().await;
 
@@ -1838,6 +1852,108 @@ impl AppCoordinator {
                 self.clear_split_wintun_state_if_active();
                 self.emit_route_state();
             }
+        }
+    }
+
+    pub(super) fn usque_config_path(&self) -> PathBuf {
+        self.paths.config_dir.join("usque-warp.json")
+    }
+
+    /// Starts built-in Cloudflare WARP trying `usque` HTTP/3 Post-Quantum MASQUE first,
+    /// then automatically falling back to WireGuard/AmneziaWG (`DNS = 1.1.1.1` + parallel fast race).
+    pub(super) async fn start_builtin_warp_with_masque_fallback(
+        &self,
+        service: AiService,
+        cfg: &AppConfig,
+        probe_timeout: Duration,
+    ) -> Result<WarpStartOutcome> {
+        let usque_bin = self.ensure_sidecar_ready(SidecarKind::Usque).await.ok();
+        let wp_res = self.ensure_sidecar_ready(SidecarKind::Wireproxy).await;
+        let wp_bin = match wp_res {
+            Ok(p) => p,
+            Err(err) => {
+                if usque_bin.is_some() {
+                    self.paths.local_bin_dir().join(if cfg!(windows) {
+                        "wireproxy.exe"
+                    } else {
+                        "wireproxy"
+                    })
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+        let xray_bin = self.ensure_sidecar_ready(SidecarKind::Xray).await.ok();
+        let usque_cfg_path = self.usque_config_path();
+        let warp_cfg = WarpStartConfig {
+            wireproxy_bin: &wp_bin,
+            xray_bin: xray_bin.as_deref(),
+            allow_unpinned: false,
+            secrets: self.secrets.as_ref(),
+            service,
+            blocked_countries: &cfg.blocked_countries,
+            routing: Arc::clone(&self.routing),
+            dpi: &cfg.dpi_strategy,
+            probe_timeout,
+            dns_resolver: Some(
+                Arc::clone(&self.dns_candidate_resolver) as Arc<dyn AsyncDnsCandidateResolver>
+            ),
+            logger: Some(Arc::clone(&self.logger)),
+        };
+        let outcome = start_and_verify_builtin_warp_with_masque(
+            &warp_cfg,
+            usque_bin.as_deref(),
+            Some(usque_cfg_path.as_path()),
+        )
+        .await?;
+        Ok(outcome)
+    }
+
+    /// Rebuilds per-service DPI strategy and pinned SmartDNS lookup maps in `LocalProxyBridge`
+    /// from `cfg.routing.service_dpi_overrides` and `cfg.routing.service_dns_overrides`.
+    pub(super) fn sync_service_dpi_and_dns_overrides(&self, cfg: &AppConfig) {
+        let is_paused = self
+            .flags
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .bridge_paused;
+        if is_paused {
+            self.bridge.clear_service_dpis();
+            self.bridge.clear_service_dns_lookups();
+            return;
+        }
+
+        let mut dpi_map: HashMap<AiServiceGroup, DpiStrategy> = HashMap::new();
+        for (&group, strategy) in &cfg.routing.service_dpi_overrides {
+            dpi_map.insert(group, strategy.clone());
+        }
+        if dpi_map.is_empty() {
+            self.bridge.clear_service_dpis();
+        } else {
+            self.bridge.set_service_dpis(dpi_map);
+        }
+
+        let mut dns_map: HashMap<AiServiceGroup, Arc<dyn AsyncDomainLookup>> = HashMap::new();
+        for (&group, server_id) in &cfg.routing.service_dns_overrides {
+            if let Some(server) = cfg.dns_servers.iter().find(|s| s.id == *server_id) {
+                let eff_dpi = cfg
+                    .routing
+                    .service_dpi_overrides
+                    .get(&group)
+                    .cloned()
+                    .unwrap_or_else(|| cfg.dpi_strategy.clone());
+                let lookup: Arc<dyn AsyncDomainLookup> = Arc::new(ServerPinnedDnsLookup::new(
+                    Arc::clone(&self.dns_candidate_resolver) as Arc<dyn AsyncDnsCandidateResolver>,
+                    server.clone(),
+                    eff_dpi,
+                ));
+                dns_map.insert(group, lookup);
+            }
+        }
+        if dns_map.is_empty() {
+            self.bridge.clear_service_dns_lookups();
+        } else {
+            self.bridge.set_service_dns_lookups(dns_map);
         }
     }
 
@@ -2207,6 +2323,10 @@ impl AppCoordinator {
                     );
                     return direct_fallback();
                 }
+                let usque_bin =
+                    paths
+                        .local_bin_dir()
+                        .join(if cfg!(windows) { "usque.exe" } else { "usque" });
                 let wp_bin = paths.local_bin_dir().join(if cfg!(windows) {
                     "wireproxy.exe"
                 } else {
@@ -2216,14 +2336,15 @@ impl AppCoordinator {
                     paths
                         .local_bin_dir()
                         .join(if cfg!(windows) { "xray.exe" } else { "xray" });
-                if !wp_bin.is_file() {
+                if !usque_bin.is_file() && !wp_bin.is_file() {
                     logger.push(
                         LogLevel::Warn,
                         "Startup",
-                        "Persisted BuiltInWarp profile needs wireproxy sidecar on startup; falling back to Direct + DPI Desync",
+                        "Persisted BuiltInWarp profile needs usque or wireproxy sidecar on startup; falling back to Direct + DPI Desync",
                     );
                     return direct_fallback();
                 }
+                let usque_cfg_path = paths.config_dir.join("usque-warp.json");
                 let warp_cfg = WarpStartConfig {
                     wireproxy_bin: &wp_bin,
                     xray_bin: xray_bin.is_file().then_some(xray_bin.as_path()),
@@ -2239,10 +2360,16 @@ impl AppCoordinator {
                     ),
                     logger: Some(Arc::clone(logger)),
                 };
-                match start_and_verify_builtin_warp(&warp_cfg).await {
+                match start_and_verify_builtin_warp_with_masque(
+                    &warp_cfg,
+                    usque_bin.is_file().then_some(usque_bin.as_path()),
+                    Some(usque_cfg_path.as_path()),
+                )
+                .await
+                {
                     Ok(outcome) => {
                         let socks_port = outcome.supervisor.socks_port();
-                        let label = format!("warp://{}", outcome.endpoint);
+                        let label = format_warp_transport_label(&outcome);
                         (
                             UpstreamTarget::Xray { socks_port },
                             DpiStrategy::Off,

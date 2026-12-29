@@ -13,6 +13,7 @@ use agent_ai_proxy_dns_engine::windows_dns;
 use agent_ai_proxy_elevated_helper::HelperResponse;
 use agent_ai_proxy_net_engine::probe::ServiceProbeResult;
 use agent_ai_proxy_net_engine::upstream::{ProxyCredentials, UpstreamTarget};
+use agent_ai_proxy_net_engine::warp::{WarpHopMode, WarpStartOutcome, WarpTransportKind};
 
 use crate::{DesktopError, Result};
 
@@ -543,7 +544,7 @@ pub(super) fn extract_sidecar_binary_from_zip(
             .to_ascii_lowercase();
         let matched = match kind {
             SidecarKind::Wintun => norm.ends_with("amd64/wintun.dll") || norm == "wintun.dll",
-            SidecarKind::Xray | SidecarKind::Wireproxy => rel_path
+            SidecarKind::Xray | SidecarKind::Wireproxy | SidecarKind::Usque => rel_path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.eq_ignore_ascii_case(target_file_name)),
@@ -769,6 +770,7 @@ fn extract_tar_gz_safely(tar_gz_path: &Path, dest_dir: &Path) -> Result<()> {
                     | "agent-ai-recovery"
                     | "xray"
                     | "wireproxy"
+                    | "usque"
             ) || file_name.ends_with(".sh");
             let mode = if is_known_bin {
                 0o755
@@ -1061,5 +1063,33 @@ pub(super) fn sidecar_transport_order(has_proxy_upstream: bool) -> &'static [boo
         &[true, false]
     } else {
         &[false]
+    }
+}
+
+pub(super) fn format_warp_transport_name(transport: WarpTransportKind) -> &'static str {
+    match transport {
+        WarpTransportKind::MasqueHttp3 => "WARP MASQUE",
+        WarpTransportKind::AmneziaWg => "WARP AWG/WG",
+        WarpTransportKind::WireGuard => "WARP AWG/WG",
+    }
+}
+
+pub(super) fn format_warp_transport_label(outcome: &WarpStartOutcome) -> String {
+    match outcome.transport {
+        WarpTransportKind::MasqueHttp3 => "WARP MASQUE (HTTP/3 PQ)".to_string(),
+        WarpTransportKind::AmneziaWg => {
+            let hop_tag = match outcome.hop_mode {
+                WarpHopMode::OneHop => "1-hop",
+                WarpHopMode::TwoHop => "2-hop",
+            };
+            format!("WARP AWG/WG ({hop_tag})://{}", outcome.endpoint)
+        }
+        WarpTransportKind::WireGuard => {
+            let hop_tag = match outcome.hop_mode {
+                WarpHopMode::OneHop => "1-hop",
+                WarpHopMode::TwoHop => "2-hop",
+            };
+            format!("WARP AWG/WG ({hop_tag})://{}", outcome.endpoint)
+        }
     }
 }
