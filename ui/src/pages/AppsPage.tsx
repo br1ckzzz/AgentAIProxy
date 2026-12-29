@@ -1,16 +1,19 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   addCustomApp,
+  autoRouteServiceGroup,
   checkAntigravityPreflight,
   checkModelResponseLive,
   launchApp,
   pickFile,
+  probeServiceRoute,
   recoverInternet,
   removeCustomApp,
   rollbackApp,
   runServiceDiagnostics,
   setAppLaunchOptions,
   setBlockUpdaters,
+  setServiceRouteConfig,
   setupApp,
   updateAppPaths,
   verifyRepairApp,
@@ -23,16 +26,30 @@ import { RouteBanner } from "../components/RouteBanner";
 import { SplitPane } from "../components/SplitPane";
 import type {
   AiService,
+  AiServiceGroup,
   AppEntry,
   AppFamily,
   AutoRouteProgress,
   AutostartBypassMode,
+  DnsServerConfig,
+  DpiStrategy,
   ModelResponseCheckResult,
+  ProxyProfileView,
   RecoveryReport,
   RouteStateSnapshot,
   ServiceProbeResult,
+  ServiceRouteStatusEntry,
 } from "../types/backend";
-import { humanizeMessage } from "../utils/humanizeError";
+import { humanizeError, humanizeMessage } from "../utils/humanizeError";
+import {
+  decodeServiceRouteSelection,
+  encodeServiceRouteSelection,
+  filterCustomProfiles,
+  formatServiceRouteStatusBadge,
+  getSmartDnsChoices,
+  SERVICE_GROUPS,
+  SMART_DNS_PREFIX,
+} from "../utils/serviceRoutes";
 import {
   formatAppFamily,
   formatCountryBadge,
@@ -46,6 +63,11 @@ interface AppsPageProps {
   route: RouteStateSnapshot;
   blockUpdaters: boolean;
   apps: AppEntry[];
+  profiles?: ProxyProfileView[];
+  dnsServers?: DnsServerConfig[];
+  serviceRouteOverrides?: Partial<Record<AiServiceGroup, string>>;
+  serviceDnsOverrides?: Partial<Record<AiServiceGroup, string>>;
+  serviceRouteStatuses?: ServiceRouteStatusEntry[];
   scanningApps: boolean;
   selectedService: AiService;
   onSelectService: (service: AiService) => void;
@@ -57,6 +79,7 @@ interface AppsPageProps {
   checkingModels?: boolean;
   onCheckModels?: () => void;
   onRunAutoRoute: () => void;
+  onOpenDeepSweep?: () => void;
   onVerifyPinnedRoute?: () => void;
   onToggleConnection?: (connected: boolean) => void;
   onTogglePin?: (pinned: boolean) => void;
@@ -64,6 +87,14 @@ interface AppsPageProps {
   onToggleProxyAllForeign?: (enabled: boolean) => void;
   onToggleSplitWintun?: (enabled: boolean) => void;
   onTogglePublicPool: (enabled: boolean) => void;
+  onChangeServiceRoute?: (
+    group: AiServiceGroup,
+    profileId: string | null,
+    dnsServerId: string | null,
+    dpiStrategy?: DpiStrategy | null,
+  ) => Promise<void>;
+  onAutoRouteServiceGroup?: (group: AiServiceGroup) => Promise<void>;
+  onProbeServiceGroup?: (group: AiServiceGroup) => Promise<void>;
   onOpenSettings: () => void;
   onScanApps: () => Promise<void>;
   onRefreshState: () => Promise<void>;
@@ -130,6 +161,11 @@ export function AppsPage({
   route,
   blockUpdaters,
   apps,
+  profiles = [],
+  dnsServers = [],
+  serviceRouteOverrides = {},
+  serviceDnsOverrides = {},
+  serviceRouteStatuses = [],
   scanningApps,
   selectedService,
   onSelectService,
@@ -141,6 +177,7 @@ export function AppsPage({
   checkingModels: externalCheckingModels,
   onCheckModels: externalOnCheckModels,
   onRunAutoRoute,
+  onOpenDeepSweep,
   onVerifyPinnedRoute,
   onToggleConnection,
   onTogglePin,
@@ -148,6 +185,9 @@ export function AppsPage({
   onToggleProxyAllForeign,
   onToggleSplitWintun,
   onTogglePublicPool,
+  onChangeServiceRoute,
+  onAutoRouteServiceGroup,
+  onProbeServiceGroup,
   onOpenSettings,
   onScanApps,
   onRefreshState,
@@ -170,6 +210,134 @@ export function AppsPage({
   const [lastProbe, setLastProbe] = useState<ServiceProbeResult | null>(null);
   const [localModelResult, setLocalModelResult] = useState<ModelResponseCheckResult | null>(null);
   const [localCheckingModels, setLocalCheckingModels] = useState(false);
+
+  const hasAnyOverride = SERVICE_GROUPS.some((g) => Boolean(serviceRouteOverrides[g.id]));
+  const [splitStripMode, setSplitStripMode] = useState<"unified" | "split">(
+    hasAnyOverride ? "split" : "split",
+  );
+  const [stripBusyGroup, setStripBusyGroup] = useState<AiServiceGroup | null>(null);
+  const [stripAutoAllBusy, setStripAutoAllBusy] = useState(false);
+  const [stripLocalStatuses, setStripLocalStatuses] = useState<
+    Partial<Record<AiServiceGroup, ServiceRouteStatusEntry>>
+  >({});
+
+  const customProfiles = useMemo(() => filterCustomProfiles(profiles), [profiles]);
+  const smartDnsChoices = useMemo(() => getSmartDnsChoices(dnsServers), [dnsServers]);
+  const stripStatusMap = useMemo(() => {
+    const map = new Map<AiServiceGroup, ServiceRouteStatusEntry>();
+    for (const s of serviceRouteStatuses) {
+      map.set(s.group, s);
+    }
+    for (const [k, v] of Object.entries(stripLocalStatuses)) {
+      if (v) map.set(k as AiServiceGroup, v);
+    }
+    return map;
+  }, [serviceRouteStatuses, stripLocalStatuses]);
+
+  const handleStripStrategyChange = async (group: AiServiceGroup, rawValue: string) => {
+    const { profileId, dnsServerId } = decodeServiceRouteSelection(rawValue);
+    setStripBusyGroup(group);
+    try {
+      if (onChangeServiceRoute) {
+        await onChangeServiceRoute(group, profileId, dnsServerId, null);
+      } else {
+        const res = await setServiceRouteConfig(group, profileId, dnsServerId, null);
+        setStripLocalStatuses((prev) => ({ ...prev, [group]: res }));
+        await onRefreshState();
+        onNotify(
+          "success",
+          profileId
+            ? `Маршрут сервиса обновлён (${res.profile_name}).`
+            : "Сервис возвращён на основной маршрут.",
+        );
+      }
+    } catch (err) {
+      onNotify("error", `Не удалось изменить маршрут сервиса: ${humanizeError(err).explanation}`);
+    } finally {
+      setStripBusyGroup(null);
+    }
+  };
+
+  const handleStripAutoGroup = async (group: AiServiceGroup) => {
+    setStripBusyGroup(group);
+    try {
+      if (onAutoRouteServiceGroup) {
+        await onAutoRouteServiceGroup(group);
+      } else {
+        const res = await autoRouteServiceGroup(group);
+        setStripLocalStatuses((prev) => ({ ...prev, [group]: res }));
+        await onRefreshState();
+        onNotify(
+          res.state === "failed" || res.state === "degraded" ? "warn" : "success",
+          `Автоподбор для группы: ${res.profile_name}.`,
+        );
+      }
+    } catch (err) {
+      onNotify("error", `Автоподбор группы не удался: ${humanizeError(err).explanation}`);
+    } finally {
+      setStripBusyGroup(null);
+    }
+  };
+
+  const handleStripProbeGroup = async (group: AiServiceGroup) => {
+    setStripBusyGroup(group);
+    try {
+      if (onProbeServiceGroup) {
+        await onProbeServiceGroup(group);
+      } else {
+        const res = await probeServiceRoute(group);
+        setStripLocalStatuses((prev) => ({ ...prev, [group]: res }));
+        await onRefreshState();
+      }
+    } catch (err) {
+      onNotify("error", `Проверка маршрута не удалась: ${humanizeError(err).explanation}`);
+    } finally {
+      setStripBusyGroup(null);
+    }
+  };
+
+  const handleStripAutoAllGroups = async () => {
+    setStripAutoAllBusy(true);
+    setSplitStripMode("split");
+    try {
+      for (const grp of SERVICE_GROUPS) {
+        setStripBusyGroup(grp.id);
+        if (onAutoRouteServiceGroup) {
+          await onAutoRouteServiceGroup(grp.id);
+        } else {
+          const res = await autoRouteServiceGroup(grp.id);
+          setStripLocalStatuses((prev) => ({ ...prev, [grp.id]: res }));
+        }
+      }
+      await onRefreshState();
+      onNotify("success", "Автоподбор выполнен для всех 4 групп ИИ-сервисов.");
+    } catch (err) {
+      onNotify("error", `Ошибка автоподбора групп: ${humanizeError(err).explanation}`);
+    } finally {
+      setStripBusyGroup(null);
+      setStripAutoAllBusy(false);
+    }
+  };
+
+  const handleResetAllServiceRoutes = async () => {
+    setStripAutoAllBusy(true);
+    try {
+      for (const grp of SERVICE_GROUPS) {
+        if (!serviceRouteOverrides[grp.id]) continue;
+        if (onChangeServiceRoute) {
+          await onChangeServiceRoute(grp.id, null, null, null);
+        } else {
+          await setServiceRouteConfig(grp.id, null, null, null);
+        }
+      }
+      await onRefreshState();
+      onNotify("info", "Все ИИ-сервисы переведены на единый основной маршрут.");
+    } catch (err) {
+      onNotify("error", `Не удалось сбросить раздельные маршруты: ${humanizeError(err).explanation}`);
+    } finally {
+      setStripAutoAllBusy(false);
+    }
+  };
 
   const modelCheckResult = externalModelCheckResult !== undefined ? externalModelCheckResult : localModelResult;
   const checkingModels = externalCheckingModels !== undefined ? externalCheckingModels : localCheckingModels;
@@ -486,11 +654,175 @@ export function AppsPage({
           onCheck={() => void handleCheckModelsLocal()}
           apps={apps}
           variant="compact"
+          onOpenPerServiceForGroup={() => setSplitStripMode("split")}
         />
       </div>
 
+      {/* Elevated Compact Per-Service Split-Tunneling Strip */}
+      <section className="card split-routes-strip" aria-label="Раздельные маршруты по ИИ-сервисам">
+        <div className="split-routes-strip-head">
+          <div className="toolbar-group" style={{ gap: 8 }}>
+            <span className="bento-card-label field-label-inline">
+              <span>Раздельные маршруты по ИИ-сервисам</span>
+              <HelpTip
+                label="Как работают раздельные маршруты по ИИ-сервисам"
+                text="На одном локальном порту :18080 каждая группа ИИ может идти по своему маршруту: например, Google / Antigravity через WARP MASQUE, а OpenAI / Codex через Smart DNS · Lunemi."
+              />
+            </span>
+            <div className="segmented segmented-compact" role="group" aria-label="Режим маршрутизации групп">
+              <button
+                type="button"
+                className={`segmented-btn${splitStripMode === "unified" ? " active" : ""}`}
+                aria-pressed={splitStripMode === "unified"}
+                onClick={() => setSplitStripMode("unified")}
+              >
+                Единый
+              </button>
+              <button
+                type="button"
+                className={`segmented-btn${splitStripMode === "split" ? " active" : ""}`}
+                aria-pressed={splitStripMode === "split"}
+                onClick={() => setSplitStripMode("split")}
+              >
+                Раздельный
+              </button>
+            </div>
+            <HelpTip
+              label="Чем отличается «Единый» от «Раздельного»"
+              text="В «Едином» режиме все ИИ-сервисы используют один основной маршрут. В «Раздельном» — можно назначить независимый узел, WARP MASQUE или Smart DNS для каждой из 4 групп."
+            />
+          </div>
+
+          <div className="toolbar-group" style={{ gap: 6 }}>
+            {splitStripMode === "unified" && hasAnyOverride && (
+              <button
+                type="button"
+                className="btn btn-sm btn-warn"
+                disabled={stripAutoAllBusy || autoRouting}
+                onClick={() => void handleResetAllServiceRoutes()}
+              >
+                Сбросить все на основной
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm btn-gold-soft"
+              disabled={stripAutoAllBusy || stripBusyGroup !== null || autoRouting}
+              onClick={() => void handleStripAutoAllGroups()}
+            >
+              {stripAutoAllBusy ? "Подбор групп…" : "Автоподбор для всех групп"}
+            </button>
+            <HelpTip
+              align="right"
+              label="Что делает «Автоподбор для всех групп»"
+              text="Поочерёдно подбирает рабочий маршрут (личный узел, WARP MASQUE или Smart DNS × DPI) для Google, OpenAI, Anthropic и Cursor."
+            />
+          </div>
+        </div>
+
+        {splitStripMode === "unified" ? (
+          <div className="split-routes-unified-note">
+            <span>
+              Все ИИ-сервисы идут через основной маршрут (<strong>{route.active_profile_name}</strong>).
+              {hasAnyOverride
+                ? " Сейчас активны отдельные переопределения — переключитесь на «Раздельный» или сбросьте на основной."
+                : " Нажмите «Раздельный», чтобы настроить разные стратегии для Google, OpenAI, Claude и Cursor."}
+            </span>
+          </div>
+        ) : (
+          <div className="split-routes-strip-grid">
+            {SERVICE_GROUPS.map((grp) => {
+              const currentProfile = serviceRouteOverrides[grp.id] ?? null;
+              const currentDns = serviceDnsOverrides[grp.id] ?? null;
+              const currentVal = encodeServiceRouteSelection(currentProfile, currentDns);
+              const entry = stripStatusMap.get(grp.id);
+              const isGroupBusy = stripBusyGroup === grp.id;
+              const badge = formatServiceRouteStatusBadge(
+                entry,
+                currentVal,
+                Boolean(route.bridge_paused),
+                isGroupBusy,
+              );
+              return (
+                <div
+                  key={grp.id}
+                  className={`split-strip-card${
+                    badge.state === "failed" || badge.state === "degraded" ? " is-error" : ""
+                  }`}
+                >
+                  <div className="split-strip-card-head">
+                    <span className="split-strip-card-title">{grp.shortLabel}</span>
+                    <span className={badge.pillClass} title={badge.failureReason ?? undefined}>
+                      {badge.label}
+                    </span>
+                  </div>
+                  <div className="split-strip-card-controls">
+                    <select
+                      className="select split-strip-select"
+                      aria-label={`Стратегия для ${grp.shortLabel}`}
+                      value={currentVal}
+                      disabled={isGroupBusy || stripAutoAllBusy || autoRouting}
+                      onChange={(e) => void handleStripStrategyChange(grp.id, e.target.value)}
+                    >
+                      <option value="">Как основной</option>
+                      <option value="builtin-warp">WARP MASQUE</option>
+                      <option value="smart-dns-only">Smart DNS (текущий)</option>
+                      {smartDnsChoices.map((dns) => (
+                        <option key={dns.id} value={`${SMART_DNS_PREFIX}${dns.id}`}>
+                          Smart DNS · {dns.shortName}
+                        </option>
+                      ))}
+                      {customProfiles.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-gold-soft"
+                      aria-label={`Авто для ${grp.shortLabel}`}
+                      disabled={isGroupBusy || stripAutoAllBusy || autoRouting}
+                      onClick={() => void handleStripAutoGroup(grp.id)}
+                    >
+                      Авто
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      aria-label={`Проверить ${grp.shortLabel}`}
+                      title={`Проверить маршрут ${grp.shortLabel}`}
+                      disabled={isGroupBusy || stripAutoAllBusy || autoRouting}
+                      onClick={() => void handleStripProbeGroup(grp.id)}
+                    >
+                      ↻
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
       <div className="toolbar">
         <div className="toolbar-group">
+          {onOpenDeepSweep && (
+            <div className="toolbar-group" style={{ gap: 5 }}>
+              <button
+                type="button"
+                className="btn btn-gold"
+                disabled={autoRouting || togglingConnection}
+                onClick={onOpenDeepSweep}
+              >
+                Не работает? Глубокий подбор
+              </button>
+              <HelpTip
+                label="Что делает «Глубокий подбор»"
+                text="Запускает 5-этапную проверку всех способов обхода (личные узлы → встроенный WARP MASQUE → Smart DNS × DPI → автосборка гибрида → публичный пул) и предлагает рабочую связку для всех ИИ-сервисов."
+              />
+            </div>
+          )}
           <div className="toolbar-group" style={{ gap: 5 }}>
             <button
               type="button"

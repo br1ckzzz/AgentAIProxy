@@ -59,15 +59,15 @@ const GOOGLE_REGION_LINKS = [
 ] as const;
 
 const SIMPLE_FEATURES = [
-  "Небольшое окно 780×560, удобно помещается на экране ноутбука",
-  "Проверка реального ответа модели и тумблер «Закрепить сервер»",
-  "Одновременный запуск Antigravity и ChatGPT / Codex",
+  "Компактное окно 800×610 — удобно помещается на экране ноутбука",
+  "Проверка ответа моделей, «Закрепить сервер» и выбор маршрута «По сервисам»",
+  "Встроенный «Глубокий подбор» и запуск Antigravity, Codex, Claude и Cursor",
   "Обычные сайты и банки идут напрямую без VPN",
 ];
 
 const EXTENDED_FEATURES = [
-  "Kill Switch, Split-Tunnel TUN, DPI Desync, публичный пул",
-  "Опции для отдельных программ, свои домены и DNS",
+  "Kill Switch, Split-Tunnel TUN, DPI Desync, раздельные маршруты по ИИ-сервисам",
+  "Опции для отдельных программ, свои домены, подписки и Smart DNS",
   "Импорт и экспорт настроек (с секретами или без)",
   "Живой журнал трафика и понятная диагностика ошибок",
 ];
@@ -86,6 +86,43 @@ const QUICK_HINTS = [
     desc: "Кнопка «Восстановить интернет» сбросит мост, сокеты и DNS-кэш.",
   },
 ];
+
+const ROUTING_MODES_CARDS = [
+  {
+    title: "1. Один общий",
+    badge: "Проще всего",
+    desc: "Все ИИ-программы идут через один выбранный или автоматически подобранный маршрут. Обычные сайты (.ru) и локальная сеть всегда остаются напрямую.",
+  },
+  {
+    title: "2. По сервисам",
+    badge: "Гибрид на :18080",
+    desc: "У каждой группы (Google / Antigravity, OpenAI / Codex, Claude, Cursor) может быть свой способ обхода на одном порту: например, Google через встроенный WARP MASQUE, а OpenAI через Smart DNS · Lunemi.",
+  },
+  {
+    title: "3. Глубокий подбор",
+    badge: "5 этапов",
+    desc: "Когда обычный автоподбор не помог: по очереди проверяет личные узлы, встроенный WARP MASQUE, Smart DNS × DPI, автоматически собирает гибрид по сервисам и при необходимости пробует публичный пул.",
+  },
+] as const;
+
+const MANUAL_VPN_PROTOCOLS = [
+  {
+    label: "VLESS (Reality, XHTTP, TCP, WS, gRPC), VMess, Trojan, Shadowsocks",
+    code: "vless://, vmess://, trojan://, ss://",
+  },
+  {
+    label: "WireGuard / AmneziaWG",
+    code: ".conf с параметрами обфускации",
+  },
+  {
+    label: "HTTP / HTTPS и SOCKS4 / SOCKS4a / SOCKS5",
+    code: "с логином/паролем или без",
+  },
+  {
+    label: "URL-подписки и локальный порт вашего VPN-клиента",
+    code: "v2rayN, Hiddify, NekoRay, Clash, Sing-Box и др.",
+  },
+] as const;
 
 interface ErrorRefItem {
   code: string;
@@ -122,7 +159,7 @@ const ERROR_REFERENCE: ReadonlyArray<ErrorRefItem> = [
     title: "Сервер выхода в заблокированном регионе",
     scope: "network",
     cause: "Выбранный прокси-узел определяется в неподдерживаемой стране или сайт открыт мимо расширения.",
-    action: "Нажмите «Автоподбор» / выберите другой узел, а для браузера включите наше расширение.",
+    action: "Нажмите «Глубокий подбор» / «Автоподбор» или задайте отдельный маршрут для сервиса.",
   },
   {
     code: "Зависание сети · конфликт VPN / DNS",
@@ -160,13 +197,13 @@ export function OnboardingModal({
 }: OnboardingModalProps) {
   const [dontShowAgain, setDontShowAgain] = useState(true);
   const [selectedMode, setSelectedMode] = useState<UiMode>(currentMode);
-  const [activeView, setActiveView] = useState<"guide" | "errors">("guide");
+  const [activeView, setActiveView] = useState<"modes" | "routing" | "errors">("modes");
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
       setSelectedMode(currentMode);
-      setActiveView("guide");
+      setActiveView("modes");
     }
   }, [open, currentMode]);
 
@@ -247,11 +284,20 @@ export function OnboardingModal({
               <button
                 type="button"
                 role="tab"
-                aria-selected={activeView === "guide"}
-                className={`segmented-btn${activeView === "guide" ? " active" : ""}`}
-                onClick={() => setActiveView("guide")}
+                aria-selected={activeView === "modes"}
+                className={`segmented-btn${activeView === "modes" ? " active" : ""}`}
+                onClick={() => setActiveView("modes")}
               >
-                Гид
+                Режимы
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeView === "routing"}
+                className={`segmented-btn${activeView === "routing" ? " active" : ""}`}
+                onClick={() => setActiveView("routing")}
+              >
+                Подбор и маршруты
               </button>
               <button
                 type="button"
@@ -277,7 +323,50 @@ export function OnboardingModal({
           </div>
         </div>
 
-        {activeView === "errors" ? (
+        {activeView === "routing" ? (
+          <div className="onboarding-routing-panel" role="tabpanel" aria-label="Подбор и маршруты">
+            <div className="onboarding-routing-grid">
+              {ROUTING_MODES_CARDS.map((card) => (
+                <div key={card.title} className="onboarding-routing-card">
+                  <div className="onboarding-mode-head">
+                    <span className="onboarding-step-title">{card.title}</span>
+                    <span className="pill pill-accent">{card.badge}</span>
+                  </div>
+                  <p className="onboarding-step-desc" style={{ margin: 0 }}>
+                    {card.desc}
+                  </p>
+                </div>
+              ))}
+            </div>
+
+            <div className="onboarding-fallback-footnote">
+              <div className="onboarding-fallback-head">
+                <span className="onboarding-step-title">
+                  Если ни один автоматический подбор не помог — добавьте свой VPN или прокси
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-gold btn-sm"
+                  onClick={() => {
+                    onSelectMode?.("extended");
+                    onClose(dontShowAgain);
+                    onOpenConnection();
+                  }}
+                >
+                  Открыть «Узлы»
+                </button>
+              </div>
+              <ul className="onboarding-protocol-list">
+                {MANUAL_VPN_PROTOCOLS.map((proto) => (
+                  <li key={proto.label}>
+                    <strong>{proto.label}</strong>{" "}
+                    <span className="onboarding-protocol-meta">({proto.code})</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        ) : activeView === "errors" ? (
           <div className="error-ref-panel" role="tabpanel" aria-label="Справочник ошибок">
             <p className="card-subtitle" style={{ margin: 0 }}>
               Часть ошибок выставляет сам провайдер на стороне аккаунта — в таких случаях сетевой

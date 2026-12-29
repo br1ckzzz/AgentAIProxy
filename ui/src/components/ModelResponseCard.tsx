@@ -1,10 +1,13 @@
 import type {
   AiService,
+  AiServiceGroup,
   AppEntry,
   ModelResponseCheckResult,
   ModelServiceCheckItem,
 } from "../types/backend";
+import { serviceToGroup } from "../utils/serviceRoutes";
 import { formatLatency } from "../utils/uiHelpers";
+import { HelpTip } from "./HelpTip";
 
 interface ModelResponseCardProps {
   result: ModelResponseCheckResult | null;
@@ -12,6 +15,8 @@ interface ModelResponseCardProps {
   onCheck: () => void;
   apps?: AppEntry[];
   variant?: "simple" | "compact";
+  embedded?: boolean;
+  onOpenPerServiceForGroup?: (group: AiServiceGroup) => void;
 }
 
 const SERVICE_ORDER: AiService[] = ["antigravity", "gemini", "codex", "claude", "cursor"];
@@ -132,6 +137,8 @@ export function ModelResponseCard({
   onCheck,
   apps,
   variant = "simple",
+  embedded = false,
+  onOpenPerServiceForGroup,
 }: ModelResponseCardProps) {
   const installedServices = deriveInstalledServices(apps);
   const displayedServices: AiService[] = [...installedServices];
@@ -170,7 +177,13 @@ export function ModelResponseCard({
       aria-label="Проверка ответа модели"
     >
       <div className="bento-card-head">
-        <span className="bento-card-label">2. Проверка ответа модели</span>
+        <span className="bento-card-label field-label-inline">
+          <span>{embedded ? "Проверка ответа модели" : "2. Проверка ответа модели"}</span>
+          <HelpTip
+            label="Как работает проверка ответа модели"
+            text="Отправляет лёгкий проверочный запрос к серверам установленных ИИ без разрыва активного соединения и показывает реальную задержку или региональное ограничение."
+          />
+        </span>
         <span className={`bento-subtle-tag${variant === "compact" ? " ok-tag" : ""}`}>
           без разрыва
         </span>
@@ -181,6 +194,11 @@ export function ModelResponseCard({
           const item = findItem(result, svc);
           const status = resolveRowStatus(item, checking);
           const meta = SERVICE_META[svc];
+          const showSplitShortcut =
+            Boolean(onOpenPerServiceForGroup) &&
+            !checking &&
+            item !== null &&
+            (!item.ok || item.geo_blocked);
           return (
             <div
               key={svc}
@@ -193,10 +211,21 @@ export function ModelResponseCard({
                   {status.detailText || meta.fallbackSub}
                 </span>
               </div>
-              <span className={`model-check-stat tone-${status.tone}`}>
-                <StatusGlyph status={status.tone} />
-                <span>{status.badgeText}</span>
-              </span>
+              <div className="model-check-right">
+                {showSplitShortcut && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-gold-soft"
+                    onClick={() => onOpenPerServiceForGroup?.(serviceToGroup(svc))}
+                  >
+                    Отдельный маршрут
+                  </button>
+                )}
+                <span className={`model-check-stat tone-${status.tone}`}>
+                  <StatusGlyph status={status.tone} />
+                  <span>{status.badgeText}</span>
+                </span>
+              </div>
             </div>
           );
         })}
