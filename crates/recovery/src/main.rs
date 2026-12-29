@@ -8,9 +8,9 @@
 //! - Removes owned NRPT / Split-DNS rules and flushes OS DNS cache
 //! - Cleans up leftover `198.18.0.0/15` split-tunnel routes
 //! - Rolls back configured AI app settings/shims/shortcuts from SHA-256 verified backups
-//! - With `--full-uninstall`, also removes OS autostart registration.
+//! - With `--full-uninstall`, also removes OS autostart registration and leftover update/cache artifacts.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use agent_ai_proxy_app_manager::autostart;
@@ -256,7 +256,7 @@ fn main() -> ExitCode {
             "AgentAIProxy Recovery — автономное восстановление сети и откат настроек\n\n\
              Использование:\n  AgentAIProxy-Recovery [--dry-run] [--full-uninstall] [--quiet] [--json]\n\n\
              Флаги:\n  --dry-run         Только проверить, что будет восстановлено, без изменений\n  \
-             --full-uninstall  Дополнительно удалить автозапуск с системой\n  \
+             --full-uninstall  Дополнительно удалить автозапуск, updates/, icon-cache/ и временные файлы обновлений\n  \
              --quiet           Не показывать диалоговое окно (для скриптов)\n  \
              --json            Вывести отчёт в формате JSON"
         );
@@ -266,13 +266,17 @@ fn main() -> ExitCode {
     let mut pre_actions = Vec::new();
     stop_owned_processes(cli.dry_run, &mut pre_actions);
 
-    let backup_dir = AppPaths::resolve()
-        .map(|p| p.app_backups_dir())
-        .unwrap_or_else(|_| PathBuf::from("app-backups"));
-    let custom_apps = AppPaths::resolve()
+    let resolved_paths = AppPaths::resolve().ok();
+    let backup_dir = resolved_paths
+        .as_ref()
+        .map(AppPaths::app_backups_dir)
+        .unwrap_or_else(|| PathBuf::from("app-backups"));
+    let custom_apps = resolved_paths
+        .as_ref()
         .map(|p| load_custom_apps_file(&p.config_dir.join("custom-apps.json")))
         .unwrap_or_default();
-    let overrides = AppPaths::resolve()
+    let overrides = resolved_paths
+        .as_ref()
         .map(|p| load_app_overrides_file(&p.config_dir.join("app-overrides.json")))
         .unwrap_or_default();
     let app_entries = apply_app_overrides(scan_installed_apps(&custom_apps), &overrides);
@@ -303,6 +307,15 @@ fn main() -> ExitCode {
             }
             let _ = autostart::clear_boot_proxy_cleanup_guard();
         }
+
+        let install_dirs = collect_install_dirs(resolved_paths.as_ref());
+        cleanup_full_uninstall_artifacts(
+            resolved_paths.as_ref().map(|p| p.data_dir.as_path()),
+            &install_dirs,
+            cli.dry_run,
+            &mut report.actions,
+            &mut report.errors,
+        );
     }
 
     // Prepend process termination actions at the front so the report reads chronologically.
@@ -327,6 +340,193 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+fn collect_install_dirs(paths: Option<&AppPaths>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |candidate: PathBuf| {
+        if !candidate.is_dir() {
+            return;
+        }
+        let norm = normalize_path_for_dedup(&candidate);
+        if !dirs.iter().any(|d| normalize_path_for_dedup(d) == norm) {
+            dirs.push(candidate);
+        }
+    };
+
+    if let Some(p) = paths
+        && let Ok(raw) = std::fs::read_to_string(p.install_path_file())
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            push_unique(PathBuf::from(trimmed));
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        push_unique(parent.to_path_buf());
+    }
+
+    dirs
+}
+
+fn normalize_path_for_dedup(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn is_part_artifact_name(name: &str) -> bool {
+    name.contains(".part.")
+}
+
+fn is_swap_artifact_name(name: &str) -> bool {
+    name.starts_with('.') && (name.contains(".prev.") || name.contains(".new."))
+}
+
+fn cleanup_matching_files_in_dir(
+    dir: &Path,
+    predicate: fn(&str) -> bool,
+    dry_run: bool,
+    label: &str,
+    actions: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut matched = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if predicate(name) {
+            matched.push(path);
+        }
+    }
+    if matched.is_empty() {
+        return;
+    }
+
+    if dry_run {
+        actions.push(format!(
+            "Будет удалено {} ({}) в {}",
+            matched.len(),
+            label,
+            dir.display()
+        ));
+        return;
+    }
+
+    let mut removed = 0usize;
+    for file in matched {
+        match std::fs::remove_file(&file) {
+            Ok(()) => removed += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => errors.push(format!(
+                "Не удалось удалить временный файл {}: {err}",
+                file.display()
+            )),
+        }
+    }
+    if removed > 0 {
+        actions.push(format!("Удалено {removed} ({label}) в {}", dir.display()));
+    }
+}
+
+fn cleanup_dir_if_exists(
+    dir: &Path,
+    label: &str,
+    dry_run: bool,
+    actions: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    if !dir.is_dir() {
+        return;
+    }
+    if dry_run {
+        actions.push(format!(
+            "Будет удалена директория {label}: {}",
+            dir.display()
+        ));
+        return;
+    }
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => actions.push(format!("Удалена директория {label}: {}", dir.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => errors.push(format!(
+            "Не удалось удалить директорию {label} ({}): {err}",
+            dir.display()
+        )),
+    }
+}
+
+fn cleanup_full_uninstall_artifacts(
+    data_dir: Option<&Path>,
+    install_dirs: &[PathBuf],
+    dry_run: bool,
+    actions: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    if let Some(data) = data_dir {
+        cleanup_dir_if_exists(
+            &data.join("updates"),
+            "кэша обновлений updates/",
+            dry_run,
+            actions,
+            errors,
+        );
+        cleanup_dir_if_exists(
+            &data.join("icon-cache"),
+            "кэша иконок icon-cache/",
+            dry_run,
+            actions,
+            errors,
+        );
+        cleanup_matching_files_in_dir(
+            &data.join("bin"),
+            is_part_artifact_name,
+            dry_run,
+            "временных файлов *.part.*",
+            actions,
+            errors,
+        );
+    }
+
+    for install_dir in install_dirs {
+        cleanup_matching_files_in_dir(
+            install_dir,
+            is_swap_artifact_name,
+            dry_run,
+            "остаточных файлов .*.prev.* / .*.new.*",
+            actions,
+            errors,
+        );
+        let install_bin = install_dir.join("bin");
+        cleanup_matching_files_in_dir(
+            &install_bin,
+            is_swap_artifact_name,
+            dry_run,
+            "остаточных файлов .*.prev.* / .*.new.*",
+            actions,
+            errors,
+        );
+        cleanup_matching_files_in_dir(
+            &install_bin,
+            is_part_artifact_name,
+            dry_run,
+            "временных файлов *.part.*",
+            actions,
+            errors,
+        );
     }
 }
 
@@ -364,5 +564,114 @@ mod tests {
         assert!(text.contains("успешно восстановлены"));
         assert!(text.contains("Disabled owned Windows selective PAC"));
         assert!(text.contains("--full-uninstall"));
+    }
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(tag: &str) -> Self {
+            let unique = format!(
+                "aap-recovery-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let dir = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn full_uninstall_artifact_cleanup_respects_dry_run_and_preserves_active_binaries() {
+        let tmp = TestTempDir::new("cleanup");
+        let data_dir = tmp.path().join("data");
+        let install_dir = tmp.path().join("install");
+
+        std::fs::create_dir_all(data_dir.join("updates").join("staging-123")).unwrap();
+        std::fs::write(
+            data_dir
+                .join("updates")
+                .join("AgentAIProxy-v0.6.4-windows-x64.zip"),
+            b"zip",
+        )
+        .unwrap();
+        std::fs::create_dir_all(data_dir.join("icon-cache")).unwrap();
+        std::fs::write(data_dir.join("icon-cache").join("abc.png"), b"png").unwrap();
+        std::fs::create_dir_all(data_dir.join("bin")).unwrap();
+        let data_part = data_dir.join("bin").join(".xray.exe.part.123.0");
+        let data_active = data_dir.join("bin").join("xray.exe");
+        std::fs::write(&data_part, b"part").unwrap();
+        std::fs::write(&data_active, b"active").unwrap();
+
+        std::fs::create_dir_all(install_dir.join("bin")).unwrap();
+        let prev_file = install_dir.join(".AgentAIProxy.exe.prev.99.0");
+        let new_file = install_dir.join(".AgentAIProxy.exe.new.99.1");
+        let active_exe = install_dir.join("AgentAIProxy.exe");
+        let bin_prev = install_dir.join("bin").join(".wireproxy.exe.prev.99.2");
+        let bin_part = install_dir.join("bin").join("wintun.dll.part.55");
+        let bin_active = install_dir.join("bin").join("wireproxy.exe");
+        for f in [
+            &prev_file,
+            &new_file,
+            &active_exe,
+            &bin_prev,
+            &bin_part,
+            &bin_active,
+        ] {
+            std::fs::write(f, b"data").unwrap();
+        }
+
+        // Dry run must report planned actions without deleting anything.
+        let mut dry_actions = Vec::new();
+        let mut dry_errors = Vec::new();
+        cleanup_full_uninstall_artifacts(
+            Some(&data_dir),
+            std::slice::from_ref(&install_dir),
+            true,
+            &mut dry_actions,
+            &mut dry_errors,
+        );
+        assert!(dry_errors.is_empty());
+        assert!(!dry_actions.is_empty());
+        assert!(data_dir.join("updates").is_dir());
+        assert!(data_dir.join("icon-cache").is_dir());
+        assert!(data_part.is_file());
+        assert!(prev_file.is_file());
+        assert!(new_file.is_file());
+
+        // Real cleanup removes artifacts while keeping active binaries intact.
+        let mut actions = Vec::new();
+        let mut errors = Vec::new();
+        cleanup_full_uninstall_artifacts(
+            Some(&data_dir),
+            std::slice::from_ref(&install_dir),
+            false,
+            &mut actions,
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert!(!data_dir.join("updates").exists());
+        assert!(!data_dir.join("icon-cache").exists());
+        assert!(!data_part.exists());
+        assert!(!prev_file.exists());
+        assert!(!new_file.exists());
+        assert!(!bin_prev.exists());
+        assert!(!bin_part.exists());
+        assert!(data_active.is_file(), "active sidecar must be preserved");
+        assert!(active_exe.is_file(), "active app exe must be preserved");
+        assert!(bin_active.is_file(), "active install bin must be preserved");
     }
 }

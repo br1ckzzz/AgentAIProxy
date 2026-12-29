@@ -24,6 +24,7 @@ fn fake_vscode_app(settings_path: &std::path::Path) -> AppEntry {
         configured: false,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     }
 }
 
@@ -40,6 +41,7 @@ fn fake_jetbrains_app(proxy_xml: &std::path::Path) -> AppEntry {
         configured: false,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     }
 }
 
@@ -312,6 +314,7 @@ fn scanner_discovers_jetbrains_cli_and_custom_apps_and_parses_appx_manifest() {
         configured: false,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     };
 
     let roots = ScanRoots {
@@ -371,6 +374,7 @@ fn launcher_builds_proxy_env_chromium_flag_and_cmd_wrapper() {
         configured: false,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     };
     assert!(uses_chromium_proxy_flag(&desktop_app));
     let spec = build_launch_spec(&desktop_app, 18080, &["--new-window".into()]).unwrap();
@@ -410,6 +414,7 @@ fn launcher_builds_proxy_env_chromium_flag_and_cmd_wrapper() {
         configured: false,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     };
     assert!(!uses_chromium_proxy_flag(&cli_app));
     let cli_spec = build_launch_spec(&cli_app, 18080, &["--help".into()]).unwrap();
@@ -436,6 +441,7 @@ fn cli_shim_setup_and_rollback_creates_and_removes_agent_git_shim() {
         configured: false,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     };
 
     let report = setup_app_with_paths(
@@ -577,6 +583,7 @@ fn recovery_rejects_traversal_app_id_in_dry_run_and_execute() {
         configured: true,
         custom: true,
         chromium_flag_only: false,
+        icon_data_url: None,
     };
 
     let dry = recover_internet(RecoveryOptions {
@@ -771,6 +778,7 @@ fn launcher_chromium_flag_only_omits_proxy_env_and_override_applies() {
         configured: false,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     };
 
     let overridden = agent_ai_proxy_app_manager::apply_app_overrides(
@@ -812,6 +820,7 @@ fn build_launch_spec_for_cli_preserves_caller_cwd_and_sets_proxy_env() {
         configured: true,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     };
 
     let spec = build_launch_spec(&codex_cli, 18080, &["--version".to_string()]).unwrap();
@@ -1464,6 +1473,7 @@ fn build_launch_spec_rejects_cmd_injection_metacharacters_for_batch_fallback() {
         configured: false,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     };
 
     for bad_arg in ["a&calc", "%TEMP%", "bad\"quote"] {
@@ -1533,6 +1543,7 @@ fn setup_app_refuses_empty_manifest_for_msix_without_config_or_shortcuts() {
         configured: false,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     };
 
     let err = setup_app_with_paths(&app, &shim_exe, 18080, &backup_dir, None, &[]).unwrap_err();
@@ -1579,6 +1590,7 @@ fn setup_app_creates_verifies_and_rolls_back_launcher_shortcut_for_msix_app() {
         configured: false,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     };
 
     let shortcut_dirs = vec![desktop_dir.clone(), programs_dir.clone()];

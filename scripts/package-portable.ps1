@@ -20,13 +20,17 @@
 
 .PARAMETER ExtensionOnly
     Package only AgentAIProxy-v<version>-browser-extension.zip (skips UI/Rust builds and desktop binaries).
+
+.PARAMETER KeepOldVersions
+    Keep older AgentAIProxy-v*.zip archives in OutDir instead of removing them before packaging.
 #>
 [CmdletBinding()]
 param(
     [string]$OutDir = "",
     [switch]$SkipUiBuild,
     [switch]$SkipRustBuild,
-    [switch]$ExtensionOnly
+    [switch]$ExtensionOnly,
+    [switch]$KeepOldVersions
 )
 
 Set-StrictMode -Version Latest
@@ -271,6 +275,16 @@ $ExtZipPath = Join-Path $OutDir $ExtZipName
 $ExtZipPartPath = Join-Path $OutDir (".{0}.part.{1}.{2}" -f $ExtZipName, $PID, ([Guid]::NewGuid().ToString("N")))
 $SumsPath = Join-Path $OutDir "SHA256SUMS.txt"
 $StagingDir = Join-Path $OutDir "staging"
+
+if (-not $KeepOldVersions) {
+    $OldArchives = @(Get-ChildItem -LiteralPath $OutDir -File -Filter "AgentAIProxy-v*.zip" -ErrorAction SilentlyContinue | Where-Object {
+        ($_.Name -ne $ZipName) -and ($_.Name -ne $ExtZipName)
+    })
+    foreach ($old in $OldArchives) {
+        Write-Host ("  Removing old archive: {0}" -f $old.Name)
+        Remove-Item -LiteralPath $old.FullName -Force
+    }
+}
 
 if (Test-Path -LiteralPath $StagingDir) {
     Remove-Item -LiteralPath $StagingDir -Recurse -Force

@@ -567,35 +567,211 @@ fn is_checksums_asset_name(name: &str) -> bool {
         || lower.ends_with(".sha256")
 }
 
-fn score_release_asset(name: &str) -> u8 {
+fn current_target_os() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        std::env::consts::OS
+    }
+}
+
+fn current_target_arch() -> &'static str {
+    if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        std::env::consts::ARCH
+    }
+}
+
+fn score_release_asset(name: &str) -> i32 {
+    score_release_asset_for_target(name, current_target_os(), current_target_arch())
+}
+
+/// Scores a GitHub release asset filename for an explicit `(os, arch)` target pair across
+/// `(windows | linux | macos) x (x86_64 | aarch64)`.
+///
+/// Returns `0` for incompatible assets (wrong OS, wrong CPU architecture, browser extension,
+/// checksums, unsupported archive format, or unsupported target). Higher positive values
+/// indicate better target matches.
+pub fn score_release_asset_for_target(name: &str, os: &str, arch: &str) -> i32 {
     let lower = name.trim().to_ascii_lowercase();
-    if lower.contains("browser-extension") {
+    if lower.is_empty()
+        || is_checksums_asset_name(&lower)
+        || lower.contains("browser-extension")
+        || lower.ends_with(".sig")
+        || lower.ends_with(".asc")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".json")
+        || lower.ends_with(".pdb")
+        || lower.ends_with(".xpi")
+        || lower.ends_with(".crx")
+    {
         return 0;
     }
-    #[cfg(target_os = "linux")]
-    {
-        let is_linux = lower.contains("linux")
-            && (lower.contains("x64") || lower.contains("amd64") || lower.contains("x86_64"));
-        if lower.ends_with(".tar.gz") && is_linux {
-            2
-        } else if lower.ends_with(".tar.gz") && lower.contains("linux") {
-            1
-        } else {
-            0
-        }
+
+    let target_os = match os.trim().to_ascii_lowercase().as_str() {
+        "windows" => "windows",
+        "linux" => "linux",
+        "macos" | "darwin" => "macos",
+        _ => return 0,
+    };
+
+    let target_arch = match arch.trim().to_ascii_lowercase().as_str() {
+        "x86_64" | "amd64" | "x64" => "x86_64",
+        "aarch64" | "arm64" => "aarch64",
+        _ => return 0,
+    };
+
+    let mentions_windows = contains_ident(&lower, "windows")
+        || contains_ident(&lower, "win64")
+        || contains_ident(&lower, "win32")
+        || contains_ident(&lower, "win")
+        || lower.ends_with(".msi")
+        || lower.ends_with(".exe");
+    let mentions_linux = contains_ident(&lower, "linux")
+        || lower.ends_with(".appimage")
+        || lower.ends_with(".deb")
+        || lower.ends_with(".rpm");
+    let mentions_macos = contains_ident(&lower, "macos")
+        || contains_ident(&lower, "darwin")
+        || contains_ident(&lower, "osx")
+        || contains_ident(&lower, "apple")
+        || lower.ends_with(".dmg")
+        || lower.ends_with(".pkg");
+
+    let mentions_x86_64 = contains_ident(&lower, "x86_64")
+        || contains_ident(&lower, "x86-64")
+        || contains_ident(&lower, "amd64")
+        || contains_ident(&lower, "x64")
+        || contains_ident(&lower, "win64");
+    let mentions_aarch64 = contains_ident(&lower, "aarch64")
+        || contains_ident(&lower, "arm64")
+        || contains_ident(&lower, "apple-silicon");
+    let mentions_universal = contains_ident(&lower, "universal");
+    let mentions_other_arch = contains_ident(&lower, "i686")
+        || contains_ident(&lower, "i386")
+        || contains_ident(&lower, "win32")
+        || contains_ident(&lower, "armv7")
+        || contains_ident(&lower, "armhf")
+        || contains_ident(&lower, "riscv64")
+        || contains_ident(&lower, "ppc64le")
+        || contains_ident(&lower, "s390x")
+        || (contains_ident(&lower, "x86") && !mentions_x86_64);
+
+    // Strictly reject unsupported or conflicting architectures.
+    if mentions_other_arch {
+        return 0;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let is_windows =
-            lower.contains("windows") || lower.contains("win64") || lower.contains("x64");
-        if lower.ends_with(".zip") && is_windows {
-            2
-        } else if lower.ends_with(".zip") {
-            1
-        } else {
-            0
-        }
+    if target_arch == "x86_64" && mentions_aarch64 {
+        return 0;
     }
+    if target_arch == "aarch64" && mentions_x86_64 {
+        return 0;
+    }
+
+    match target_os {
+        "windows" => {
+            if mentions_linux || mentions_macos {
+                return 0;
+            }
+            // Strictly require portable `.zip` on Windows (reject .tar.gz, .AppImage, .dmg, .msi, etc.).
+            if !lower.ends_with(".zip") {
+                return 0;
+            }
+            match target_arch {
+                "x86_64" => {
+                    if mentions_windows && mentions_x86_64 {
+                        100
+                    } else if mentions_windows {
+                        40
+                    } else if mentions_x86_64 {
+                        20
+                    } else {
+                        0
+                    }
+                }
+                "aarch64" if mentions_windows && mentions_aarch64 => 100,
+                _ => 0,
+            }
+        }
+        "linux" => {
+            if mentions_windows || mentions_macos || !mentions_linux {
+                return 0;
+            }
+            let is_targz = lower.ends_with(".tar.gz") || lower.ends_with(".tgz");
+            let is_appimage = lower.ends_with(".appimage");
+            if !is_targz && !is_appimage {
+                return 0;
+            }
+            match target_arch {
+                "x86_64" => match (is_targz, mentions_x86_64) {
+                    (true, true) => 100,
+                    (false, true) => 80,
+                    (true, false) => 40,
+                    (false, false) => 30,
+                },
+                "aarch64" => match (is_targz, mentions_aarch64) {
+                    (true, true) => 100,
+                    (false, true) => 80,
+                    _ => 0,
+                },
+                _ => 0,
+            }
+        }
+        "macos" => {
+            if mentions_windows || mentions_linux || !mentions_macos {
+                return 0;
+            }
+            let ext_rank = if lower.ends_with(".dmg") {
+                30
+            } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+                20
+            } else if lower.ends_with(".zip") {
+                10
+            } else {
+                return 0;
+            };
+            let arch_matches = match target_arch {
+                "x86_64" => mentions_x86_64,
+                "aarch64" => mentions_aarch64,
+                _ => false,
+            };
+            if arch_matches {
+                70 + ext_rank
+            } else if mentions_universal {
+                40 + ext_rank
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn contains_ident(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    if nlen == 0 || nlen > bytes.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + nlen;
+        let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
 }
 
 fn build_updater_client(proxy_url: Option<&str>) -> Result<reqwest::Client> {

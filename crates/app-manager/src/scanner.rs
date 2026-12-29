@@ -531,6 +531,7 @@ fn scan_google_antigravity(roots: &ScanRoots) -> AppEntry {
         configured,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     }
 }
 
@@ -577,6 +578,7 @@ fn scan_antigravity_ide(roots: &ScanRoots) -> AppEntry {
         configured,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     }
 }
 
@@ -609,6 +611,7 @@ fn scan_cursor(roots: &ScanRoots) -> AppEntry {
         configured,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     }
 }
 
@@ -644,6 +647,7 @@ fn scan_vscode(roots: &ScanRoots) -> AppEntry {
         configured,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     }
 }
 
@@ -675,6 +679,7 @@ fn scan_windsurf(roots: &ScanRoots) -> AppEntry {
         configured,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     }
 }
 
@@ -706,6 +711,7 @@ fn scan_vscodium(roots: &ScanRoots) -> AppEntry {
         configured,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     }
 }
 
@@ -814,6 +820,7 @@ fn scan_codex_desktop(roots: &ScanRoots, query_msix: bool) -> AppEntry {
         configured,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     }
 }
 
@@ -850,6 +857,7 @@ fn scan_claude_desktop(roots: &ScanRoots) -> AppEntry {
         configured,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     }
 }
 
@@ -878,6 +886,7 @@ fn scan_gemini_desktop(roots: &ScanRoots) -> AppEntry {
         configured,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     }
 }
 
@@ -936,6 +945,7 @@ fn scan_codex_cli(roots: &ScanRoots) -> AppEntry {
         configured,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     }
 }
 
@@ -987,6 +997,7 @@ fn scan_claude_code(roots: &ScanRoots) -> AppEntry {
         configured,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     }
 }
 
@@ -1013,6 +1024,7 @@ fn scan_gemini_cli(roots: &ScanRoots) -> AppEntry {
         configured,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     }
 }
 
@@ -1041,6 +1053,7 @@ fn scan_opencode(roots: &ScanRoots) -> AppEntry {
         configured,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     }
 }
 
@@ -1145,6 +1158,7 @@ pub fn parse_jetbrains_product_info(
         configured,
         custom: false,
         chromium_flag_only: false,
+        icon_data_url: None,
     })
 }
 
@@ -1331,7 +1345,7 @@ fn slugify_id(input: &str) -> String {
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn query_msix_package_path(package_family_name: &str) -> Option<PathBuf> {
+pub(crate) fn query_msix_package_path(package_family_name: &str) -> Option<PathBuf> {
     let family_w: Vec<u16> = package_family_name
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -1405,6 +1419,6 @@ fn query_msix_package_path(package_family_name: &str) -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn query_msix_package_path(_package_family_name: &str) -> Option<PathBuf> {
+pub(crate) fn query_msix_package_path(_package_family_name: &str) -> Option<PathBuf> {
     None
 }
