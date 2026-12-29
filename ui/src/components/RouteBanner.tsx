@@ -56,15 +56,21 @@ export function RouteBanner({
   const dotClass = autoRouting ? "warn" : paused || killSwitchTripped ? "danger" : isHealthy ? "ok" : "";
 
   return (
-    <section className="route-banner" aria-label="Текущий маршрут">
+    <section className="route-banner card-charcoal" aria-label="Текущий маршрут">
       <div className="route-banner-top">
         <div className="route-status-group">
           <span className={`status-dot ${dotClass}`} aria-hidden="true" />
           <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-            <span className="route-title">
-              {paused ? `${route.active_profile_name} (отключён)` : route.active_profile_name}
+            <span className="route-title field-label-inline">
+              <span>
+                {paused ? `${route.active_profile_name} (отключён)` : route.active_profile_name}
+              </span>
+              <HelpTip
+                label="Что такое основной маршрут"
+                text="Основной канал обхода для всех ИИ-программ по умолчанию (кроме групп, которым вы задали отдельный маршрут). Сайты .ru и локальная сеть всегда идут напрямую."
+              />
             </span>
-            <span style={{ fontSize: "12px", color: "var(--muted)" }}>
+            <span className="route-banner-sub">
               {killSwitchTripped ? (
                 <>
                   Kill Switch: связь с обходом потеряна — запросы ИИ-агентов заблокированы (IP

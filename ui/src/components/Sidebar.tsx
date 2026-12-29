@@ -5,8 +5,8 @@ interface SidebarProps {
   uiMode?: UiMode;
   activeTab: TabId;
   onSelectTab: (tab: TabId) => void;
-  theme: ThemeMode;
-  onChangeTheme: (theme: ThemeMode) => void;
+  theme?: ThemeMode;
+  onChangeTheme?: (theme: ThemeMode) => void;
   version: string;
   updateStatus: UpdateStatus | null;
   checkingUpdate: boolean;
@@ -119,35 +119,10 @@ function GuideIcon() {
   );
 }
 
-function ThemeToggleIcon({ theme }: { theme: ThemeMode }) {
-  if (theme === "light") {
-    return (
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-        <circle cx="12" cy="12" r="4" />
-        <path d="M12 2v2" />
-        <path d="M12 20v2" />
-        <path d="M4.93 4.93l1.41 1.41" />
-        <path d="M17.66 17.66l1.41 1.41" />
-        <path d="M2 12h2" />
-        <path d="M20 12h2" />
-        <path d="M4.93 19.07l1.41-1.41" />
-        <path d="M17.66 6.34l1.41-1.41" />
-      </svg>
-    );
-  }
-  return (
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-      <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-    </svg>
-  );
-}
-
 export function Sidebar({
   uiMode = "simple",
   activeTab,
   onSelectTab,
-  theme,
-  onChangeTheme,
   version,
   updateStatus,
   checkingUpdate,
@@ -204,16 +179,6 @@ export function Sidebar({
       setPatInput("");
     } finally {
       setSavingPat(false);
-    }
-  };
-
-  const handleCycleTheme = () => {
-    if (theme === "dark") {
-      onChangeTheme("light");
-    } else if (theme === "light") {
-      onChangeTheme("dark");
-    } else {
-      onChangeTheme("light");
     }
   };
 
@@ -290,16 +255,6 @@ export function Sidebar({
 
         <button
           type="button"
-          className="rail-icon-btn"
-          onClick={handleCycleTheme}
-          title={theme === "light" ? "Переключить на тёмную тему" : "Переключить на светлую тему"}
-          aria-label={theme === "light" ? "Переключить на тёмную тему" : "Переключить на светлую тему"}
-        >
-          <ThemeToggleIcon theme={theme} />
-        </button>
-
-        <button
-          type="button"
           className={`rail-version-btn${hasUpdate ? " has-update" : ""}`}
           onClick={() => setUpdateModalOpen(true)}
           title={
@@ -355,33 +310,6 @@ export function Sidebar({
             <div style={{ fontSize: "11.5px", color: "var(--muted)", marginTop: -4 }}>
               Автоматическая проверка обновлений выполняется в фоне раз в 6 часов
               {lastCheckedLabel ? ` · последняя проверка в ${lastCheckedLabel}` : ""}.
-            </div>
-
-            <div className="field">
-              <label>Тема оформления</label>
-              <div className="segmented" role="group" aria-label="Тема оформления">
-                <button
-                  type="button"
-                  className={`segmented-btn${theme === "dark" ? " active" : ""}`}
-                  onClick={() => onChangeTheme("dark")}
-                >
-                  Тёмная
-                </button>
-                <button
-                  type="button"
-                  className={`segmented-btn${theme === "light" ? " active" : ""}`}
-                  onClick={() => onChangeTheme("light")}
-                >
-                  Светлая
-                </button>
-                <button
-                  type="button"
-                  className={`segmented-btn${theme === "system" ? " active" : ""}`}
-                  onClick={() => onChangeTheme("system")}
-                >
-                  Авто
-                </button>
-              </div>
             </div>
 
             <label className="checkbox-row">

@@ -9,7 +9,7 @@ export type AiService = "antigravity" | "gemini" | "codex" | "claude" | "cursor"
 
 export type AiServiceGroup = "google" | "open_ai" | "anthropic" | "cursor";
 
-export type SidecarKind = "xray" | "wintun" | "wireproxy";
+export type SidecarKind = "xray" | "wintun" | "wireproxy" | "usque";
 
 export type AppFamily =
   | "antigravity"
@@ -80,9 +80,12 @@ export interface RoutingConfig {
   custom_proxy_domains: DomainRule[];
   direct_bypass_domains: DomainRule[];
   smart_dns_domains: DomainRule[];
+  tspu_assist_domains?: DomainRule[];
   updater_domains: DomainRule[];
   block_updater_domains: boolean;
   proxy_all_foreign?: boolean;
+  service_dpi_overrides?: Partial<Record<AiServiceGroup, DpiStrategy>>;
+  service_dns_overrides?: Partial<Record<AiServiceGroup, string>>;
 }
 
 export type LogLevel = "TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR";
@@ -575,6 +578,52 @@ export interface NrptHealthStatus {
   resolved_ips: string[];
   summary_ru: string;
   technical_detail: string;
+}
+
+export type DeepSweepStepStatus =
+  | "pending"
+  | "running"
+  | "succeeded"
+  | "partial"
+  | "skipped"
+  | "failed";
+
+export interface DeepSweepStepResult {
+  id: string;
+  title: string;
+  status: DeepSweepStepStatus;
+  detail: string;
+  unblocked_groups: AiServiceGroup[];
+}
+
+export interface DeepSweepProgress {
+  stage_index: number;
+  total_stages: number;
+  elapsed_ms: number;
+  summary: string;
+  steps: DeepSweepStepResult[];
+}
+
+export type DeepSweepMode = "single" | "hybrid" | "none";
+
+export interface DeepSweepRecommendation {
+  mode: DeepSweepMode;
+  summary: string;
+  main_profile_id: string | null;
+  main_dns_server_id: string | null;
+  main_dpi_strategy: DpiStrategy | null;
+  service_profile_overrides: Partial<Record<AiServiceGroup, string>>;
+  service_dns_overrides: Partial<Record<AiServiceGroup, string>>;
+  service_dpi_overrides: Partial<Record<AiServiceGroup, DpiStrategy>>;
+  covered_groups: AiServiceGroup[];
+  missing_groups: AiServiceGroup[];
+}
+
+export interface DeepSweepResult {
+  ok: boolean;
+  elapsed_ms: number;
+  steps: DeepSweepStepResult[];
+  recommendation: DeepSweepRecommendation;
 }
 
 export type TabId = "apps" | "connection" | "accounts" | "dns" | "logs" | "diagnostics";

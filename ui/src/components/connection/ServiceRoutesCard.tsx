@@ -2,43 +2,20 @@ import { HelpTip } from "../HelpTip";
 import type {
   AiServiceGroup,
   AppEntry,
+  DnsServerConfig,
+  DpiStrategy,
   ProxyProfileView,
-  ServiceRouteHealthState,
   ServiceRouteStatusEntry,
 } from "../../types/backend";
-import { humanizeMessage } from "../../utils/humanizeError";
 import {
-  formatCountryBadge,
-  formatLatency,
-  isBuiltInWarpProfile,
-} from "../../utils/uiHelpers";
-
-const SERVICE_GROUPS: Array<{
-  id: AiServiceGroup;
-  label: string;
-  hint: string;
-}> = [
-  {
-    id: "google",
-    label: "Google / Antigravity / Gemini",
-    hint: "Antigravity, Gemini, AI Studio, Flow и домены входа Google",
-  },
-  {
-    id: "open_ai",
-    label: "OpenAI / ChatGPT / Codex",
-    hint: "api.openai.com, chatgpt.com и авторизация OpenAI",
-  },
-  {
-    id: "anthropic",
-    label: "Anthropic / Claude",
-    hint: "api.anthropic.com и claude.ai",
-  },
-  {
-    id: "cursor",
-    label: "Cursor",
-    hint: "api2.cursor.sh и cursor.com",
-  },
-];
+  decodeServiceRouteSelection,
+  encodeServiceRouteSelection,
+  filterCustomProfiles,
+  formatServiceRouteStatusBadge,
+  getSmartDnsChoices,
+  SERVICE_GROUPS,
+  SMART_DNS_PREFIX,
+} from "../../utils/serviceRoutes";
 
 function getInstalledAppsForGroup(group: AiServiceGroup, apps?: AppEntry[]): AppEntry[] {
   if (!apps || apps.length === 0) return [];
@@ -57,169 +34,72 @@ function getInstalledAppsForGroup(group: AiServiceGroup, apps?: AppEntry[]): App
   });
 }
 
-function formatStatusBadge(
-  entry: ServiceRouteStatusEntry | undefined,
-  currentVal: string,
-  bridgePaused: boolean,
-  isProbing: boolean,
-): {
-  state: ServiceRouteHealthState;
-  pillClass: string;
-  label: string;
-  failureReason: string | null;
-} {
-  if (isProbing) {
-    return {
-      state: "starting",
-      pillClass: "pill pill-accent",
-      label: "Проверка…",
-      failureReason: null,
-    };
-  }
-
-  if (entry) {
-    switch (entry.state) {
-      case "healthy": {
-        const parts = [
-          "Активен",
-          entry.exit_country ? formatCountryBadge(entry.exit_country) : null,
-          entry.latency_ms !== null && entry.latency_ms !== undefined
-            ? formatLatency(entry.latency_ms)
-            : null,
-        ].filter(Boolean);
-        return {
-          state: "healthy",
-          pillClass: "pill pill-success",
-          label: parts.join(" · "),
-          failureReason: null,
-        };
-      }
-      case "following_main":
-        return {
-          state: "following_main",
-          pillClass: "pill",
-          label: "Как основной",
-          failureReason: null,
-        };
-      case "smart_dns":
-        return {
-          state: "smart_dns",
-          pillClass: "pill pill-accent",
-          label:
-            entry.latency_ms !== null && entry.latency_ms !== undefined
-              ? `Только Smart DNS (${formatLatency(entry.latency_ms)})`
-              : "Только Smart DNS",
-          failureReason: null,
-        };
-      case "paused":
-        return {
-          state: "paused",
-          pillClass: "pill pill-warn",
-          label: "Мост на паузе — включится при старте",
-          failureReason: null,
-        };
-      case "starting":
-        return {
-          state: "starting",
-          pillClass: "pill pill-accent",
-          label: "Проверка…",
-          failureReason: null,
-        };
-      case "degraded":
-      case "failed": {
-        const rawDetail = entry.detail?.trim() || "";
-        const conciseReason = rawDetail
-          ? humanizeMessage(rawDetail, "error").explanation
-          : "Узел не отвечает или попал под геоблок.";
-        return {
-          state: entry.state,
-          pillClass: "pill pill-danger",
-          label: "Сбой узла / Геоблок",
-          failureReason: conciseReason,
-        };
-      }
-    }
-  }
-
-  if (bridgePaused) {
-    return {
-      state: "paused",
-      pillClass: "pill pill-warn",
-      label: "Мост на паузе — включится при старте",
-      failureReason: null,
-    };
-  }
-  if (!currentVal) {
-    return {
-      state: "following_main",
-      pillClass: "pill",
-      label: "Как основной",
-      failureReason: null,
-    };
-  }
-  if (currentVal === "smart-dns-only") {
-    return {
-      state: "smart_dns",
-      pillClass: "pill pill-accent",
-      label: "Только Smart DNS",
-      failureReason: null,
-    };
-  }
-  return {
-    state: "starting",
-    pillClass: "pill pill-accent",
-    label: "Отдельный маршрут",
-    failureReason: null,
-  };
-}
-
 interface ServiceRoutesCardProps {
   profiles: ProxyProfileView[];
+  dnsServers?: DnsServerConfig[];
   overrides: Partial<Record<AiServiceGroup, string>>;
+  dnsOverrides?: Partial<Record<AiServiceGroup, string>>;
   statuses?: ServiceRouteStatusEntry[];
   apps?: AppEntry[];
   bridgePaused?: boolean;
   isBusy: boolean;
   busyKey: string | null;
   probingGroup?: AiServiceGroup | null;
+  autoRoutingGroup?: AiServiceGroup | null;
   onChangeOverride: (group: AiServiceGroup, profileId: string | null) => void;
+  onChangeRouteConfig?: (
+    group: AiServiceGroup,
+    profileId: string | null,
+    dnsServerId: string | null,
+    dpiStrategy?: DpiStrategy | null,
+  ) => void;
   onProbeGroup?: (group: AiServiceGroup) => void;
+  onAutoRouteGroup?: (group: AiServiceGroup) => void;
 }
 
 export function ServiceRoutesCard({
   profiles,
+  dnsServers,
   overrides,
+  dnsOverrides = {},
   statuses,
   apps,
   bridgePaused = false,
   isBusy,
   busyKey,
   probingGroup = null,
+  autoRoutingGroup = null,
   onChangeOverride,
+  onChangeRouteConfig,
   onProbeGroup,
+  onAutoRouteGroup,
 }: ServiceRoutesCardProps) {
-  const customProfiles = profiles.filter(
-    (p) =>
-      p.id !== "public-pool" &&
-      p.id !== "smart-dns-only" &&
-      p.id !== "direct" &&
-      !isBuiltInWarpProfile(p),
-  );
+  const customProfiles = filterCustomProfiles(profiles);
+  const smartDnsChoices = getSmartDnsChoices(dnsServers);
   const activeCount = SERVICE_GROUPS.filter((g) => Boolean(overrides[g.id])).length;
   const statusByGroup = new Map<AiServiceGroup, ServiceRouteStatusEntry>();
   for (const s of statuses ?? []) {
     statusByGroup.set(s.group, s);
   }
 
+  const handleSelectChange = (group: AiServiceGroup, rawValue: string) => {
+    const { profileId, dnsServerId } = decodeServiceRouteSelection(rawValue);
+    if (onChangeRouteConfig) {
+      onChangeRouteConfig(group, profileId, dnsServerId, null);
+    } else {
+      onChangeOverride(group, profileId);
+    }
+  };
+
   return (
     <section className="card" aria-label="Маршрут по сервисам">
       <div className="card-header">
         <div>
           <h3 className="card-title field-label-inline" style={{ fontSize: 14 }}>
-            <span>Маршрут по ИИ-сервисам (один порт моста)</span>
+            <span>Раздельные маршруты по ИИ-сервисам (один порт моста)</span>
             <HelpTip
               label="Как работают независимые маршруты по сервисам"
-              text="Позволяет пустить, например, Google / Antigravity через один сервер, а OpenAI / Codex — через Smart DNS или Cloudflare WARP, не меняя порты в приложениях. Домены входа автоматически привязываются к маршруту своего провайдера."
+              text="Позволяет пустить, например, Google / Antigravity через встроенный WARP MASQUE, а OpenAI / Codex — через Smart DNS · Lunemi, не меняя порт :18080 в приложениях. Домены входа автоматически привязываются к маршруту своего провайдера."
             />
           </h3>
           <p className="card-subtitle">
@@ -227,18 +107,37 @@ export function ServiceRoutesCard({
             {activeCount > 0 ? `Задано отдельных маршрутов: ${activeCount}.` : ""}
           </p>
         </div>
+        {onAutoRouteGroup && (
+          <div className="field-label-inline">
+            <span style={{ fontSize: 11.5, color: "var(--muted)" }}>Автоподбор для группы</span>
+            <HelpTip
+              align="right"
+              label="Что делает кнопка «Авто» для группы"
+              text="Автоматически подбирает рабочий маршрут (личный узел, WARP MASQUE или Smart DNS × DPI) только для выбранного ИИ-сервиса, не трогая остальные группы."
+            />
+          </div>
+        )}
       </div>
 
       <div className="service-routes-grid">
         {SERVICE_GROUPS.map((grp) => {
-          const currentVal = overrides[grp.id] ?? "";
+          const currentProfile = overrides[grp.id] ?? null;
+          const currentDns = dnsOverrides[grp.id] ?? null;
+          const currentVal = encodeServiceRouteSelection(currentProfile, currentDns);
           const entry = statusByGroup.get(grp.id);
           const isProbing = probingGroup === grp.id;
-          const badge = formatStatusBadge(entry, currentVal, bridgePaused, isProbing);
+          const isAutoRouting = autoRoutingGroup === grp.id;
+          const badge = formatServiceRouteStatusBadge(
+            entry,
+            currentVal,
+            bridgePaused,
+            isProbing || isAutoRouting,
+          );
           const installedGroupApps = getInstalledAppsForGroup(grp.id, apps);
           const isFailure = badge.state === "degraded" || badge.state === "failed";
-          const canResetToMain = Boolean(currentVal) || Boolean(entry?.profile_id);
-          const selectDisabled = isBusy || busyKey === `svc_route_${grp.id}` || isProbing;
+          const canResetToMain = Boolean(currentProfile) || Boolean(entry?.profile_id);
+          const selectDisabled =
+            isBusy || busyKey === `svc_route_${grp.id}` || isProbing || isAutoRouting;
 
           return (
             <div
@@ -273,23 +172,39 @@ export function ServiceRoutesCard({
                   aria-label={`Маршрут для ${grp.label}`}
                   value={currentVal}
                   disabled={selectDisabled}
-                  onChange={(e) => onChangeOverride(grp.id, e.target.value || null)}
+                  onChange={(e) => handleSelectChange(grp.id, e.target.value)}
                 >
                   <option value="">Как основной профиль</option>
+                  <option value="builtin-warp">WARP MASQUE (встроенный)</option>
                   <option value="smart-dns-only">Только Smart DNS (текущий провайдер)</option>
-                  <option value="builtin-warp">Cloudflare WARP (встроенный)</option>
+                  {smartDnsChoices.map((dns) => (
+                    <option key={dns.id} value={`${SMART_DNS_PREFIX}${dns.id}`}>
+                      Smart DNS · {dns.shortName}
+                    </option>
+                  ))}
                   {customProfiles.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name} ({p.kind_label})
                     </option>
                   ))}
                 </select>
+                {onAutoRouteGroup && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-gold-soft"
+                    aria-label={`Автоподбор маршрута для ${grp.label}`}
+                    disabled={isBusy || probingGroup !== null || autoRoutingGroup !== null}
+                    onClick={() => onAutoRouteGroup(grp.id)}
+                  >
+                    {isAutoRouting ? "Подбор…" : "Авто"}
+                  </button>
+                )}
                 {onProbeGroup && (
                   <button
                     type="button"
                     className="btn btn-sm"
                     aria-label={`Проверить маршрут для ${grp.label}`}
-                    disabled={isBusy || probingGroup !== null}
+                    disabled={isBusy || probingGroup !== null || autoRoutingGroup !== null}
                     onClick={() => onProbeGroup(grp.id)}
                   >
                     {isProbing ? "Проверка…" : "↻ Проверить"}
@@ -305,7 +220,11 @@ export function ServiceRoutesCard({
                       type="button"
                       className="btn btn-sm btn-warn"
                       disabled={selectDisabled}
-                      onClick={() => onChangeOverride(grp.id, null)}
+                      onClick={() =>
+                        onChangeRouteConfig
+                          ? onChangeRouteConfig(grp.id, null, null, null)
+                          : onChangeOverride(grp.id, null)
+                      }
                     >
                       Сбросить на основной
                     </button>

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   activateAndVerifyProfile,
+  autoRouteServiceGroup,
   checkModelResponseLive,
   checkUpdates,
   downloadAndApplyUpdate,
@@ -17,6 +18,7 @@ import {
   onTrafficEvent,
   onTunnelScanProgress,
   onUpdateStatus,
+  probeServiceRoute,
   runAutoRouteAndPrepare,
   runDnsBenchmark,
   saveGithubPat,
@@ -28,10 +30,11 @@ import {
   setKillSwitch,
   setProxyAllForeign,
   setRoutePinned,
-  setTheme,
+  setServiceRouteConfig,
   setUiMode,
   toggleSplitWintun,
 } from "./api/tauri";
+import { DeepSweepModal } from "./components/DeepSweepModal";
 import { ONBOARDING_STORAGE_KEY, OnboardingModal } from "./components/OnboardingModal";
 import { Sidebar } from "./components/Sidebar";
 import { AccountsPage } from "./pages/AccountsPage";
@@ -43,17 +46,18 @@ import { LogsPage } from "./pages/LogsPage";
 import { SimpleHomePage } from "./pages/SimpleHomePage";
 import type {
   AiService,
+  AiServiceGroup,
   AppEntry,
   AppStateSnapshot,
   AutoRouteProgress,
   AutostartBypassMode,
   DnsBenchRow,
   DnsServerConfig,
+  DpiStrategy,
   ModelResponseCheckResult,
   ProxyProfileView,
   ScanProgress,
   TabId,
-  ThemeMode,
   UiMode,
   UpdateStatus,
 } from "./types/backend";
@@ -123,14 +127,8 @@ function getHeaderTitle(uiMode: UiMode, activeTab: TabId): string {
   }
 }
 
-function applyDocumentTheme(mode: ThemeMode) {
-  const root = document.documentElement;
-  if (mode === "system") {
-    const prefersLight = window.matchMedia("(prefers-color-scheme: light)").matches;
-    root.setAttribute("data-theme", prefersLight ? "light" : "dark");
-  } else {
-    root.setAttribute("data-theme", mode);
-  }
+function applySandTheme() {
+  document.documentElement.setAttribute("data-theme", "sand");
 }
 
 export function shouldAutoEnableKillSwitch(route: AppStateSnapshot["route"]): boolean {
@@ -178,6 +176,7 @@ export function App() {
 
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [deepSweepOpen, setDeepSweepOpen] = useState(false);
   const [includePrereleases, setIncludePrereleases] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
@@ -337,16 +336,10 @@ export function App() {
     };
   }, [hydrate]);
 
-  // Theme application & system preference listener
+  // Single Warm Architectural Sand theme
   useEffect(() => {
-    const mode = state?.theme ?? "dark";
-    applyDocumentTheme(mode);
-    if (mode !== "system") return;
-    const mq = window.matchMedia("(prefers-color-scheme: light)");
-    const listener = () => applyDocumentTheme("system");
-    mq.addEventListener("change", listener);
-    return () => mq.removeEventListener("change", listener);
-  }, [state?.theme]);
+    applySandTheme();
+  }, []);
 
   // Live Tauri event listeners (6 channels)
   useEffect(() => {
@@ -420,14 +413,40 @@ export function App() {
     };
   }, [announceUpdateIfNew]);
 
-  const handleChangeTheme = async (theme: ThemeMode) => {
-    applyDocumentTheme(theme);
-    setState((prev) => (prev ? { ...prev, theme } : prev));
-    try {
-      await setTheme(theme);
-    } catch (err) {
-      notify("error", String(err));
-    }
+  const handleSetServiceRouteConfig = async (
+    group: AiServiceGroup,
+    profileId: string | null,
+    dnsServerId: string | null,
+    dpiStrategy?: DpiStrategy | null,
+  ) => {
+    const status = await setServiceRouteConfig(group, profileId, dnsServerId, dpiStrategy ?? null);
+    await refreshAll();
+    notify(
+      "success",
+      profileId
+        ? `Маршрут сервиса обновлён: ${status.profile_name}.`
+        : "Сервис возвращён на основной маршрут.",
+    );
+  };
+
+  const handleAutoRouteServiceGroup = async (group: AiServiceGroup) => {
+    const status = await autoRouteServiceGroup(group);
+    await refreshAll();
+    notify(
+      status.state === "failed" || status.state === "degraded" ? "warn" : "success",
+      `Автоподбор группы завершён: ${status.profile_name}.`,
+    );
+  };
+
+  const handleProbeServiceGroup = async (group: AiServiceGroup) => {
+    const status = await probeServiceRoute(group);
+    await refreshAll();
+    notify(
+      status.state === "failed" || status.state === "degraded" ? "warn" : "success",
+      status.state === "failed" || status.state === "degraded"
+        ? status.detail || `Маршрут сервиса (${status.profile_name}) не прошёл проверку.`
+        : `Маршрут сервиса проверен: ${status.profile_name}.`,
+    );
   };
 
   const handleUpdateAutostart = async (next: {
@@ -966,8 +985,6 @@ export function App() {
         uiMode={uiMode}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
-        theme={state.theme}
-        onChangeTheme={(t) => void handleChangeTheme(t)}
         version={state.version}
         updateStatus={updateStatus}
         checkingUpdate={checkingUpdate}
@@ -1030,34 +1047,6 @@ export function App() {
               <span className={`bridge-dot tone-${bridgePillTone}`} aria-hidden="true" />
               <span>{bridgePillText}</span>
             </span>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm top-theme-btn"
-              title={
-                state.theme === "light"
-                  ? "Переключить на тёмную тему"
-                  : "Переключить на светлую тему"
-              }
-              aria-label={
-                state.theme === "light"
-                  ? "Переключить на тёмную тему"
-                  : "Переключить на светлую тему"
-              }
-              onClick={() =>
-                void handleChangeTheme(state.theme === "light" ? "dark" : "light")
-              }
-            >
-              {state.theme === "light" ? (
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <circle cx="12" cy="12" r="4" />
-                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
-                </svg>
-              ) : (
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-                </svg>
-              )}
-            </button>
           </div>
         </header>
 
@@ -1066,6 +1055,12 @@ export function App() {
           <SimpleHomePage
             route={state.route}
             apps={apps}
+            profiles={profiles}
+            dnsServers={dnsServers}
+            activeDnsId={state.active_dns_id}
+            serviceRouteOverrides={state.service_route_overrides ?? {}}
+            serviceDnsOverrides={state.routing.service_dns_overrides ?? {}}
+            serviceRouteStatuses={state.service_route_statuses ?? []}
             autoRouting={autoRouting}
             togglingConnection={togglingConnection}
             togglingMode={togglingMode}
@@ -1073,9 +1068,12 @@ export function App() {
             checkingModels={checkingModels}
             onCheckModels={() => void handleCheckModelsLive()}
             onRunAutoRoute={() => void handleRunAutoRoute()}
+            onOpenDeepSweep={() => setDeepSweepOpen(true)}
             onSimpleStart={() => void handleSimpleStart()}
             onToggleConnection={(connected) => void handleToggleConnection(connected)}
             onTogglePin={(pinned) => void handleTogglePin(pinned)}
+            onChangeServiceRoute={handleSetServiceRouteConfig}
+            onAutoRouteServiceGroup={handleAutoRouteServiceGroup}
             onScanApps={refreshApps}
             onRefreshState={refreshState}
             onNotify={notify}
@@ -1093,6 +1091,11 @@ export function App() {
             route={state.route}
             blockUpdaters={state.routing.block_updater_domains}
             apps={apps}
+            profiles={profiles}
+            dnsServers={dnsServers}
+            serviceRouteOverrides={state.service_route_overrides ?? {}}
+            serviceDnsOverrides={state.routing.service_dns_overrides ?? {}}
+            serviceRouteStatuses={state.service_route_statuses ?? []}
             scanningApps={scanningApps}
             selectedService={selectedService}
             onSelectService={setSelectedService}
@@ -1104,6 +1107,7 @@ export function App() {
             checkingModels={checkingModels}
             onCheckModels={() => void handleCheckModelsLive()}
             onRunAutoRoute={() => void handleRunAutoRoute()}
+            onOpenDeepSweep={() => setDeepSweepOpen(true)}
             onVerifyPinnedRoute={() => void handleVerifyPinnedRoute()}
             onToggleConnection={(connected) => void handleToggleConnection(connected)}
             onTogglePin={(pinned) => void handleTogglePin(pinned)}
@@ -1111,6 +1115,9 @@ export function App() {
             onToggleProxyAllForeign={(enabled) => void handleToggleProxyAllForeign(enabled)}
             onToggleSplitWintun={(enabled) => void handleToggleSplitWintun(enabled)}
             onTogglePublicPool={(enabled) => void handleTogglePublicPool(enabled)}
+            onChangeServiceRoute={handleSetServiceRouteConfig}
+            onAutoRouteServiceGroup={handleAutoRouteServiceGroup}
+            onProbeServiceGroup={handleProbeServiceGroup}
             onOpenSettings={() => setActiveTab("connection")}
             onScanApps={refreshApps}
             onRefreshState={refreshState}
@@ -1128,6 +1135,7 @@ export function App() {
           <ConnectionPage
             state={state}
             profiles={profiles}
+            dnsServers={dnsServers}
             apps={apps}
             selectedService={selectedService}
             onSelectService={setSelectedService}
@@ -1193,6 +1201,20 @@ export function App() {
             }
             setActiveTab(tab);
           }}
+        />
+
+        <DeepSweepModal
+          open={deepSweepOpen}
+          includePublicPoolDefault={state.route.public_pool_enabled}
+          profiles={profiles}
+          dnsServers={dnsServers}
+          onClose={() => setDeepSweepOpen(false)}
+          onApplied={refreshAll}
+          onOpenNodes={() => {
+            void handleChangeUiMode("extended");
+            setActiveTab("connection");
+          }}
+          onNotify={notify}
         />
         </div>
         {toastStack}

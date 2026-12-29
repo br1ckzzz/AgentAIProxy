@@ -13,6 +13,9 @@ import type {
   AutostartSettingsView,
   ClientAuditItem,
   CustomAppInput,
+  DeepSweepProgress,
+  DeepSweepRecommendation,
+  DeepSweepResult,
   DnsBenchRow,
   DnsServerConfig,
   DpiStrategy,
@@ -66,8 +69,8 @@ async function callBackend<T>(cmd: string, args?: Record<string, unknown>, fallb
 // =============================================================================
 
 const PREVIEW_STATE: AppStateSnapshot = {
-  version: "0.6.4",
-  theme: "dark",
+  version: "0.7.0",
+  theme: "light",
   ui_mode: "simple",
   check_prereleases: false,
   github_pat_configured: false,
@@ -108,11 +111,14 @@ const PREVIEW_STATE: AppStateSnapshot = {
       { kind: "suffix", pattern: ".local" },
     ],
     smart_dns_domains: [],
+    tspu_assist_domains: [],
     updater_domains: [{ kind: "suffix", pattern: "update.code.visualstudio.com" }],
     block_updater_domains: false,
     proxy_all_foreign: false,
+    service_dpi_overrides: {},
+    service_dns_overrides: {},
   },
-  active_dns_id: "comss",
+  active_dns_id: "lunemi-doh",
   public_sources: [
     "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country=all&ssl=all&anonymity=all",
     "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
@@ -137,6 +143,15 @@ const PREVIEW_STATE: AppStateSnapshot = {
       installed: false,
       verified: false,
       path: "%LOCALAPPDATA%\\AgentAIProxy\\bin\\wintun.dll",
+    },
+    {
+      id: "usque",
+      kind: "usque",
+      version: "v5.0.0",
+      file_name: "usque.exe",
+      installed: false,
+      verified: false,
+      path: "%LOCALAPPDATA%\\AgentAIProxy\\bin\\usque.exe",
     },
   ],
   latest_update: null,
@@ -277,6 +292,42 @@ const PREVIEW_DNS: DnsServerConfig[] = [
     built_in: true,
   },
   {
+    id: "magicdns",
+    name: "MagicDNS",
+    protocol: "doh",
+    endpoint: "https://api.magicinfo.art/rpc",
+    bootstrap_ips: [],
+    port: 443,
+    sni_override: null,
+    use_dpi_desync: true,
+    routing_scope: { scope: "global_ai_domains" },
+    built_in: true,
+  },
+  {
+    id: "geohide",
+    name: "GeoHide DNS",
+    protocol: "doh",
+    endpoint: "https://dns.geohide.ru/dns-query",
+    bootstrap_ips: [],
+    port: 443,
+    sni_override: null,
+    use_dpi_desync: true,
+    routing_scope: { scope: "global_ai_domains" },
+    built_in: true,
+  },
+  {
+    id: "pereval",
+    name: "Pereval SmartDNS",
+    protocol: "doh",
+    endpoint: "https://free.pereval.top/dns-query",
+    bootstrap_ips: [],
+    port: 443,
+    sni_override: null,
+    use_dpi_desync: true,
+    routing_scope: { scope: "global_ai_domains" },
+    built_in: true,
+  },
+  {
     id: "cloudflare",
     name: "Cloudflare DNS",
     protocol: "doh",
@@ -391,8 +442,8 @@ export const setCheckPrereleases = (enabled: boolean): Promise<boolean> =>
 
 export const checkUpdates = (includePrereleases?: boolean): Promise<UpdateStatus> =>
   callBackend("check_updates", { includePrereleases }, () => ({
-    current_version: "0.6.3",
-    latest_version: "0.6.3",
+    current_version: "0.7.0",
+    latest_version: "0.7.0",
     update_available: false,
     release_url: "https://github.com/br1ckzzz/AgentAIProxy/releases",
     asset_url: null,
@@ -625,6 +676,139 @@ export const setServiceRouteOverride = (
 ): Promise<Partial<Record<AiServiceGroup, string>>> =>
   callBackend("set_service_route_override", { group, profileId }, () => ({}));
 
+export const setServiceRouteConfig = (
+  group: AiServiceGroup,
+  profileId: string | null,
+  dnsServerId?: string | null,
+  dpiStrategy?: DpiStrategy | null,
+): Promise<ServiceRouteStatusEntry> =>
+  callBackend(
+    "set_service_route_config",
+    {
+      group,
+      profileId,
+      dnsServerId: dnsServerId ?? null,
+      dpiStrategy: dpiStrategy ?? null,
+    },
+    () => ({
+      group,
+      profile_id: profileId,
+      profile_name:
+        profileId === "builtin-warp"
+          ? "WARP MASQUE (встроенный)"
+          : profileId === "smart-dns-only"
+            ? dnsServerId
+              ? `Smart DNS · ${dnsServerId}`
+              : "Smart DNS"
+            : profileId || "Основной профиль",
+      state: !profileId
+        ? "following_main"
+        : profileId === "smart-dns-only"
+          ? "smart_dns"
+          : "healthy",
+      exit_country: profileId && profileId !== "smart-dns-only" ? "NL" : null,
+      exit_ip: null,
+      latency_ms: profileId ? (profileId === "smart-dns-only" ? 42 : 128) : null,
+      detail: "Режим предпросмотра",
+      last_checked_ms: Date.now(),
+    }),
+  );
+
+export const autoRouteServiceGroup = (
+  group: AiServiceGroup,
+): Promise<ServiceRouteStatusEntry> =>
+  callBackend("auto_route_service_group", { group }, () => ({
+    group,
+    profile_id: group === "google" ? "builtin-warp" : "smart-dns-only",
+    profile_name:
+      group === "google" ? "WARP MASQUE (встроенный)" : "Smart DNS · Lunemi DNS (DoH)",
+    state: group === "google" ? "healthy" : "smart_dns",
+    exit_country: group === "google" ? "NL" : null,
+    exit_ip: null,
+    latency_ms: group === "google" ? 133 : 42,
+    detail: "Подобрано автоматически (предпросмотр)",
+    last_checked_ms: Date.now(),
+  }));
+
+export const runDeepStrategySweep = (
+  includePublicPool: boolean,
+): Promise<DeepSweepResult> =>
+  callBackend("run_deep_strategy_sweep", { includePublicPool }, () => ({
+    ok: true,
+    elapsed_ms: 1840,
+    steps: [
+      {
+        id: "private_profiles",
+        title: "Личные узлы",
+        status: "skipped",
+        detail: "Личные VPN/прокси-профили не добавлены",
+        unblocked_groups: [],
+      },
+      {
+        id: "warp_masque",
+        title: "Встроенный WARP MASQUE",
+        status: "succeeded",
+        detail: "HTTP/3 Post-Quantum (133 мс, NL)",
+        unblocked_groups: ["google", "cursor"],
+      },
+      {
+        id: "smart_dns_dpi",
+        title: "Smart DNS × DPI",
+        status: "succeeded",
+        detail: "Lunemi DNS (DoH) + TLS Record Split (42 мс)",
+        unblocked_groups: ["open_ai", "anthropic"],
+      },
+      {
+        id: "hybrid_compose",
+        title: "Автосборка гибрида",
+        status: "succeeded",
+        detail: "Собрана гибридная связка для всех сервисов",
+        unblocked_groups: ["google", "open_ai", "anthropic", "cursor"],
+      },
+      {
+        id: "public_pool",
+        title: "Публичный пул",
+        status: includePublicPool ? "skipped" : "skipped",
+        detail: "Все сервисы уже покрыты быстрыми маршрутами",
+        unblocked_groups: [],
+      },
+    ],
+    recommendation: {
+      mode: "hybrid",
+      summary:
+        "Гибридная связка: Google и Cursor через WARP MASQUE, OpenAI и Claude через Smart DNS (Lunemi).",
+      main_profile_id: "builtin-warp",
+      main_dns_server_id: "lunemi-doh",
+      main_dpi_strategy: { mode: "tls_record_split" },
+      service_profile_overrides: {
+        google: "builtin-warp",
+        open_ai: "smart-dns-only",
+        anthropic: "smart-dns-only",
+        cursor: "builtin-warp",
+      },
+      service_dns_overrides: {
+        open_ai: "lunemi-doh",
+        anthropic: "lunemi-doh",
+      },
+      service_dpi_overrides: {
+        open_ai: { mode: "tls_record_split" },
+        anthropic: { mode: "tls_record_split" },
+      },
+      covered_groups: ["google", "open_ai", "anthropic", "cursor"],
+      missing_groups: [],
+    },
+  }));
+
+export const applyDeepSweepResult = (
+  recommendation: DeepSweepRecommendation,
+): Promise<RouteStateSnapshot> =>
+  callBackend("apply_deep_sweep_result", { recommendation }, () => ({
+    ...PREVIEW_STATE.route,
+    active_profile_id: recommendation.main_profile_id ?? PREVIEW_STATE.route.active_profile_id,
+    route_ready: recommendation.mode !== "none",
+    bridge_paused: false,
+  }));
+
 export const probeServiceRoute = (
   group: AiServiceGroup,
 ): Promise<ServiceRouteStatusEntry> =>
@@ -838,3 +1022,7 @@ export const onOpenUpdateModal = (handler: () => void): Promise<UnlistenFn> =>
 
 export const onTrafficEvent = (handler: (ev: TrafficEvent) => void): Promise<UnlistenFn> =>
   safeListen<TrafficEvent>("traffic-event", handler);
+
+export const onDeepSweepProgress = (
+  handler: (progress: DeepSweepProgress) => void,
+): Promise<UnlistenFn> => safeListen<DeepSweepProgress>("deep-sweep-progress", handler);

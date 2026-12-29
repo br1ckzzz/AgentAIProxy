@@ -3,6 +3,7 @@ import {
   activateAndVerifyProfile,
   addSubscription,
   applyStrategyAndScan,
+  autoRouteServiceGroup,
   deleteProfile,
   deleteSubscription,
   downloadSidecar,
@@ -25,6 +26,7 @@ import {
   setKillSwitch,
   setProxyAllForeign,
   setRoutePinned,
+  setServiceRouteConfig,
   setServiceRouteOverride,
   toggleSplitWintun,
   toggleWindowsPac,
@@ -46,6 +48,7 @@ import type {
   AppEntry,
   AppStateSnapshot,
   AutoRouteProgress,
+  DnsServerConfig,
   DpiProbeReportView,
   DpiStrategy,
   NodeStabilityEntry,
@@ -77,6 +80,7 @@ import {
 interface ConnectionPageProps {
   state: AppStateSnapshot;
   profiles: ProxyProfileView[];
+  dnsServers?: DnsServerConfig[];
   apps?: AppEntry[];
   selectedService: AiService;
   onSelectService: (service: AiService) => void;
@@ -119,6 +123,7 @@ const AI_SERVICES: AiService[] = ["antigravity", "gemini", "codex", "claude", "c
 export function ConnectionPage({
   state,
   profiles,
+  dnsServers,
   apps,
   selectedService,
   onSelectService,
@@ -185,6 +190,9 @@ export function ConnectionPage({
   const [subUrl, setSubUrl] = useState("");
   const [pingResults, setPingResults] = useState<Record<string, ProfilePingResult>>({});
   const [probingServiceGroup, setProbingServiceGroup] = useState<AiServiceGroup | null>(null);
+  const [autoRoutingServiceGroup, setAutoRoutingServiceGroup] = useState<AiServiceGroup | null>(
+    null,
+  );
   const [probedServiceStatuses, setProbedServiceStatuses] = useState<
     Partial<Record<AiServiceGroup, ServiceRouteStatusEntry>>
   >({});
@@ -1644,14 +1652,63 @@ export function ConnectionPage({
       {/* Per-service independent routes via one bridge port */}
       <ServiceRoutesCard
         profiles={profiles}
+        dnsServers={dnsServers}
         overrides={state.service_route_overrides ?? {}}
+        dnsOverrides={state.routing.service_dns_overrides ?? {}}
         statuses={mergedServiceStatuses}
         apps={apps}
         bridgePaused={Boolean(state.route.bridge_paused)}
         isBusy={isBusy}
         busyKey={busyKey}
         probingGroup={probingServiceGroup}
+        autoRoutingGroup={autoRoutingServiceGroup}
         onProbeGroup={(group) => void handleProbeServiceGroup(group)}
+        onAutoRouteGroup={(group) => {
+          void (async () => {
+            setAutoRoutingServiceGroup(group);
+            try {
+              const status = await autoRouteServiceGroup(group);
+              setProbedServiceStatuses((prev) => ({ ...prev, [group]: status }));
+              await onRefreshAll();
+              onNotify(
+                status.state === "failed" || status.state === "degraded" ? "warn" : "success",
+                `Автоподбор группы завершён: ${status.profile_name}.`,
+              );
+            } catch (err) {
+              onNotify(
+                "error",
+                `Не удалось подобрать маршрут для группы: ${humanizeError(err).explanation}`,
+              );
+            } finally {
+              setAutoRoutingServiceGroup(null);
+            }
+          })();
+        }}
+        onChangeRouteConfig={(group, profileId, dnsServerId, dpiStrategy) => {
+          void (async () => {
+            setBusyKey(`svc_route_${group}`);
+            try {
+              const status = await setServiceRouteConfig(
+                group,
+                profileId,
+                dnsServerId,
+                dpiStrategy ?? null,
+              );
+              setProbedServiceStatuses((prev) => ({ ...prev, [group]: status }));
+              await onRefreshAll();
+              onNotify(
+                "success",
+                profileId
+                  ? `Отдельный маршрут для сервиса применён (${status.profile_name}).`
+                  : "Сервис возвращён на основной активный профиль.",
+              );
+            } catch (err) {
+              onNotify("error", `Не удалось обновить маршрут сервиса: ${String(err)}`);
+            } finally {
+              setBusyKey(null);
+            }
+          })();
+        }}
         onChangeOverride={(group: AiServiceGroup, profileId: string | null) => {
           void (async () => {
             setBusyKey(`svc_route_${group}`);
