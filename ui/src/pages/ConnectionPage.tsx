@@ -14,6 +14,7 @@ import {
   pickFile,
   pingAllProfiles,
   probeAndApplyDpi,
+  probeServiceRoute,
   refreshSubscription,
   saveBridgePorts,
   saveProfile,
@@ -42,26 +43,32 @@ import type {
   ActionRouteResult,
   AiService,
   AiServiceGroup,
+  AppEntry,
   AppStateSnapshot,
   AutoRouteProgress,
   DpiProbeReportView,
   DpiStrategy,
+  NodeStabilityEntry,
   ProfilePingResult,
   ProxyProfileView,
   ScanProgress,
+  ServiceRouteStatusEntry,
   SidecarKind,
   SubscriptionView,
   VerifiedTunnel,
 } from "../types/backend";
+import { humanizeError } from "../utils/humanizeError";
 import {
   buildVlessUriFromForm,
   extractUrisFromPaste,
   formatCountryBadge,
   formatDomainRulesText,
   formatLatency,
+  formatNodeStability,
   formatProbeFailureKind,
   formatRouteTier,
   hasVlessConnectionParamsChanged,
+  isBuiltInWarpProfile,
   parseDomainRulesText,
   parseLinesOrCsv,
   type VlessFormInput,
@@ -70,6 +77,7 @@ import {
 interface ConnectionPageProps {
   state: AppStateSnapshot;
   profiles: ProxyProfileView[];
+  apps?: AppEntry[];
   selectedService: AiService;
   onSelectService: (service: AiService) => void;
   autoApplyLaunch: boolean;
@@ -111,6 +119,7 @@ const AI_SERVICES: AiService[] = ["antigravity", "gemini", "codex", "claude", "c
 export function ConnectionPage({
   state,
   profiles,
+  apps,
   selectedService,
   onSelectService,
   autoApplyLaunch,
@@ -175,6 +184,10 @@ export function ConnectionPage({
   const [subName, setSubName] = useState("");
   const [subUrl, setSubUrl] = useState("");
   const [pingResults, setPingResults] = useState<Record<string, ProfilePingResult>>({});
+  const [probingServiceGroup, setProbingServiceGroup] = useState<AiServiceGroup | null>(null);
+  const [probedServiceStatuses, setProbedServiceStatuses] = useState<
+    Partial<Record<AiServiceGroup, ServiceRouteStatusEntry>>
+  >({});
   const [profilesExpandedOverride, setProfilesExpandedOverride] = useState<boolean | null>(null);
   const [profileSearch, setProfileSearch] = useState("");
 
@@ -640,7 +653,7 @@ export function ConnectionPage({
       await onRefreshAll();
       onNotify("success", `Профиль «${name}» сохранён (секреты зашифрованы через DPAPI).`);
     } catch (err) {
-      setEditorError(String(err));
+      setEditorError(humanizeError(err).explanation);
     } finally {
       setBusyKey(null);
     }
@@ -803,14 +816,66 @@ export function ConnectionPage({
       })
     : otherProfiles;
 
+  const stabilityByProfileId = useMemo(() => {
+    const map = new Map<string, NodeStabilityEntry>();
+    for (const entry of state.node_stability ?? []) {
+      map.set(entry.profile_id, entry);
+    }
+    return map;
+  }, [state.node_stability]);
+
+  const mergedServiceStatuses = useMemo(() => {
+    const map = new Map<AiServiceGroup, ServiceRouteStatusEntry>();
+    for (const s of state.service_route_statuses ?? []) {
+      map.set(s.group, s);
+    }
+    for (const [grp, s] of Object.entries(probedServiceStatuses)) {
+      if (s) map.set(grp as AiServiceGroup, s);
+    }
+    return Array.from(map.values());
+  }, [state.service_route_statuses, probedServiceStatuses]);
+
+  const handleProbeServiceGroup = async (group: AiServiceGroup) => {
+    setProbingServiceGroup(group);
+    try {
+      const status = await probeServiceRoute(group);
+      setProbedServiceStatuses((prev) => ({ ...prev, [group]: status }));
+      await onRefreshAll();
+      if (status.state === "healthy" || status.state === "smart_dns" || status.state === "following_main") {
+        onNotify(
+          "success",
+          `Маршрут сервиса проверен (${status.profile_name}${
+            status.latency_ms !== null && status.latency_ms !== undefined
+              ? `, ${formatLatency(status.latency_ms)}`
+              : ""
+          }).`,
+        );
+      } else if (status.state === "degraded" || status.state === "failed") {
+        onNotify(
+          "warn",
+          status.detail || `Маршрут сервиса (${status.profile_name}) не прошёл проверку.`,
+        );
+      }
+    } catch (err) {
+      onNotify("error", `Не удалось проверить маршрут сервиса: ${humanizeError(err).explanation}`);
+    } finally {
+      setProbingServiceGroup(null);
+    }
+  };
+
   const renderProfileCard = (p: ProxyProfileView, featured = false) => {
+    const isBuiltInWarp = isBuiltInWarpProfile(p);
     const isBuiltin =
-      p.id === "public-pool" || p.id === "smart-dns-only" || p.id === "direct";
+      p.id === "public-pool" ||
+      p.id === "smart-dns-only" ||
+      p.id === "direct" ||
+      isBuiltInWarp;
     const kindLower = p.kind_label.toLowerCase();
     const isXrayKind = XRAY_KIND_LABELS.has(kindLower);
-    const isAwgKind = AWG_KIND_LABELS.has(kindLower);
+    const isAwgKind = AWG_KIND_LABELS.has(kindLower) || isBuiltInWarp;
+    const stability = formatNodeStability(stabilityByProfileId.get(p.id));
     const metaParts = [
-      p.kind_label,
+      isBuiltInWarp ? "Cloudflare WARP" : p.kind_label,
       p.transport,
       p.security,
       p.last_country ? formatCountryBadge(p.last_country) : null,
@@ -827,6 +892,14 @@ export function ConnectionPage({
         <div className="toolbar">
           <strong style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{p.name}</strong>
           <div className="toolbar-group" style={{ gap: 6 }}>
+            {isBuiltInWarp && (
+              <span className="pill pill-accent">AmneziaWG · Бесплатный</span>
+            )}
+            {stability && (
+              <span className={`pill pill-${stability.tone}`} title={stability.title}>
+                {stability.label}
+              </span>
+            )}
             {ping && (
               <span className={`pill ${ping.ok ? "pill-success" : "pill-danger"}`}>
                 {ping.ok ? `TCP: ${ping.detail}` : "TCP: недоступен"}
@@ -838,6 +911,11 @@ export function ConnectionPage({
         <div className="profile-meta-line" title={metaParts.join(" · ")}>
           {metaParts.join(" · ")}
         </div>
+        {isBuiltInWarp && (
+          <div style={{ fontSize: 11.5, color: "var(--muted)", lineHeight: 1.35 }}>
+            Встроенный бесплатный туннель: 1-hop обход ТСПУ или автоматический 2-hop при геоблоке ИИ-сервисов.
+          </div>
+        )}
         {p.host && (
           <div className="mono" style={{ fontSize: 12, color: "var(--muted)" }}>
             {p.host}:{p.port ?? ""}
@@ -1567,13 +1645,23 @@ export function ConnectionPage({
       <ServiceRoutesCard
         profiles={profiles}
         overrides={state.service_route_overrides ?? {}}
+        statuses={mergedServiceStatuses}
+        apps={apps}
+        bridgePaused={Boolean(state.route.bridge_paused)}
         isBusy={isBusy}
         busyKey={busyKey}
+        probingGroup={probingServiceGroup}
+        onProbeGroup={(group) => void handleProbeServiceGroup(group)}
         onChangeOverride={(group: AiServiceGroup, profileId: string | null) => {
           void (async () => {
             setBusyKey(`svc_route_${group}`);
             try {
               await setServiceRouteOverride(group, profileId);
+              setProbedServiceStatuses((prev) => {
+                const next = { ...prev };
+                delete next[group];
+                return next;
+              });
               await onRefreshAll();
               onNotify(
                 "success",

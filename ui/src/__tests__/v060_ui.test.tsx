@@ -17,6 +17,7 @@ const mockApi = vi.hoisted(() => ({
   launchApp: vi.fn(),
   listSubscriptions: vi.fn(),
   pickFile: vi.fn(),
+  probeServiceRoute: vi.fn(),
   recoverInternet: vi.fn(),
   runClientAudit: vi.fn(),
   runServiceDiagnostics: vi.fn(),

@@ -49,6 +49,7 @@ const mockApi = vi.hoisted(() => ({
   listSubscriptions: vi.fn(),
   pingAllProfiles: vi.fn(),
   probeAndApplyDpi: vi.fn(),
+  probeServiceRoute: vi.fn(),
   refreshSubscription: vi.fn(),
   saveBridgePorts: vi.fn(),
   saveProfile: vi.fn(),

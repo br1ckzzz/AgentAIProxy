@@ -16,6 +16,7 @@ import type {
   DnsServerConfig,
   DnsVerdict,
 } from "../types/backend";
+import { humanizeError } from "../utils/humanizeError";
 import {
   formatDnsScope,
   formatDnsVerdict,
@@ -165,7 +166,7 @@ export function DnsPage({
       await onRefreshDns();
       onNotify("success", `DNS-сервер «${validated.value.name}» сохранён.`);
     } catch (err) {
-      setDnsFormError(String(err));
+      setDnsFormError(humanizeError(err).explanation);
     } finally {
       setBusyKey(null);
     }
@@ -266,7 +267,7 @@ export function DnsPage({
         onNotify("warn", fullMsg);
       }
     } catch (err) {
-      setManualError(String(err));
+      setManualError(humanizeError(err).explanation);
     } finally {
       try {
         await onRefreshState();

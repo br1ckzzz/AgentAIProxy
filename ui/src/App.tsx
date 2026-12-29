@@ -57,7 +57,7 @@ import type {
   UiMode,
   UpdateStatus,
 } from "./types/backend";
-import { humanizeMessage } from "./utils/humanizeError";
+import { extractErrorMessage, humanizeError, humanizeMessage } from "./utils/humanizeError";
 import {
   clearLiveLogs,
   clearLiveTraffic,
@@ -131,6 +131,19 @@ function applyDocumentTheme(mode: ThemeMode) {
   } else {
     root.setAttribute("data-theme", mode);
   }
+}
+
+export function shouldAutoEnableKillSwitch(route: AppStateSnapshot["route"]): boolean {
+  const profileId = route.active_profile_id;
+  return !(
+    !route.route_ready ||
+    route.bridge_paused ||
+    route.kill_switch_enabled ||
+    !profileId ||
+    profileId === "direct" ||
+    profileId === "smart-dns-only" ||
+    profileId === "smart-dns"
+  );
 }
 
 export function App() {
@@ -305,8 +318,8 @@ export function App() {
       seedLiveStreams(initialLogs, initialTraffic);
     } catch (err) {
       if (!isCancelled()) {
-        const msg = String(err);
-        setInitError(msg);
+        const msg = extractErrorMessage(err);
+        setInitError(humanizeError(err).explanation);
         notify("error", `Ошибка загрузки состояния: ${msg}`);
       }
     }
@@ -555,15 +568,7 @@ export function App() {
   }, []);
 
   const maybeAutoEnableKillSwitch = useCallback(async (route: AppStateSnapshot["route"]) => {
-    const profileId = route.active_profile_id;
-    if (
-      !route.route_ready ||
-      route.bridge_paused ||
-      route.kill_switch_enabled ||
-      !profileId ||
-      profileId === "direct" ||
-      profileId === "smart-dns"
-    ) {
+    if (!shouldAutoEnableKillSwitch(route)) {
       return false;
     }
     try {
@@ -1123,6 +1128,7 @@ export function App() {
           <ConnectionPage
             state={state}
             profiles={profiles}
+            apps={apps}
             selectedService={selectedService}
             onSelectService={setSelectedService}
             autoApplyLaunch={autoApplyLaunch}
