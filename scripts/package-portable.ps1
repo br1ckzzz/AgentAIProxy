@@ -162,6 +162,14 @@ $PinnedSidecars = @(
         ArchiveUrl    = "https://github.com/bropines/awg-wireproxy/releases/download/v2.1.0/awg-wireproxy_2.1.0_windows_amd64.zip"
         ArchiveSha256 = "6d86151aea7befce55ebb2a1b74e0ccaf553c4ae44f224a4e4ceb0c8362ebd40"
         ArchiveEntry  = "wireproxy.exe"
+    },
+    @{
+        Name          = "usque.exe"
+        BinarySha256  = "e4e2dad55da5527b40a726d7baa22684ceb389f25ad25a1987052b04703e59ff"
+        ArchiveUrl    = "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_windows_amd64.zip"
+        ArchiveSha256 = "0d0f9d9083386a3e73922839d9ade8bcdd1347d12534a5b944e1850865484dd3"
+        ArchiveEntry  = "usque.exe"
+        Optional      = $true
     }
 )
 
@@ -184,16 +192,18 @@ function Resolve-VerifiedSidecar {
     )
     $name = $Spec.Name
     $expectedBinSha = $Spec.BinarySha256
+    $isOptional = [bool]($Spec.ContainsKey("Optional") -and $Spec.Optional)
     $localAppCandidate = if ($env:LOCALAPPDATA) {
         Join-Path $env:LOCALAPPDATA "AgentAIProxy\bin\$name"
     }
     else {
         ""
     }
+    $resourceCandidate = Join-Path $RepoRoot "crates\desktop\resources\bin\$name"
     $cacheDir = Join-Path $RepoRoot "target\sidecar-cache"
     $cacheCandidate = Join-Path $cacheDir $name
 
-    foreach ($candidate in @($localAppCandidate, $cacheCandidate)) {
+    foreach ($candidate in @($localAppCandidate, $resourceCandidate, $cacheCandidate)) {
         if (-not [string]::IsNullOrWhiteSpace($candidate) -and (Test-Sha256Match -Path $candidate -ExpectedSha256 $expectedBinSha)) {
             Write-Host ("  Sidecar {0}: verified cache hit ({1})" -f $name, $candidate)
             return $candidate
@@ -206,7 +216,16 @@ function Resolve-VerifiedSidecar {
     New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
     try {
         $zipTmp = Join-Path $tmpRoot "archive.zip"
-        Invoke-WebRequest -Uri $Spec.ArchiveUrl -OutFile $zipTmp -UseBasicParsing
+        try {
+            Invoke-WebRequest -Uri $Spec.ArchiveUrl -OutFile $zipTmp -UseBasicParsing
+        }
+        catch {
+            if ($isOptional) {
+                Write-Warning ("  Sidecar {0}: download unavailable ({1}); continuing without optional sidecar." -f $name, $_.Exception.Message)
+                return $null
+            }
+            throw
+        }
         if (-not (Test-Sha256Match -Path $zipTmp -ExpectedSha256 $Spec.ArchiveSha256)) {
             $actualArchiveSha = (Get-FileHash -LiteralPath $zipTmp -Algorithm SHA256).Hash.ToLowerInvariant()
             throw ("Archive SHA-256 mismatch for {0}: expected {1}, got {2}" -f $name, $Spec.ArchiveSha256, $actualArchiveSha)
@@ -306,6 +325,13 @@ try {
 
         foreach ($spec in $PinnedSidecars) {
             $srcPath = $ResolvedSidecars[$spec.Name]
+            if ([string]::IsNullOrWhiteSpace($srcPath)) {
+                if ($spec.ContainsKey("Optional") -and $spec.Optional) {
+                    Write-Warning ("  Skipping optional sidecar '{0}' (not cached and offline)." -f $spec.Name)
+                    continue
+                }
+                throw ("Required sidecar '{0}' was not resolved." -f $spec.Name)
+            }
             $destPath = Join-Path $StagedBinDir $spec.Name
             Copy-Item -LiteralPath $srcPath -Destination $destPath -Force
             if (-not (Test-Sha256Match -Path $destPath -ExpectedSha256 $spec.BinarySha256)) {

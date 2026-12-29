@@ -102,6 +102,65 @@ if [[ "$SKIP_SIDECARS" -eq 0 ]]; then
   fi
   mv "$TMP_DL/wireproxy" "$STAGE_DIR/bin/wireproxy"
   chmod 755 "$STAGE_DIR/bin/wireproxy"
+
+  ARCH_RAW="${TARGET_ARCH:-$(uname -m)}"
+  case "$ARCH_RAW" in
+    aarch64|arm64)
+      USQUE_URL="https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_arm64.zip"
+      USQUE_ARCHIVE_SHA256="8139041c0eaf372c2dd5408c3be0bfee56b736d50aba4d03ef1856b135783531"
+      USQUE_BIN_SHA256="4687a8aa4a1a7f897ffffffef8133ee34532b5713c9263601601678f8f320b4a"
+      ;;
+    x86_64|amd64|x64)
+      USQUE_URL="https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_amd64.zip"
+      USQUE_ARCHIVE_SHA256="5a59df1db181e4bb3b8f362534c033d5a547477656c231b6bea906b01ce7be72"
+      USQUE_BIN_SHA256="685eaae54fb08cbc4f4723032801b00ab519ab7216deaa28d9adf403c27f7084"
+      ;;
+    *)
+      echo "Unsupported Linux architecture for usque sidecar: $ARCH_RAW" >&2
+      exit 1
+      ;;
+  esac
+
+  USQUE_CACHED=""
+  for candidate in \
+    "${XDG_DATA_HOME:-$HOME/.local/share}/AgentAIProxy/bin/usque" \
+    "${ROOT_DIR}/crates/desktop/resources/bin/usque" \
+    "${ROOT_DIR}/target/sidecar-cache/usque"; do
+    if [[ -f "$candidate" ]]; then
+      ACTUAL_CACHED_USQUE="$(sha256sum "$candidate" | awk '{print $1}')"
+      if [[ "$ACTUAL_CACHED_USQUE" == "$USQUE_BIN_SHA256" ]]; then
+        USQUE_CACHED="$candidate"
+        break
+      fi
+    fi
+  done
+
+  if [[ -n "$USQUE_CACHED" ]]; then
+    echo "  Sidecar usque: verified cache hit (${USQUE_CACHED})"
+    cp "$USQUE_CACHED" "$STAGE_DIR/bin/usque"
+    chmod 755 "$STAGE_DIR/bin/usque"
+  elif curl -fsSL "$USQUE_URL" -o "$TMP_DL/usque.zip"; then
+    ACTUAL_USQUE_ARCHIVE="$(sha256sum "$TMP_DL/usque.zip" | awk '{print $1}')"
+    if [[ "$ACTUAL_USQUE_ARCHIVE" != "$USQUE_ARCHIVE_SHA256" ]]; then
+      echo "usque archive SHA-256 mismatch: expected $USQUE_ARCHIVE_SHA256 got $ACTUAL_USQUE_ARCHIVE" >&2
+      exit 1
+    fi
+    unzip -q -j "$TMP_DL/usque.zip" usque -d "$STAGE_DIR/bin"
+    ACTUAL_USQUE_BIN="$(sha256sum "$STAGE_DIR/bin/usque" | awk '{print $1}')"
+    if [[ "$ACTUAL_USQUE_BIN" != "$USQUE_BIN_SHA256" ]]; then
+      echo "usque binary SHA-256 mismatch: expected $USQUE_BIN_SHA256 got $ACTUAL_USQUE_BIN" >&2
+      exit 1
+    fi
+    chmod 755 "$STAGE_DIR/bin/usque"
+    mkdir -p "${ROOT_DIR}/target/sidecar-cache"
+    cp "$STAGE_DIR/bin/usque" "${ROOT_DIR}/target/sidecar-cache/usque"
+  else
+    if [[ -n "${CI:-}" ]]; then
+      echo "Failed to download pinned usque archive: $USQUE_URL" >&2
+      exit 1
+    fi
+    echo "WARNING: Failed to download optional usque sidecar (offline?); continuing without bin/usque." >&2
+  fi
 fi
 
 cat > "$STAGE_DIR/install.sh" <<'EOF'
