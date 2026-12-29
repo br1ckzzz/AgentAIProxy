@@ -1,8 +1,102 @@
 use agent_ai_proxy_core::XrayProtocol;
 use serde_json::{Map, Value, json};
 
+use crate::warp::WarpAccountRecord;
 use crate::xray_uri::{XrayAuth, XrayOutboundConfig, XraySecurity, XrayTransport};
 use crate::{NetError, Result};
+
+/// Builds a loopback-only Xray JSON configuration for Hop 2 of 2-hop `WARP-in-WARP`:
+/// a userspace `wireguard` outbound (`MTU = 1220`, `reserved`, `dialerProxy: "hop1"`) chained
+/// over Hop 1's local `127.0.0.1:<hop1_socks_port>` SOCKS5 listener.
+pub fn build_warp_hop2_xray_json(
+    account: &WarpAccountRecord,
+    hop2_endpoint: &str,
+    hop1_socks_port: u16,
+    local_socks_port: u16,
+) -> Value {
+    let v4 = if account.address_v4.contains('/') {
+        account.address_v4.trim().to_string()
+    } else {
+        format!("{}/32", account.address_v4.trim())
+    };
+    let v6 = if account.address_v6.contains('/') {
+        account.address_v6.trim().to_string()
+    } else {
+        format!("{}/128", account.address_v6.trim())
+    };
+
+    json!({
+        "log": {
+            "loglevel": "warning"
+        },
+        "inbounds": [
+            {
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "port": local_socks_port,
+                "protocol": "socks",
+                "settings": {
+                    "auth": "noauth",
+                    "udp": true
+                },
+                "sniffing": {
+                    "enabled": true,
+                    "destOverride": ["http", "tls"]
+                }
+            }
+        ],
+        "outbounds": [
+            {
+                "tag": "warp-hop2",
+                "protocol": "wireguard",
+                "settings": {
+                    "secretKey": account.private_key.trim(),
+                    "address": [v4, v6],
+                    "peers": [
+                        {
+                            "publicKey": account.peer_public_key.trim(),
+                            "allowedIPs": ["0.0.0.0/0", "::/0"],
+                            "endpoint": hop2_endpoint.trim(),
+                            "keepAlive": 25
+                        }
+                    ],
+                    "reserved": [
+                        account.reserved[0],
+                        account.reserved[1],
+                        account.reserved[2]
+                    ],
+                    "mtu": 1220,
+                    "kernelMode": false
+                },
+                "streamSettings": {
+                    "sockopt": {
+                        "dialerProxy": "hop1"
+                    }
+                }
+            },
+            {
+                "tag": "hop1",
+                "protocol": "socks",
+                "settings": {
+                    "servers": [
+                        {
+                            "address": "127.0.0.1",
+                            "port": hop1_socks_port
+                        }
+                    ]
+                }
+            },
+            {
+                "tag": "direct",
+                "protocol": "freedom"
+            },
+            {
+                "tag": "block",
+                "protocol": "blackhole"
+            }
+        ]
+    })
+}
 
 /// Builds a loopback-only Xray JSON configuration for stdin delivery (`xray.exe run -c stdin:`).
 ///

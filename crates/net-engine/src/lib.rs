@@ -8,6 +8,7 @@ pub mod finder;
 pub mod pac;
 pub mod probe;
 pub mod upstream;
+pub mod warp;
 pub mod xray_config;
 pub mod xray_supervisor;
 pub mod xray_uri;
@@ -55,4 +56,4 @@ pub enum NetError {
 
 pub type Result<T> = std::result::Result<T, NetError>;
 
-pub use bridge::TrafficEvent;
+pub use bridge::{AsyncDnsCandidateResolver, ServiceUpstreamHealth, TrafficEvent};

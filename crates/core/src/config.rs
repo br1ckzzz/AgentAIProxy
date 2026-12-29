@@ -89,6 +89,7 @@ pub enum ProfileKind {
         raw_config_secret_ref: String,
         summary: AmneziaWgSummary,
     },
+    BuiltInWarp,
     PublicPool,
     SmartDnsOnly,
 }
@@ -338,7 +339,7 @@ impl Default for AppConfig {
             active_profile_id: Some("public-pool".to_string()),
             profiles: default_profiles(),
             dns_servers: default_dns_servers(),
-            active_dns_id: Some("comss".to_string()),
+            active_dns_id: Some("lunemi-doh".to_string()),
             routing: RoutingConfig::default(),
             dpi_strategy: DpiStrategy::AutoCombo,
             public_pool_enabled: true,
@@ -464,6 +465,7 @@ impl ConfigStore {
         match serde_json::from_str::<AppConfig>(&raw) {
             Ok(mut cfg) if cfg.version == CONFIG_VERSION => {
                 migrate_routing_domains(&mut cfg.routing);
+                ensure_builtin_profiles(&mut cfg.profiles);
                 ensure_builtin_dns_servers(&mut cfg.dns_servers);
                 cfg.sanitize();
                 Ok(cfg)
@@ -594,6 +596,15 @@ fn default_profiles() -> Vec<ProxyProfile> {
             subscription_id: None,
         },
         ProxyProfile {
+            id: "builtin-warp".to_string(),
+            name: "Cloudflare WARP (встроенный AmneziaWG)".to_string(),
+            kind: ProfileKind::BuiltInWarp,
+            enabled: true,
+            last_latency_ms: None,
+            last_country: None,
+            subscription_id: None,
+        },
+        ProxyProfile {
             id: "smart-dns-only".to_string(),
             name: "Smart DNS + DPI Desync".to_string(),
             kind: ProfileKind::SmartDnsOnly,
@@ -614,6 +625,28 @@ fn default_profiles() -> Vec<ProxyProfile> {
     ]
 }
 
+/// Ensures all built-in profiles (including `builtin-warp`) exist in persisted configs.
+pub fn ensure_builtin_profiles(profiles: &mut Vec<ProxyProfile>) {
+    for builtin in default_profiles() {
+        let exists = profiles.iter().any(|existing| {
+            existing.id == builtin.id
+                || (builtin.kind == ProfileKind::BuiltInWarp
+                    && existing.kind == ProfileKind::BuiltInWarp)
+        });
+        if !exists {
+            if builtin.id == "builtin-warp" {
+                if let Some(pos) = profiles.iter().position(|p| p.id == "public-pool") {
+                    profiles.insert(pos + 1, builtin);
+                } else {
+                    profiles.push(builtin);
+                }
+            } else {
+                profiles.push(builtin);
+            }
+        }
+    }
+}
+
 fn default_dns_servers() -> Vec<DnsServerConfig> {
     vec![
         DnsServerConfig {
@@ -621,7 +654,11 @@ fn default_dns_servers() -> Vec<DnsServerConfig> {
             name: "Comss.one DNS".to_string(),
             protocol: DnsProtocol::Doh,
             endpoint: "https://dns.comss.one/dns-query".to_string(),
-            bootstrap_ips: Vec::new(),
+            bootstrap_ips: vec![
+                IpAddr::V4(Ipv4Addr::new(45, 8, 146, 108)),
+                IpAddr::V4(Ipv4Addr::new(91, 107, 124, 176)),
+                IpAddr::V4(Ipv4Addr::new(94, 250, 253, 55)),
+            ],
             port: Some(443),
             sni_override: None,
             use_dpi_desync: true,
@@ -633,7 +670,7 @@ fn default_dns_servers() -> Vec<DnsServerConfig> {
             name: "Lunemi DNS (DoH)".to_string(),
             protocol: DnsProtocol::Doh,
             endpoint: "https://lunemi.ru/dns-query".to_string(),
-            bootstrap_ips: Vec::new(),
+            bootstrap_ips: vec![IpAddr::V4(Ipv4Addr::new(2, 26, 229, 27))],
             port: Some(443),
             sni_override: None,
             use_dpi_desync: true,
@@ -645,7 +682,7 @@ fn default_dns_servers() -> Vec<DnsServerConfig> {
             name: "Lunemi DNS (DoT)".to_string(),
             protocol: DnsProtocol::Dot,
             endpoint: "tls://lunemi.ru:853".to_string(),
-            bootstrap_ips: Vec::new(),
+            bootstrap_ips: vec![IpAddr::V4(Ipv4Addr::new(2, 26, 229, 27))],
             port: Some(853),
             sni_override: Some("lunemi.ru".to_string()),
             use_dpi_desync: true,
@@ -657,7 +694,7 @@ fn default_dns_servers() -> Vec<DnsServerConfig> {
             name: "Lunemi DNS (DoQ)".to_string(),
             protocol: DnsProtocol::Doq,
             endpoint: "quic://lunemi.ru:853".to_string(),
-            bootstrap_ips: Vec::new(),
+            bootstrap_ips: vec![IpAddr::V4(Ipv4Addr::new(2, 26, 229, 27))],
             port: Some(853),
             sni_override: Some("lunemi.ru".to_string()),
             use_dpi_desync: false,
@@ -669,7 +706,13 @@ fn default_dns_servers() -> Vec<DnsServerConfig> {
             name: "GeoHide DNS".to_string(),
             protocol: DnsProtocol::Doh,
             endpoint: "https://dns.geohide.ru/dns-query".to_string(),
-            bootstrap_ips: Vec::new(),
+            bootstrap_ips: vec![
+                IpAddr::V4(Ipv4Addr::new(45, 131, 64, 204)),
+                IpAddr::V4(Ipv4Addr::new(77, 90, 47, 167)),
+                IpAddr::V4(Ipv4Addr::new(37, 221, 93, 128)),
+                IpAddr::V4(Ipv4Addr::new(37, 221, 93, 141)),
+                IpAddr::V4(Ipv4Addr::new(5, 83, 158, 212)),
+            ],
             port: Some(443),
             sni_override: None,
             use_dpi_desync: true,
@@ -723,7 +766,10 @@ fn default_dns_servers() -> Vec<DnsServerConfig> {
             name: "Malw.link DNS".to_string(),
             protocol: DnsProtocol::Dot,
             endpoint: "tls://dns.malw.link:853".to_string(),
-            bootstrap_ips: Vec::new(),
+            bootstrap_ips: vec![
+                IpAddr::V4(Ipv4Addr::new(164, 5, 224, 81)),
+                IpAddr::V4(Ipv4Addr::new(179, 254, 166, 171)),
+            ],
             port: Some(853),
             sni_override: Some("dns.malw.link".to_string()),
             use_dpi_desync: true,
@@ -735,7 +781,10 @@ fn default_dns_servers() -> Vec<DnsServerConfig> {
             name: "Xbox DNS".to_string(),
             protocol: DnsProtocol::Doh,
             endpoint: "https://dns.xbox-dns.ru/dns-query".to_string(),
-            bootstrap_ips: Vec::new(),
+            bootstrap_ips: vec![
+                IpAddr::V4(Ipv4Addr::new(111, 88, 96, 57)),
+                IpAddr::V4(Ipv4Addr::new(111, 88, 96, 56)),
+            ],
             port: Some(443),
             sni_override: None,
             use_dpi_desync: true,
@@ -915,6 +964,26 @@ fn migrate_routing_domains(routing: &mut RoutingConfig) {
             routing.ai_domains.push(DomainRule::suffix(domain));
         }
     }
+
+    for default_rule in crate::routing::default_tspu_assist_domains() {
+        let domain = default_rule.pattern.as_str();
+        let already_present = routing
+            .tspu_assist_domains
+            .iter()
+            .any(|r| r.matches(domain))
+            || routing.ai_domains.iter().any(|r| r.matches(domain))
+            || routing
+                .custom_proxy_domains
+                .iter()
+                .any(|r| r.matches(domain));
+        let bypassed = routing
+            .direct_bypass_domains
+            .iter()
+            .any(|r| r.matches(domain));
+        if !already_present && !bypassed {
+            routing.tspu_assist_domains.push(default_rule);
+        }
+    }
 }
 
 fn canonical_dns_endpoint(raw: &str, protocol: DnsProtocol) -> String {
@@ -963,13 +1032,19 @@ fn canonical_dns_endpoint(raw: &str, protocol: DnsProtocol) -> String {
 pub fn ensure_builtin_dns_servers(servers: &mut Vec<DnsServerConfig>) {
     for builtin in default_dns_servers() {
         let builtin_canon = canonical_dns_endpoint(&builtin.endpoint, builtin.protocol);
-        let exists = servers.iter().any(|existing| {
+        if let Some(existing) = servers.iter_mut().find(|existing| {
             existing.id == builtin.id
                 || (existing.protocol == builtin.protocol
                     && canonical_dns_endpoint(&existing.endpoint, existing.protocol)
                         == builtin_canon)
-        });
-        if !exists {
+        }) {
+            if existing.built_in
+                && existing.bootstrap_ips.is_empty()
+                && !builtin.bootstrap_ips.is_empty()
+            {
+                existing.bootstrap_ips = builtin.bootstrap_ips;
+            }
+        } else {
             servers.push(builtin);
         }
     }

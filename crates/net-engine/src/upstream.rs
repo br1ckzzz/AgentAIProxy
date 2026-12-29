@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, lookup_host};
 use tokio_rustls::TlsConnector;
 
+use crate::bridge::AsyncDomainLookup;
 use crate::{NetError, Result};
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -98,6 +99,19 @@ pub async fn dial_upstream(
     dpi: &DpiStrategy,
     timeout: Duration,
 ) -> Result<BoxedStream> {
+    dial_upstream_with_dns(target, dest_host, dest_port, dpi, timeout, None).await
+}
+
+/// Dials `dest_host:dest_port` through `target`, optionally resolving hostname-based proxy
+/// endpoints via `clean_dns` before falling back to OS `UDP:53` `lookup_host`.
+pub async fn dial_upstream_with_dns(
+    target: &UpstreamTarget,
+    dest_host: &str,
+    dest_port: u16,
+    dpi: &DpiStrategy,
+    timeout: Duration,
+    clean_dns: Option<&dyn AsyncDomainLookup>,
+) -> Result<BoxedStream> {
     validate_host_token(dest_host, "destination host")?;
     if dest_port == 0 {
         return Err(NetError::InvalidTarget(
@@ -107,7 +121,7 @@ pub async fn dial_upstream(
 
     tokio::time::timeout(
         timeout,
-        dial_upstream_inner(target, dest_host, dest_port, dpi),
+        dial_upstream_inner(target, dest_host, dest_port, dpi, clean_dns),
     )
     .await
     .map_err(|_| NetError::Timeout)?
@@ -118,15 +132,16 @@ async fn dial_upstream_inner(
     dest_host: &str,
     dest_port: u16,
     dpi: &DpiStrategy,
+    clean_dns: Option<&dyn AsyncDomainLookup>,
 ) -> Result<BoxedStream> {
     match target {
         UpstreamTarget::Direct => {
-            let stream = connect_tcp_host(dest_host, dest_port).await?;
+            let stream = connect_tcp_host_with_dns(dest_host, dest_port, clean_dns).await?;
             Ok(wrap_dpi(stream, dpi))
         }
         UpstreamTarget::SmartDnsDirect { resolved_ips } => {
             let stream = if resolved_ips.is_empty() {
-                connect_tcp_host(dest_host, dest_port).await?
+                connect_tcp_host_with_dns(dest_host, dest_port, clean_dns).await?
             } else {
                 connect_tcp_ips(resolved_ips, dest_port).await?
             };
@@ -134,7 +149,7 @@ async fn dial_upstream_inner(
         }
         UpstreamTarget::Http { host, port, auth } => {
             validate_host_token(host, "proxy host")?;
-            let stream = connect_tcp_host(host, *port).await?;
+            let stream = connect_tcp_host_with_dns(host, *port, clean_dns).await?;
             http_connect_handshake(stream, dest_host, dest_port, auth.as_ref()).await
         }
         UpstreamTarget::Https {
@@ -145,7 +160,7 @@ async fn dial_upstream_inner(
             allow_insecure,
         } => {
             validate_host_token(host, "proxy host")?;
-            let tcp = connect_tcp_host(host, *port).await?;
+            let tcp = connect_tcp_host_with_dns(host, *port, clean_dns).await?;
             let wrapped = wrap_dpi(tcp, dpi);
             let tls_host = sni.as_deref().unwrap_or(host);
             let tls = connect_tls(wrapped, tls_host, *allow_insecure).await?;
@@ -157,7 +172,7 @@ async fn dial_upstream_inner(
             user_id,
         } => {
             validate_host_token(host, "proxy host")?;
-            let stream = connect_tcp_host(host, *port).await?;
+            let stream = connect_tcp_host_with_dns(host, *port, clean_dns).await?;
             socks4_handshake(stream, dest_host, dest_port, user_id.as_deref(), false).await
         }
         UpstreamTarget::Socks4a {
@@ -166,17 +181,17 @@ async fn dial_upstream_inner(
             user_id,
         } => {
             validate_host_token(host, "proxy host")?;
-            let stream = connect_tcp_host(host, *port).await?;
+            let stream = connect_tcp_host_with_dns(host, *port, clean_dns).await?;
             socks4_handshake(stream, dest_host, dest_port, user_id.as_deref(), true).await
         }
         UpstreamTarget::Socks5 { host, port, auth } => {
             validate_host_token(host, "proxy host")?;
-            let stream = connect_tcp_host(host, *port).await?;
+            let stream = connect_tcp_host_with_dns(host, *port, clean_dns).await?;
             socks5_handshake(stream, dest_host, dest_port, auth.as_ref(), false).await
         }
         UpstreamTarget::Socks5h { host, port, auth } => {
             validate_host_token(host, "proxy host")?;
-            let stream = connect_tcp_host(host, *port).await?;
+            let stream = connect_tcp_host_with_dns(host, *port, clean_dns).await?;
             socks5_handshake(stream, dest_host, dest_port, auth.as_ref(), true).await
         }
         UpstreamTarget::Socks5s {
@@ -187,7 +202,7 @@ async fn dial_upstream_inner(
             allow_insecure,
         } => {
             validate_host_token(host, "proxy host")?;
-            let tcp = connect_tcp_host(host, *port).await?;
+            let tcp = connect_tcp_host_with_dns(host, *port, clean_dns).await?;
             let wrapped = wrap_dpi(tcp, dpi);
             let tls_host = sni.as_deref().unwrap_or(host);
             let tls = connect_tls(wrapped, tls_host, *allow_insecure).await?;
@@ -231,21 +246,56 @@ fn wrap_dpi<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
 }
 
 async fn connect_tcp_host(host: &str, port: u16) -> Result<TcpStream> {
-    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+    connect_tcp_host_with_dns(host, port, None).await
+}
+
+/// Resolves `host` via `clean_dns` first (avoiding poisoned OS `UDP:53`), falling back to OS
+/// `lookup_host` only if `clean_dns` is unset, returns no IPs, or fails to connect.
+pub async fn connect_tcp_host_with_dns(
+    host: &str,
+    port: u16,
+    clean_dns: Option<&dyn AsyncDomainLookup>,
+) -> Result<TcpStream> {
+    let bare = host.trim_matches(['[', ']']);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
         let stream = TcpStream::connect(SocketAddr::new(ip, port)).await?;
         let _ = stream.set_nodelay(true);
         return Ok(stream);
     }
 
-    let addrs: Vec<SocketAddr> = lookup_host((host, port))
-        .await
-        .map_err(|_| NetError::DnsFailed(host.to_string()))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(NetError::DnsFailed(host.to_string()));
+    let mut last_err: Option<io::Error> = None;
+
+    if let Some(resolver) = clean_dns
+        && let Ok(ips) = resolver.resolve(bare).await
+        && !ips.is_empty()
+    {
+        for ip in ips {
+            match TcpStream::connect(SocketAddr::new(ip, port)).await {
+                Ok(stream) => {
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
     }
 
-    let mut last_err = None;
+    let addrs: Vec<SocketAddr> = match lookup_host((bare, port)).await {
+        Ok(iter) => iter.collect(),
+        Err(_) => {
+            return Err(match last_err {
+                Some(err) => NetError::Io(err),
+                None => NetError::DnsFailed(host.to_string()),
+            });
+        }
+    };
+    if addrs.is_empty() {
+        return Err(match last_err {
+            Some(err) => NetError::Io(err),
+            None => NetError::DnsFailed(host.to_string()),
+        });
+    }
+
     for addr in addrs {
         match TcpStream::connect(addr).await {
             Ok(stream) => {

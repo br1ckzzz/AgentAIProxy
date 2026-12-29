@@ -7,6 +7,21 @@ pub fn generate_pac(routing: &RoutingConfig, port: u16, browser_fallback: bool) 
     generate_pac_with_options(routing, port, browser_fallback, false)
 }
 
+/// Hosts excluded from passive `/proxy.pac` rules (when `force_proxy_all_foreign == false`)
+/// so reCAPTCHA and static assets on Russian/local websites continue working directly in browsers,
+/// while AI desktop apps routed through `LocalProxyBridge` still get TSPU protection.
+const PASSIVE_PAC_EXCLUDED_HOSTS: &[&str] = &["www.gstatic.com", "ssl.gstatic.com"];
+
+fn is_excluded_from_passive_pac(rule: &DomainRule) -> bool {
+    let normalized = rule
+        .pattern
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    PASSIVE_PAC_EXCLUDED_HOSTS.iter().any(|h| *h == normalized)
+}
+
 /// Generates a PAC script allowing an optional runtime override (`force_proxy_all_foreign`) to
 /// route all non-local/non-RU hosts through `127.0.0.1:<port>`.
 pub fn generate_pac_with_options(
@@ -27,10 +42,27 @@ pub fn generate_pac_with_options(
     } else {
         "[]".to_string()
     };
-    let mut proxy_rules =
-        Vec::with_capacity(routing.custom_proxy_domains.len() + routing.ai_domains.len());
-    proxy_rules.extend(routing.custom_proxy_domains.iter().cloned());
-    proxy_rules.extend(routing.ai_domains.iter().cloned());
+    let mut proxy_rules = Vec::with_capacity(
+        routing.custom_proxy_domains.len()
+            + routing.ai_domains.len()
+            + routing.tspu_assist_domains.len(),
+    );
+    let passive_pac = !force_proxy_all_foreign && !routing.proxy_all_foreign;
+    for r in &routing.custom_proxy_domains {
+        if !(passive_pac && is_excluded_from_passive_pac(r)) {
+            proxy_rules.push(r.clone());
+        }
+    }
+    for r in &routing.ai_domains {
+        if !(passive_pac && is_excluded_from_passive_pac(r)) {
+            proxy_rules.push(r.clone());
+        }
+    }
+    for r in &routing.tspu_assist_domains {
+        if !(passive_pac && is_excluded_from_passive_pac(r)) {
+            proxy_rules.push(r.clone());
+        }
+    }
     let proxy_js = encode_rules_js(&proxy_rules);
     let proxy_directive_js = serde_json::to_string(&proxy_directive)
         .unwrap_or_else(|_| format!("\"PROXY 127.0.0.1:{port}\""));

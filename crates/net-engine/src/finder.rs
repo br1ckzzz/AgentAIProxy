@@ -13,13 +13,34 @@ use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::bridge::LocalProxyBridge;
+use crate::bridge::{AsyncDnsCandidateResolver, LocalProxyBridge};
 use crate::probe::{
     ProbeFailureKind, ServiceProbeResult, classify_probe_failure, primary_target_host,
     probe_routing_config, verify_service_via_proxy,
 };
 use crate::upstream::{ProxyCredentials, UpstreamTarget, dial_upstream};
 use crate::{NetError, Result};
+
+const FEED_BOOTSTRAP_IPS: &[(&str, &[&str])] = &[
+    (
+        "raw.githubusercontent.com",
+        &[
+            "185.199.108.133",
+            "185.199.109.133",
+            "185.199.110.133",
+            "185.199.111.133",
+        ],
+    ),
+    (
+        "cdn.jsdelivr.net",
+        &[
+            "104.16.85.20",
+            "104.16.86.20",
+            "104.16.87.20",
+            "104.16.88.20",
+        ],
+    ),
+];
 
 const TUNNEL_CACHE_VERSION: u32 = 1;
 const MAX_CACHED_TUNNELS: usize = 20;
@@ -565,6 +586,8 @@ impl TunnelFinder {
             cache,
             blocked_countries,
             false,
+            None,
+            &DpiStrategy::AutoCombo,
             on_progress,
         )
         .await
@@ -585,17 +608,46 @@ impl TunnelFinder {
             cache,
             blocked_countries,
             true,
+            None,
+            &DpiStrategy::AutoCombo,
             on_progress,
         )
         .await
     }
 
+    /// Runs a fresh scan resolving feed hostnames via `dns_resolver.resolve_clean` (plus hardcoded
+    /// bootstrap IPs) so feeds stay reachable even when ISP blocks `UDP:53`.
+    pub async fn scan_fresh_with_dns(
+        sources: &[String],
+        service: AiService,
+        cache: &mut TunnelCache,
+        blocked_countries: &[String],
+        dns_resolver: Option<&dyn AsyncDnsCandidateResolver>,
+        dpi: &DpiStrategy,
+        on_progress: impl Fn(ScanProgress) + Send + Sync,
+    ) -> Result<Vec<VerifiedTunnel>> {
+        Self::scan_with_options(
+            sources,
+            service,
+            cache,
+            blocked_countries,
+            true,
+            dns_resolver,
+            dpi,
+            on_progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn scan_with_options(
         sources: &[String],
         service: AiService,
         cache: &mut TunnelCache,
         blocked_countries: &[String],
         skip_cache: bool,
+        dns_resolver: Option<&dyn AsyncDnsCandidateResolver>,
+        dpi: &DpiStrategy,
         on_progress: impl Fn(ScanProgress) + Send + Sync,
     ) -> Result<Vec<VerifiedTunnel>> {
         let routing = Arc::new(RwLock::new(probe_routing_config(&RoutingConfig::default())));
@@ -607,6 +659,8 @@ impl TunnelFinder {
             cache,
             blocked_countries,
             skip_cache,
+            dns_resolver,
+            dpi,
             &on_progress,
             move |target, _uri, _proto| {
                 let routing = routing.clone();
@@ -670,6 +724,8 @@ impl TunnelFinder {
             cache,
             blocked_countries,
             false,
+            None,
+            &DpiStrategy::AutoCombo,
             on_progress,
             verifier,
         )
@@ -695,18 +751,23 @@ impl TunnelFinder {
             cache,
             blocked_countries,
             true,
+            None,
+            &DpiStrategy::AutoCombo,
             on_progress,
             verifier,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn scan_with_verifier_options<V, VFut>(
         sources: &[String],
         service: AiService,
         cache: &mut TunnelCache,
         blocked_countries: &[String],
         skip_cache: bool,
+        dns_resolver: Option<&dyn AsyncDnsCandidateResolver>,
+        dpi: &DpiStrategy,
         on_progress: &(impl Fn(ScanProgress) + Send + Sync),
         verifier: V,
     ) -> Result<Vec<VerifiedTunnel>>
@@ -755,7 +816,7 @@ impl TunnelFinder {
             best_ms: None,
         });
 
-        let candidate_uris = fetch_all_sources(sources).await;
+        let candidate_uris = fetch_all_sources_with_dns(sources, dns_resolver, dpi).await;
         on_progress(ScanProgress {
             stage: "fetch".to_string(),
             fetched: candidate_uris.len(),
@@ -1001,13 +1062,67 @@ impl TunnelFinder {
     }
 }
 
-async fn fetch_all_sources(sources: &[String]) -> Vec<String> {
-    let client = match reqwest::Client::builder()
+/// Fetches proxy lists from `sources`, resolving feed hostnames via `dns_resolver.resolve_clean`
+/// plus hardcoded bootstrap IPs for `raw.githubusercontent.com` / `cdn.jsdelivr.net` so feed
+/// fetching survives ISP `UDP:53` DNS blocking.
+pub async fn fetch_all_sources_with_dns(
+    sources: &[String],
+    dns_resolver: Option<&dyn AsyncDnsCandidateResolver>,
+    dpi: &DpiStrategy,
+) -> Vec<String> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
         .timeout(FEED_FETCH_TIMEOUT)
         .connect_timeout(FEED_FETCH_TIMEOUT)
-        .user_agent("AgentAIProxy/0.1")
-        .build()
-    {
+        .user_agent("AgentAIProxy/0.1");
+
+    // Pre-resolve unique feed hostnames via clean DoH+DPI and/or hardcoded bootstrap IPs.
+    let mut unique_hosts: HashSet<String> = HashSet::new();
+    for src in sources {
+        if let Ok(parsed) = reqwest::Url::parse(src.trim())
+            && let Some(host) = parsed.host_str()
+            && host.parse::<IpAddr>().is_err()
+            && !host.eq_ignore_ascii_case("localhost")
+        {
+            unique_hosts.insert(host.to_ascii_lowercase());
+        }
+    }
+
+    let effective_dpi = if matches!(dpi, DpiStrategy::Off) {
+        DpiStrategy::AutoCombo
+    } else {
+        dpi.clone()
+    };
+
+    for host in unique_hosts {
+        let mut resolved_addrs: Vec<SocketAddr> = Vec::new();
+        if let Some(resolver) = dns_resolver
+            && let Ok(Ok(ips)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                resolver.resolve_clean(&host, &effective_dpi),
+            )
+            .await
+        {
+            for ip in ips {
+                resolved_addrs.push(SocketAddr::new(ip, 0));
+            }
+        }
+        if let Some(bootstrap) = feed_bootstrap_ips_for_host(&host) {
+            for ip_str in bootstrap {
+                if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                    let sa = SocketAddr::new(ip, 0);
+                    if !resolved_addrs.contains(&sa) {
+                        resolved_addrs.push(sa);
+                    }
+                }
+            }
+        }
+        if !resolved_addrs.is_empty() {
+            builder = builder.resolve_to_addrs(&host, &resolved_addrs);
+        }
+    }
+
+    let client = match builder.build() {
         Ok(c) => c,
         Err(_) => return Vec::new(),
     };
@@ -1054,6 +1169,15 @@ async fn fetch_all_sources(sources: &[String]) -> Vec<String> {
         }
     }
     combined
+}
+
+/// Returns hardcoded bootstrap IPs for well-known public proxy feed hosts.
+pub fn feed_bootstrap_ips_for_host(host: &str) -> Option<&'static [&'static str]> {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    FEED_BOOTSTRAP_IPS
+        .iter()
+        .find(|(h, _)| *h == lower)
+        .map(|(_, ips)| *ips)
 }
 
 async fn read_capped_feed_body(mut resp: reqwest::Response, max_bytes: usize) -> String {

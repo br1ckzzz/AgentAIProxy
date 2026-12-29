@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
@@ -277,6 +278,10 @@ async fn autoroute_prioritizes_private_profile_over_public_pool_and_rolls_back_o
         xray_slot: None,
         prefer_dpi_first: false,
         strict_proxy_only: false,
+        dns_servers: Vec::new(),
+        preferred_dns_id: None,
+        dns_candidate_resolver: None,
+        node_stability_scores: HashMap::new(),
     };
 
     let res = AutoRouter::select_and_verify_with_probe(
@@ -342,6 +347,10 @@ async fn autoroute_prioritizes_private_profile_over_public_pool_and_rolls_back_o
         xray_slot: None,
         prefer_dpi_first: false,
         strict_proxy_only: false,
+        dns_servers: Vec::new(),
+        preferred_dns_id: None,
+        dns_candidate_resolver: None,
+        node_stability_scores: HashMap::new(),
     };
 
     let res_pool = AutoRouter::select_and_verify_with_probe(
@@ -431,6 +440,10 @@ async fn autoroute_prioritizes_private_profile_over_public_pool_and_rolls_back_o
         xray_slot: None,
         prefer_dpi_first: false,
         strict_proxy_only: false,
+        dns_servers: Vec::new(),
+        preferred_dns_id: None,
+        dns_candidate_resolver: None,
+        node_stability_scores: HashMap::new(),
     };
 
     let err = AutoRouter::select_and_verify_with_probe(
@@ -515,6 +528,10 @@ async fn autoroute_redacts_secrets_and_never_exposes_credentials_in_result() {
         xray_slot: None,
         prefer_dpi_first: false,
         strict_proxy_only: false,
+        dns_servers: Vec::new(),
+        preferred_dns_id: None,
+        dns_candidate_resolver: None,
+        node_stability_scores: HashMap::new(),
     };
 
     let res = AutoRouter::select_and_verify_with_probe(
@@ -918,6 +935,10 @@ async fn autoroute_starts_xray_lazily_and_clears_xray_slot_on_non_xray_win() {
         xray_slot: Some(xray_slot.clone()),
         prefer_dpi_first: false,
         strict_proxy_only: false,
+        dns_servers: Vec::new(),
+        preferred_dns_id: None,
+        dns_candidate_resolver: None,
+        node_stability_scores: HashMap::new(),
     };
 
     let res = AutoRouter::select_and_verify_with_probe(
@@ -983,6 +1004,10 @@ async fn autoroute_starts_xray_lazily_and_clears_xray_slot_on_non_xray_win() {
         xray_slot: Some(xray_slot.clone()),
         prefer_dpi_first: false,
         strict_proxy_only: false,
+        dns_servers: Vec::new(),
+        preferred_dns_id: None,
+        dns_candidate_resolver: None,
+        node_stability_scores: HashMap::new(),
     };
 
     let res_xray = AutoRouter::select_and_verify_with_probe(
@@ -1080,6 +1105,10 @@ async fn autoroute_smart_dns_tier_uses_configured_dns_lookup() {
         xray_slot: None,
         prefer_dpi_first: false,
         strict_proxy_only: false,
+        dns_servers: Vec::new(),
+        preferred_dns_id: None,
+        dns_candidate_resolver: None,
+        node_stability_scores: HashMap::new(),
     };
 
     // Real `select_and_verify` starts LocalProxyBridge with `req.dns_lookup` and probes `SmartDnsDpi`.
@@ -1283,7 +1312,8 @@ async fn verify_service_endpoints_races_cloudflare_and_ipinfo_concurrently() {
 }
 
 #[tokio::test]
-async fn autoroute_prefer_dpi_first_tests_direct_dpi_before_private_profiles() {
+async fn autoroute_prefer_dpi_first_tests_smart_dns_before_private_profiles_and_never_direct_first()
+{
     let profiles = vec![
         ProxyProfile {
             id: "private-socks".to_string(),
@@ -1297,6 +1327,15 @@ async fn autoroute_prefer_dpi_first_tests_direct_dpi_before_private_profiles() {
             enabled: true,
             last_latency_ms: Some(25),
             last_country: Some("NL".to_string()),
+            subscription_id: None,
+        },
+        ProxyProfile {
+            id: "smart-dns-only".to_string(),
+            name: "Smart DNS".to_string(),
+            kind: ProfileKind::SmartDnsOnly,
+            enabled: true,
+            last_latency_ms: None,
+            last_country: None,
             subscription_id: None,
         },
         ProxyProfile {
@@ -1333,6 +1372,10 @@ async fn autoroute_prefer_dpi_first_tests_direct_dpi_before_private_profiles() {
         xray_slot: None,
         prefer_dpi_first: true,
         strict_proxy_only: false,
+        dns_servers: Vec::new(),
+        preferred_dns_id: None,
+        dns_candidate_resolver: None,
+        node_stability_scores: HashMap::new(),
     };
 
     let res = AutoRouter::select_and_verify_with_probe(
@@ -1344,7 +1387,7 @@ async fn autoroute_prefer_dpi_first_tests_direct_dpi_before_private_profiles() {
                 if phase == ProbePhase::Candidate {
                     order_clone.lock().unwrap().push(tier);
                 }
-                if tier == RouteTier::DirectDpi && dpi == DpiStrategy::TlsRecordSplit {
+                if tier == RouteTier::SmartDnsDpi && dpi == DpiStrategy::TlsRecordSplit {
                     ServiceProbeResult {
                         ok: true,
                         latency_ms: 42,
@@ -1369,9 +1412,9 @@ async fn autoroute_prefer_dpi_first_tests_direct_dpi_before_private_profiles() {
     .await
     .unwrap();
 
-    assert_eq!(res.tier, RouteTier::DirectDpi);
-    assert_eq!(res.selected_profile_id.as_deref(), Some("direct"));
-    assert_eq!(*order.lock().unwrap(), vec![RouteTier::DirectDpi]);
+    assert_eq!(res.tier, RouteTier::SmartDnsDpi);
+    assert_eq!(res.selected_profile_id.as_deref(), Some("smart-dns-only"));
+    assert_eq!(*order.lock().unwrap(), vec![RouteTier::SmartDnsDpi]);
 }
 
 #[tokio::test]
@@ -1586,9 +1629,13 @@ async fn autoroute_prefer_dpi_first_falls_back_through_smart_dns_and_outcome_rol
         xray_slot: None,
         prefer_dpi_first: true,
         strict_proxy_only: false,
+        dns_servers: Vec::new(),
+        preferred_dns_id: None,
+        dns_candidate_resolver: None,
+        node_stability_scores: HashMap::new(),
     };
 
-    // Case 1: DirectDpi & SmartDnsDpi fail Candidate -> falls back to PrivateProfile.
+    // Case 1: SmartDnsDpi fails Candidate -> falls back to PrivateProfile (never DirectDpi first).
     let tiers_seen = Arc::new(Mutex::new(Vec::new()));
     let tiers_clone = Arc::clone(&tiers_seen);
     let res = AutoRouter::select_and_verify_with_probe(
@@ -1627,11 +1674,7 @@ async fn autoroute_prefer_dpi_first_falls_back_through_smart_dns_and_outcome_rol
     assert_eq!(res.tier, RouteTier::PrivateProfile);
     assert_eq!(
         *tiers_seen.lock().unwrap(),
-        vec![
-            RouteTier::DirectDpi,
-            RouteTier::SmartDnsDpi,
-            RouteTier::PrivateProfile
-        ]
+        vec![RouteTier::SmartDnsDpi, RouteTier::PrivateProfile]
     );
 
     // Reset bridge to initial_up + Off, then Case 2: all candidates pass Candidate but fail PostStart -> rolls back bridge cleanly.
@@ -1863,6 +1906,10 @@ async fn autoroute_skips_tcp_precheck_for_amneziawg_and_node_cooldown_and_postst
         routing: routing.clone(),
         dns_lookup: None,
         xray_slot: None,
+        dns_servers: Vec::new(),
+        preferred_dns_id: None,
+        dns_candidate_resolver: None,
+        node_stability_scores: HashMap::new(),
     };
 
     let outcome = AutoRouter::select_and_verify_outcome(req, |_| {})
@@ -1958,6 +2005,10 @@ async fn autoroute_skips_tcp_precheck_for_amneziawg_and_node_cooldown_and_postst
         routing,
         dns_lookup: None,
         xray_slot: None,
+        dns_servers: Vec::new(),
+        preferred_dns_id: None,
+        dns_candidate_resolver: None,
+        node_stability_scores: HashMap::new(),
     };
     let ks_res = AutoRouter::select_and_verify_with_probe_outcome(
         ks_req,
@@ -2202,4 +2253,547 @@ async fn finder_and_probe_reject_region_not_supported_geo_blocks() {
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].uri, ok_uri);
+}
+
+#[tokio::test]
+async fn probe_two_mode_geo_attestation_origin_passthrough_and_clean_dns_tcp() {
+    use agent_ai_proxy_net_engine::probe::{
+        CloudflareTrace, ProbeGeoMode, attest_smart_dns_proxy_ips, evaluate_smart_dns_verdict,
+        is_origin_passthrough_ip, probe_tcp_endpoint_with_dns,
+        verify_service_endpoints_via_proxy_with_mode,
+    };
+
+    // 1. Origin passthrough CIDR detection (Google GFE v4/v6 & Cloudflare Edge v4/v6)
+    assert!(is_origin_passthrough_ip(
+        "cloudcode-pa.googleapis.com",
+        "172.217.115.4".parse().unwrap()
+    ));
+    assert!(is_origin_passthrough_ip(
+        "gemini.google.com",
+        "142.251.153.2".parse().unwrap()
+    ));
+    assert!(is_origin_passthrough_ip(
+        "gemini.google.com",
+        "2a00:1450:4001:800::200e".parse().unwrap()
+    ));
+    assert!(is_origin_passthrough_ip(
+        "chatgpt.com",
+        "104.18.32.47".parse().unwrap()
+    ));
+    assert!(is_origin_passthrough_ip(
+        "api.openai.com",
+        "172.66.0.243".parse().unwrap()
+    ));
+    assert!(is_origin_passthrough_ip(
+        "claude.ai",
+        "2606:4700::6812:202f".parse().unwrap()
+    ));
+    // Foreign SmartDNS reverse-proxy IPs must NOT be classified as passthrough
+    assert!(!is_origin_passthrough_ip(
+        "cloudcode-pa.googleapis.com",
+        "2.26.229.27".parse().unwrap()
+    ));
+    assert!(!is_origin_passthrough_ip(
+        "gemini.google.com",
+        "45.131.64.204".parse().unwrap()
+    ));
+
+    // 2. Expanded GEO_BLOCK_MARKERS
+    assert_eq!(
+        contains_geo_block_marker("https://gemini.google.com/gems/view"),
+        Some("/gems/view")
+    );
+    assert_eq!(
+        contains_geo_block_marker(r#"{"error":"region_not_supported"}"#),
+        Some("region_not_supported")
+    );
+    assert_eq!(
+        contains_geo_block_marker("app_unavailable_in_region"),
+        Some("app_unavailable_in_region")
+    );
+
+    // 3. attest_smart_dns_proxy_ips rejects origin passthrough in RU/unknown, accepts proxy IPs
+    let blocked = vec!["RU".to_string()];
+    let bad_comss = vec![
+        (
+            "cloudcode-pa.googleapis.com".to_string(),
+            vec!["172.217.115.4".parse().unwrap()],
+        ),
+        (
+            "aicode.googleapis.com".to_string(),
+            vec!["172.217.115.4".parse().unwrap()],
+        ),
+    ];
+    assert!(
+        attest_smart_dns_proxy_ips(AiService::Antigravity, &bad_comss, Some("RU"), &blocked)
+            .is_err()
+    );
+    assert!(
+        attest_smart_dns_proxy_ips(AiService::Antigravity, &bad_comss, None, &blocked).is_err()
+    );
+    // Allowed if direct country itself is non-blocked (e.g. DE)
+    assert!(
+        attest_smart_dns_proxy_ips(AiService::Antigravity, &bad_comss, Some("DE"), &blocked)
+            .is_ok()
+    );
+
+    let good_lunemi = vec![
+        (
+            "cloudcode-pa.googleapis.com".to_string(),
+            vec!["2.26.229.27".parse().unwrap()],
+        ),
+        (
+            "aicode.googleapis.com".to_string(),
+            vec!["2.26.229.27".parse().unwrap()],
+        ),
+    ];
+    assert!(
+        attest_smart_dns_proxy_ips(AiService::Antigravity, &good_lunemi, Some("RU"), &blocked)
+            .is_ok()
+    );
+
+    // 4. SmartDns verdict MUST NOT reject because direct ipinfo/cf returned RU
+    let direct_ru = CloudflareTrace {
+        ip: "95.165.1.1".to_string(),
+        country: "RU".to_string(),
+    };
+    let smart_de = CloudflareTrace {
+        ip: "31.76.24.175".to_string(),
+        country: "DE".to_string(),
+    };
+    let ok_ep = vec![EndpointProbeDetail::ok(
+        "cloudcode-pa.googleapis.com",
+        401,
+        45,
+    )];
+    let verdict_ok = evaluate_smart_dns_verdict(
+        AiService::Antigravity,
+        &ok_ep,
+        Some(&good_lunemi),
+        Some(&direct_ru),
+        Some(&smart_de),
+        &blocked,
+    );
+    assert!(
+        verdict_ok.ok,
+        "expected SmartDns ok, got {:?}",
+        verdict_ok.failure
+    );
+    assert_eq!(verdict_ok.exit_country.as_deref(), Some("DE"));
+    assert_eq!(verdict_ok.exit_ip.as_deref(), Some("31.76.24.175"));
+
+    // For Codex, missing smart_trace in RU must fail (mandatory non-blocked trace)
+    let codex_good = vec![(
+        "api.openai.com".to_string(),
+        vec!["2.26.229.27".parse().unwrap()],
+    )];
+    let codex_no_trace = evaluate_smart_dns_verdict(
+        AiService::Codex,
+        &[EndpointProbeDetail::ok("api.openai.com", 401, 40)],
+        Some(&codex_good),
+        Some(&direct_ru),
+        None,
+        &blocked,
+    );
+    assert!(!codex_no_trace.ok);
+
+    // For Antigravity, attested proxy IPs + ok endpoints pass even without chatgpt trace
+    let ag_no_trace = evaluate_smart_dns_verdict(
+        AiService::Antigravity,
+        &ok_ep,
+        Some(&good_lunemi),
+        Some(&direct_ru),
+        None,
+        &blocked,
+    );
+    assert!(ag_no_trace.ok);
+
+    // 5. FullTunnel 3rd fallback (chatgpt.com/cdn-cgi/trace) rescues when cf & ipinfo fail
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let resp = if first.contains("/chatgpt-trace") {
+                    let body = "ip=31.76.24.175\nloc=NL\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if first.contains("/api-ok") {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let bridge = LocalProxyBridge::start(
+        0,
+        None,
+        UpstreamTarget::Direct,
+        Arc::new(RwLock::new(RoutingConfig::default())),
+        DpiStrategy::Off,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let base = format!("http://127.0.0.1:{srv_port}");
+    let specs = vec![ServiceEndpointSpec {
+        host: "api.openai.com".to_string(),
+        url: format!("{base}/api-ok"),
+        method: reqwest::Method::GET,
+        body: None,
+        extra_headers: Vec::new(),
+        allow_2xx: false,
+        allowed_statuses: vec![401],
+        allowed_redirect_host: None,
+        required: true,
+    }];
+    let res3 = verify_service_endpoints_via_proxy_with_mode(
+        bridge.bound_port(),
+        AiService::Codex,
+        &specs,
+        &format!("{base}/cf-fail"),
+        &format!("{base}/ipinfo-fail"),
+        Some(&format!("{base}/chatgpt-trace")),
+        &blocked,
+        Duration::from_secs(2),
+        None,
+        ProbeGeoMode::FullTunnel,
+        None,
+    )
+    .await;
+    assert!(
+        res3.ok,
+        "3rd fallback trace should rescue FullTunnel probe: {:?}",
+        res3.failure
+    );
+    assert_eq!(res3.exit_country.as_deref(), Some("NL"));
+    bridge.shutdown();
+
+    // 6. probe_tcp_endpoint_with_dns resolves hostname via clean lookup before OS DNS
+    struct MockTcpDns;
+    impl AsyncDomainLookup for MockTcpDns {
+        fn resolve<'a>(
+            &'a self,
+            host: &'a str,
+        ) -> Pin<Box<dyn Future<Output = NetResult<Vec<IpAddr>>> + Send + 'a>> {
+            let matched = host == "clean-dns-node.invalid";
+            Box::pin(async move {
+                if matched {
+                    Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+        }
+    }
+    let tcp_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = tcp_srv.local_addr().unwrap().port();
+    let _accept = tokio::spawn(async move {
+        let _ = tcp_srv.accept().await;
+    });
+    let dns = MockTcpDns;
+    assert!(
+        probe_tcp_endpoint_with_dns(
+            "clean-dns-node.invalid",
+            tcp_port,
+            Duration::from_secs(2),
+            Some(&dns),
+        )
+        .await
+        .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn autoroute_stability_sorting_builtin_warp_tier_and_resilient_feed_fetch() {
+    use agent_ai_proxy_core::{DnsProtocol, DnsRoutingScope, DnsServerConfig};
+    use agent_ai_proxy_net_engine::autoroute::AsyncDnsCandidateResolver;
+    use agent_ai_proxy_net_engine::finder::{
+        feed_bootstrap_ips_for_host, fetch_all_sources_with_dns,
+    };
+
+    clear_all_node_cooldowns();
+
+    // 1. Stability score prioritizes stable profile (98%, 120ms) over flaky faster profile (40%, 20ms),
+    //    and Tier 2 BuiltInWarp runs before SmartDnsDpi & PublicPool & DirectDpi.
+    let profiles = vec![
+        ProxyProfile {
+            id: "flaky-fast".to_string(),
+            name: "Flaky Fast".to_string(),
+            kind: ProfileKind::Socks {
+                version: SocksVersion::V5,
+                host: "198.51.100.1".to_string(),
+                port: 1080,
+                secret_ref: None,
+            },
+            enabled: true,
+            last_latency_ms: Some(20),
+            last_country: Some("NL".to_string()),
+            subscription_id: None,
+        },
+        ProxyProfile {
+            id: "stable-slower".to_string(),
+            name: "Stable Slower".to_string(),
+            kind: ProfileKind::Socks {
+                version: SocksVersion::V5,
+                host: "198.51.100.2".to_string(),
+                port: 1080,
+                secret_ref: None,
+            },
+            enabled: true,
+            last_latency_ms: Some(120),
+            last_country: Some("DE".to_string()),
+            subscription_id: None,
+        },
+        ProxyProfile {
+            id: "builtin-warp".to_string(),
+            name: "Cloudflare WARP".to_string(),
+            kind: ProfileKind::BuiltInWarp,
+            enabled: true,
+            last_latency_ms: None,
+            last_country: None,
+            subscription_id: None,
+        },
+        ProxyProfile {
+            id: "smart-dns-only".to_string(),
+            name: "Smart DNS".to_string(),
+            kind: ProfileKind::SmartDnsOnly,
+            enabled: true,
+            last_latency_ms: None,
+            last_country: None,
+            subscription_id: None,
+        },
+        ProxyProfile {
+            id: "direct".to_string(),
+            name: "Direct".to_string(),
+            kind: ProfileKind::Direct,
+            enabled: true,
+            last_latency_ms: None,
+            last_country: None,
+            subscription_id: None,
+        },
+    ];
+
+    let mut scores = HashMap::new();
+    scores.insert("flaky-fast".to_string(), 40);
+    scores.insert("stable-slower".to_string(), 98);
+
+    let seen = Arc::new(Mutex::new(Vec::<(RouteTier, String)>::new()));
+    let seen_clone = seen.clone();
+
+    let req = AutoRouteRequest {
+        service: AiService::Antigravity,
+        current_profile_id: None,
+        profiles: profiles.clone(),
+        dpi_strategy: DpiStrategy::AutoCombo,
+        blocked_countries: vec!["RU".to_string()],
+        public_pool_enabled: false,
+        public_sources: Vec::new(),
+        cache_path: None,
+        cache_max_age_secs: 3600,
+        probe_timeout: Duration::from_secs(2),
+        xray_bin: None,
+        wireproxy_bin: None,
+        allow_unpinned_xray: false,
+        secrets: None,
+        routing: Arc::new(RwLock::new(RoutingConfig::default())),
+        dns_lookup: None,
+        bridge: None,
+        xray_slot: None,
+        prefer_dpi_first: false,
+        strict_proxy_only: false,
+        dns_servers: Vec::new(),
+        preferred_dns_id: None,
+        dns_candidate_resolver: None,
+        node_stability_scores: scores.clone(),
+    };
+
+    let res = AutoRouter::select_and_verify_with_probe(
+        req,
+        |_| {},
+        move |phase, tier, label, _target, _dpi| {
+            let seen_clone = seen_clone.clone();
+            async move {
+                if phase == ProbePhase::Candidate {
+                    seen_clone.lock().unwrap().push((tier, label));
+                }
+                if tier == RouteTier::DirectDpi {
+                    ServiceProbeResult {
+                        ok: true,
+                        latency_ms: 50,
+                        exit_ip: Some("203.0.113.5".to_string()),
+                        exit_country: Some("DE".to_string()),
+                        details: vec![EndpointProbeDetail::ok(
+                            "cloudcode-pa.googleapis.com",
+                            401,
+                            50,
+                        )],
+                        failure: None,
+                    }
+                } else {
+                    ServiceProbeResult {
+                        ok: false,
+                        latency_ms: 0,
+                        exit_ip: None,
+                        exit_country: None,
+                        details: Vec::new(),
+                        failure: Some("fail".to_string()),
+                    }
+                }
+            }
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.tier, RouteTier::DirectDpi);
+    let seq = seen.lock().unwrap().clone();
+    assert_eq!(
+        seq,
+        vec![
+            (RouteTier::PrivateProfile, "Stable Slower".to_string()),
+            (RouteTier::PrivateProfile, "Flaky Fast".to_string()),
+            (RouteTier::BuiltInWarp, "Cloudflare WARP".to_string()),
+            (RouteTier::SmartDnsDpi, "Smart DNS".to_string()),
+            (RouteTier::DirectDpi, "Direct".to_string()),
+        ]
+    );
+
+    // 2. strict_proxy_only allows BuiltInWarp while skipping SmartDnsDpi and DirectDpi
+    let strict_req = AutoRouteRequest {
+        service: AiService::Antigravity,
+        current_profile_id: None,
+        profiles,
+        dpi_strategy: DpiStrategy::AutoCombo,
+        blocked_countries: vec!["RU".to_string()],
+        public_pool_enabled: false,
+        public_sources: Vec::new(),
+        cache_path: None,
+        cache_max_age_secs: 3600,
+        probe_timeout: Duration::from_secs(2),
+        xray_bin: None,
+        wireproxy_bin: None,
+        allow_unpinned_xray: false,
+        secrets: None,
+        routing: Arc::new(RwLock::new(RoutingConfig::default())),
+        dns_lookup: None,
+        bridge: None,
+        xray_slot: None,
+        prefer_dpi_first: false,
+        strict_proxy_only: true,
+        dns_servers: Vec::new(),
+        preferred_dns_id: None,
+        dns_candidate_resolver: None,
+        node_stability_scores: scores,
+    };
+    let warp_win = AutoRouter::select_and_verify_with_probe(
+        strict_req,
+        |_| {},
+        |_phase, tier, _label, _target, _dpi| async move {
+            ServiceProbeResult {
+                ok: tier == RouteTier::BuiltInWarp,
+                latency_ms: 44,
+                exit_ip: Some("104.28.1.2".to_string()),
+                exit_country: Some("NL".to_string()),
+                details: vec![EndpointProbeDetail::ok(
+                    "cloudcode-pa.googleapis.com",
+                    401,
+                    44,
+                )],
+                failure: (tier != RouteTier::BuiltInWarp).then(|| "skip".to_string()),
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(warp_win.tier, RouteTier::BuiltInWarp);
+    assert_eq!(
+        warp_win.selected_profile_id.as_deref(),
+        Some("builtin-warp")
+    );
+
+    // 3. Resilient feed fetcher resolves feed host via AsyncDnsCandidateResolver::resolve_clean
+    assert!(feed_bootstrap_ips_for_host("raw.githubusercontent.com").is_some());
+    assert!(feed_bootstrap_ips_for_host("cdn.jsdelivr.net").is_some());
+
+    let feed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let feed_port = feed_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = feed_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = "socks5://198.51.100.88:1080\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    struct MockFeedDnsResolver;
+    impl AsyncDnsCandidateResolver for MockFeedDnsResolver {
+        fn resolve_with_server<'a>(
+            &'a self,
+            _server: &'a DnsServerConfig,
+            _host: &'a str,
+            _dpi: &'a DpiStrategy,
+        ) -> Pin<Box<dyn Future<Output = NetResult<Vec<IpAddr>>> + Send + 'a>> {
+            Box::pin(async { Ok(vec!["2.26.229.27".parse().unwrap()]) })
+        }
+
+        fn resolve_clean<'a>(
+            &'a self,
+            host: &'a str,
+            _dpi: &'a DpiStrategy,
+        ) -> Pin<Box<dyn Future<Output = NetResult<Vec<IpAddr>>> + Send + 'a>> {
+            let ok = host.eq_ignore_ascii_case("mock-feed.nonexistent.invalid");
+            Box::pin(async move {
+                if ok {
+                    Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+        }
+    }
+
+    let feed_resolver = MockFeedDnsResolver;
+    let fetched = fetch_all_sources_with_dns(
+        &[format!(
+            "http://mock-feed.nonexistent.invalid:{feed_port}/proxies.txt"
+        )],
+        Some(&feed_resolver),
+        &DpiStrategy::AutoCombo,
+    )
+    .await;
+    assert_eq!(fetched, vec!["socks5://198.51.100.88:1080".to_string()]);
+
+    // Verify DnsServerConfig with GlobalAiDomains compiles with Multi-SmartDNS race inputs
+    let _sample_dns = DnsServerConfig {
+        id: "lunemi-doh".to_string(),
+        name: "Lunemi".to_string(),
+        protocol: DnsProtocol::Doh,
+        endpoint: "https://lunemi.ru/dns-query".to_string(),
+        bootstrap_ips: vec!["2.26.229.27".parse().unwrap()],
+        port: None,
+        sni_override: None,
+        use_dpi_desync: true,
+        routing_scope: DnsRoutingScope::GlobalAiDomains,
+        built_in: true,
+    };
 }

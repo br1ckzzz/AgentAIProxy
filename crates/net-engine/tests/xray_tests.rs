@@ -386,3 +386,78 @@ async fn upstream_xray_dials_loopback_socks5h() {
     assert_eq!(&buf, b"pong");
     server.await.unwrap();
 }
+
+#[test]
+fn warp_hop2_xray_json_and_companion_supervisor_stop_atomically() {
+    use agent_ai_proxy_net_engine::warp::WarpAccountRecord;
+    use agent_ai_proxy_net_engine::xray_config::build_warp_hop2_xray_json;
+
+    let acc = WarpAccountRecord {
+        private_key: "TEST_HOP2_PRIVKEY".to_string(),
+        peer_public_key: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=".to_string(),
+        address_v4: "172.16.0.2/32".to_string(),
+        address_v6: "2606:4700:110:8000::2/128".to_string(),
+        reserved: [11, 22, 33],
+        last_good_endpoint: None,
+    };
+
+    let json = build_warp_hop2_xray_json(&acc, "162.159.193.1:2408", 19101, 19102);
+    assert_eq!(json["inbounds"][0]["listen"], "127.0.0.1");
+    assert_eq!(json["inbounds"][0]["port"], 19102);
+    assert_eq!(json["outbounds"][0]["protocol"], "wireguard");
+    assert_eq!(json["outbounds"][0]["settings"]["mtu"], 1220);
+    assert_eq!(
+        json["outbounds"][0]["settings"]["reserved"],
+        serde_json::json!([11, 22, 33])
+    );
+    assert_eq!(
+        json["outbounds"][0]["streamSettings"]["sockopt"]["dialerProxy"],
+        "hop1"
+    );
+    assert_eq!(json["outbounds"][1]["tag"], "hop1");
+    assert_eq!(json["outbounds"][1]["protocol"], "socks");
+    assert_eq!(
+        json["outbounds"][1]["settings"]["servers"][0]["port"],
+        19101
+    );
+
+    // Verify companion lifecycle: Hop 2 wraps Hop 1 and stop() terminates both cleanly.
+    let dir = tempfile::tempdir().unwrap();
+    let mock_bin = compile_mock_xray(dir.path());
+    let uri = "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?security=reality&sni=www.microsoft.com&pbk=TEST_PBK#Hop1";
+    let parsed = parse_share_uri(uri).unwrap();
+    let hop1 = XraySupervisor::start(&mock_bin, &parsed, true, None).unwrap();
+    let hop1_port = hop1.socks_port();
+    assert!(hop1.is_alive());
+
+    let mut hop2 = XraySupervisor::start_raw_json_with_companion(
+        &mock_bin,
+        |local_port| {
+            Ok(build_warp_hop2_xray_json(
+                &acc,
+                "162.159.193.1:2408",
+                hop1_port,
+                local_port,
+            ))
+        },
+        Some(hop1),
+        true,
+        None,
+    )
+    .unwrap();
+    assert!(hop2.has_companion());
+    assert!(hop2.is_alive());
+    assert_ne!(hop2.socks_port(), hop1_port);
+
+    hop2.stop();
+    assert!(!hop2.is_alive());
+    assert!(!hop2.has_companion());
+    // Hop 1 loopback port must no longer accept connections after atomic stop.
+    assert!(
+        std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], hop1_port)),
+            Duration::from_millis(200),
+        )
+        .is_err()
+    );
+}

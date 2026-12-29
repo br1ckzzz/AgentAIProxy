@@ -1,14 +1,19 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
-use agent_ai_proxy_core::{AiService, DomainRule, RoutingConfig};
+use agent_ai_proxy_core::{AiService, DomainRule, DpiStrategy, RoutingConfig};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Certificate, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
+use crate::bridge::{AsyncDnsCandidateResolver, AsyncDomainLookup, CleanDnsLookupAdapter};
+
 const MAX_PROBE_BODY_BYTES: usize = 64 * 1024;
 const CLOUDFLARE_TRACE_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 const IPINFO_JSON_URL: &str = "https://ipinfo.io/json";
+const CHATGPT_TRACE_URL: &str = "https://chatgpt.com/cdn-cgi/trace";
+const CLAUDE_TRACE_URL: &str = "https://claude.ai/cdn-cgi/trace";
 
 const GEO_BLOCK_MARKERS: &[&str] = &[
     "user location is not supported",
@@ -19,9 +24,184 @@ const GEO_BLOCK_MARKERS: &[&str] = &[
     "country_not_supported",
     "region is not supported",
     "region not supported",
+    "region_not_supported",
     "not supported in your region",
     "location_not_supported",
+    "/gems/view",
+    "app_unavailable_in_region",
 ];
+
+/// Geo-attestation mode for route probing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeGeoMode {
+    /// Full tunnel (`Xray`, `AmneziaWg`, `BuiltInWarp`, `Http`, `Socks`, `PublicPool`, `DirectDpi`):
+    /// requires a non-blocked exit country via trace/ipinfo plus clean endpoint responses.
+    #[default]
+    FullTunnel,
+    /// Smart DNS + DPI (`SmartDnsDirect`): `ipinfo.io` / `www.cloudflare.com` go direct and are
+    /// NEVER used to reject; requires non-passthrough proxy IP attestation + live HTTPS endpoints
+    /// + SmartDNS `cdn-cgi/trace` country verification.
+    SmartDns,
+}
+
+const GOOGLE_GFE_V4_CIDRS: &[([u8; 4], u8)] = &[
+    ([142, 250, 0, 0], 15),
+    ([172, 217, 0, 0], 16),
+    ([172, 253, 0, 0], 16),
+    ([216, 58, 192, 0], 19),
+    ([74, 125, 0, 0], 16),
+    ([173, 194, 0, 0], 16),
+    ([108, 177, 0, 0], 17),
+    ([64, 233, 160, 0], 19),
+    ([209, 85, 128, 0], 17),
+    ([216, 239, 32, 0], 19),
+];
+
+const GOOGLE_GFE_V6_CIDRS: &[([u16; 8], u8)] = &[
+    ([0x2a00, 0x1450, 0, 0, 0, 0, 0, 0], 32),
+    ([0x2607, 0xf8b0, 0, 0, 0, 0, 0, 0], 32),
+];
+
+const CLOUDFLARE_EDGE_V4_CIDRS: &[([u8; 4], u8)] = &[
+    ([104, 16, 0, 0], 12),
+    ([172, 64, 0, 0], 13),
+    ([162, 158, 0, 0], 15),
+    ([108, 162, 192, 0], 18),
+    ([198, 41, 128, 0], 17),
+];
+
+const CLOUDFLARE_EDGE_V6_CIDRS: &[([u16; 8], u8)] = &[([0x2606, 0x4700, 0, 0, 0, 0, 0, 0], 32)];
+
+fn ipv4_in_cidr(ip: Ipv4Addr, net: [u8; 4], prefix: u8) -> bool {
+    let mask = if prefix == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - prefix)
+    };
+    (u32::from(ip) & mask) == (u32::from(Ipv4Addr::from(net)) & mask)
+}
+
+fn ipv6_in_cidr(ip: Ipv6Addr, net: [u16; 8], prefix: u8) -> bool {
+    let mask = if prefix == 0 {
+        0u128
+    } else {
+        !0u128 << (128 - prefix)
+    };
+    (u128::from(ip) & mask) == (u128::from(Ipv6Addr::from(net)) & mask)
+}
+
+/// Returns `true` if `ip` belongs to Google GFE or Cloudflare Edge origin ranges, meaning a Smart
+/// DNS resolver passed the origin IP straight through instead of routing via a foreign reverse proxy.
+pub fn is_origin_passthrough_ip(_host: &str, ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            GOOGLE_GFE_V4_CIDRS
+                .iter()
+                .any(|&(net, pfx)| ipv4_in_cidr(v4, net, pfx))
+                || CLOUDFLARE_EDGE_V4_CIDRS
+                    .iter()
+                    .any(|&(net, pfx)| ipv4_in_cidr(v4, net, pfx))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_origin_passthrough_ip(_host, IpAddr::V4(v4));
+            }
+            GOOGLE_GFE_V6_CIDRS
+                .iter()
+                .any(|&(net, pfx)| ipv6_in_cidr(v6, net, pfx))
+                || CLOUDFLARE_EDGE_V6_CIDRS
+                    .iter()
+                    .any(|&(net, pfx)| ipv6_in_cidr(v6, net, pfx))
+        }
+    }
+}
+
+/// Returns the geo-sensitive AI hosts that must be proxied (not origin-passthrough) for Smart DNS.
+pub fn smart_dns_attestation_hosts(service: AiService) -> &'static [&'static str] {
+    match service {
+        AiService::Antigravity => &["cloudcode-pa.googleapis.com", "aicode.googleapis.com"],
+        AiService::Gemini => &["gemini.google.com", "generativelanguage.googleapis.com"],
+        AiService::Codex => &["api.openai.com", "chatgpt.com"],
+        AiService::Claude => &["api.anthropic.com", "claude.ai"],
+        AiService::Cursor => &["api2.cursor.sh"],
+    }
+}
+
+fn is_country_blocked(country: Option<&str>, blocked_countries: &[String]) -> bool {
+    let Some(c) = country.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    blocked_countries
+        .iter()
+        .any(|b| b.trim().eq_ignore_ascii_case(c))
+}
+
+/// Verifies that a Smart DNS candidate returns foreign reverse-proxy IPs (not Google GFE /
+/// Cloudflare Edge origin passthrough IPs) for `service` when `direct_country` is blocked or unknown.
+pub fn attest_smart_dns_proxy_ips(
+    service: AiService,
+    resolved: &[(String, Vec<IpAddr>)],
+    direct_country: Option<&str>,
+    blocked_countries: &[String],
+) -> std::result::Result<(), String> {
+    if blocked_countries.is_empty() {
+        return Ok(());
+    }
+    let normalized_direct = direct_country.map(str::trim).filter(|s| !s.is_empty());
+    if normalized_direct.is_some() && !is_country_blocked(normalized_direct, blocked_countries) {
+        return Ok(());
+    }
+
+    let check_host = |required_host: &str| -> std::result::Result<(), String> {
+        let entry = resolved.iter().find(|(h, _)| {
+            h.trim()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(required_host)
+        });
+        let Some((_, ips)) = entry else {
+            return Err(format!(
+                "Geo-blocked: Smart DNS did not resolve required host `{required_host}`"
+            ));
+        };
+        if ips.is_empty() {
+            return Err(format!(
+                "Geo-blocked: Smart DNS returned no IPs for `{required_host}`"
+            ));
+        }
+        if let Some(&passthrough) = ips
+            .iter()
+            .find(|&&ip| is_origin_passthrough_ip(required_host, ip))
+        {
+            return Err(format!(
+                "Geo-blocked: Smart DNS returned direct origin IP {passthrough} for `{required_host}`"
+            ));
+        }
+        Ok(())
+    };
+
+    let hosts = smart_dns_attestation_hosts(service);
+    match service {
+        AiService::Antigravity | AiService::Gemini | AiService::Cursor => {
+            for &host in hosts {
+                check_host(host)?;
+            }
+            Ok(())
+        }
+        AiService::Codex | AiService::Claude => {
+            let mut errors = Vec::new();
+            for &host in hosts {
+                match check_host(host) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => errors.push(e),
+                }
+            }
+            Err(errors.into_iter().next().unwrap_or_else(|| {
+                "Geo-blocked: Smart DNS proxy IP attestation failed".to_string()
+            }))
+        }
+    }
+}
 
 const POLICY_OR_SAFETY_MARKERS: &[&str] = &["prohibited_content", "safety", "recitation"];
 const SUBSCRIPTION_OR_QUOTA_MARKERS: &[&str] = &[
@@ -552,22 +732,52 @@ pub fn endpoint_specs_for_service(service: AiService) -> Vec<ServiceEndpointSpec
     }
 }
 
-/// Probes all endpoints for `service` plus exit-IP country through `http://127.0.0.1:<bridge_port>`.
+/// Probes all endpoints for `service` plus exit-IP country through `http://127.0.0.1:<bridge_port>`
+/// in `ProbeGeoMode::FullTunnel` mode.
 pub async fn verify_service_via_proxy(
     bridge_port: u16,
     service: AiService,
     blocked_countries: &[String],
     timeout: Duration,
 ) -> ServiceProbeResult {
-    let specs = endpoint_specs_for_service(service);
-    let mut verdict = verify_service_endpoints_via_proxy(
+    verify_service_via_proxy_with_mode(
         bridge_port,
+        service,
+        blocked_countries,
+        timeout,
+        ProbeGeoMode::FullTunnel,
+        None,
+    )
+    .await
+}
+
+/// Probes all endpoints for `service` through `http://127.0.0.1:<bridge_port>` using the specified
+/// `geo_mode` (`FullTunnel` or `SmartDns`).
+pub async fn verify_service_via_proxy_with_mode(
+    bridge_port: u16,
+    service: AiService,
+    blocked_countries: &[String],
+    timeout: Duration,
+    geo_mode: ProbeGeoMode,
+    smart_dns_resolved: Option<&[(String, Vec<IpAddr>)]>,
+) -> ServiceProbeResult {
+    let specs = endpoint_specs_for_service(service);
+    let smart_trace_url = match service {
+        AiService::Claude => CLAUDE_TRACE_URL,
+        _ => CHATGPT_TRACE_URL,
+    };
+    let mut verdict = verify_service_endpoints_via_proxy_with_mode(
+        bridge_port,
+        service,
         &specs,
         CLOUDFLARE_TRACE_URL,
         IPINFO_JSON_URL,
+        Some(smart_trace_url),
         blocked_countries,
         timeout,
         None,
+        geo_mode,
+        smart_dns_resolved,
     )
     .await;
     if service == AiService::Codex {
@@ -634,6 +844,37 @@ pub async fn verify_service_endpoints_via_proxy(
     timeout: Duration,
     extra_root_cert: Option<Certificate>,
 ) -> ServiceProbeResult {
+    verify_service_endpoints_via_proxy_with_mode(
+        bridge_port,
+        AiService::Antigravity,
+        specs,
+        cloudflare_trace_url,
+        ipinfo_url,
+        None,
+        blocked_countries,
+        timeout,
+        extra_root_cert,
+        ProbeGeoMode::FullTunnel,
+        None,
+    )
+    .await
+}
+
+/// Configurable two-mode (`FullTunnel` vs `SmartDns`) variant of `verify_service_endpoints_via_proxy`.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_service_endpoints_via_proxy_with_mode(
+    bridge_port: u16,
+    service: AiService,
+    specs: &[ServiceEndpointSpec],
+    cloudflare_trace_url: &str,
+    ipinfo_url: &str,
+    smart_trace_url: Option<&str>,
+    blocked_countries: &[String],
+    timeout: Duration,
+    extra_root_cert: Option<Certificate>,
+    geo_mode: ProbeGeoMode,
+    smart_dns_resolved: Option<&[(String, Vec<IpAddr>)]>,
+) -> ServiceProbeResult {
     if bridge_port == 0 {
         return ServiceProbeResult {
             ok: false,
@@ -661,6 +902,7 @@ pub async fn verify_service_endpoints_via_proxy(
 
     let cf_url = cloudflare_trace_url.to_string();
     let ip_url = ipinfo_url.to_string();
+    let third_trace_url = smart_trace_url.map(str::to_string);
     let specs_owned = specs.to_vec();
 
     let run = async {
@@ -675,7 +917,38 @@ pub async fn verify_service_endpoints_via_proxy(
             });
         }
 
-        let geo_fut = tokio::time::timeout(timeout, fetch_exit_country(&client, &cf_url, &ip_url));
+        let geo_fut = async {
+            match geo_mode {
+                ProbeGeoMode::FullTunnel => {
+                    let trace = tokio::time::timeout(
+                        timeout,
+                        fetch_exit_country(&client, &cf_url, &ip_url, third_trace_url.as_deref()),
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                    (trace, None)
+                }
+                ProbeGeoMode::SmartDns => {
+                    let direct_fut = tokio::time::timeout(
+                        timeout,
+                        fetch_exit_country(&client, &cf_url, &ip_url, None),
+                    );
+                    let smart_fut = async {
+                        if let Some(url) = third_trace_url.as_deref() {
+                            tokio::time::timeout(timeout, fetch_cf_country(&client, url))
+                                .await
+                                .ok()
+                                .flatten()
+                        } else {
+                            None
+                        }
+                    };
+                    let (direct_res, smart_trace) = tokio::join!(direct_fut, smart_fut);
+                    (direct_res.ok().flatten(), smart_trace)
+                }
+            }
+        };
 
         let endpoints_fut = async move {
             let mut indexed = Vec::new();
@@ -696,20 +969,30 @@ pub async fn verify_service_endpoints_via_proxy(
                 .collect::<Vec<EndpointProbeDetail>>()
         };
 
-        let (details, geo_res) = tokio::join!(endpoints_fut, geo_fut);
-        (details, geo_res.ok().flatten())
+        let (details, (primary_trace, smart_trace)) = tokio::join!(endpoints_fut, geo_fut);
+        (details, primary_trace, smart_trace)
     };
 
     let outer_timeout = timeout.saturating_add(Duration::from_millis(400));
     match tokio::time::timeout(outer_timeout, run).await {
-        Ok((details, geo_trace)) => {
-            let exit_ip = geo_trace.as_ref().map(|g| g.ip.clone());
-            let exit_country = geo_trace.as_ref().map(|g| g.country.clone());
-            let mut verdict =
-                evaluate_probe_verdict(&details, exit_country.as_deref(), blocked_countries);
-            verdict.exit_ip = exit_ip;
-            verdict
-        }
+        Ok((details, primary_trace, smart_trace)) => match geo_mode {
+            ProbeGeoMode::FullTunnel => {
+                let exit_ip = primary_trace.as_ref().map(|g| g.ip.clone());
+                let exit_country = primary_trace.as_ref().map(|g| g.country.clone());
+                let mut verdict =
+                    evaluate_probe_verdict(&details, exit_country.as_deref(), blocked_countries);
+                verdict.exit_ip = exit_ip;
+                verdict
+            }
+            ProbeGeoMode::SmartDns => evaluate_smart_dns_verdict(
+                service,
+                &details,
+                smart_dns_resolved,
+                primary_trace.as_ref(),
+                smart_trace.as_ref(),
+                blocked_countries,
+            ),
+        },
         Err(_) => ServiceProbeResult {
             ok: false,
             latency_ms: u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
@@ -718,6 +1001,136 @@ pub async fn verify_service_endpoints_via_proxy(
             details: Vec::new(),
             failure: Some("Service verification timed out".to_string()),
         },
+    }
+}
+
+/// Evaluates `ProbeGeoMode::SmartDns` results without falsely rejecting because direct
+/// `ipinfo.io`/`www.cloudflare.com` returned a blocked country (`RU`).
+pub fn evaluate_smart_dns_verdict(
+    service: AiService,
+    details: &[EndpointProbeDetail],
+    smart_dns_resolved: Option<&[(String, Vec<IpAddr>)]>,
+    direct_trace: Option<&CloudflareTrace>,
+    smart_trace: Option<&CloudflareTrace>,
+    blocked_countries: &[String],
+) -> ServiceProbeResult {
+    let avg_latency = if details.is_empty() {
+        0
+    } else {
+        let sum: u64 = details.iter().map(|d| u64::from(d.latency_ms)).sum();
+        u32::try_from(sum / details.len() as u64).unwrap_or(u32::MAX)
+    };
+
+    let direct_country = direct_trace.map(|t| t.country.as_str());
+    let direct_is_blocked_or_unknown = !blocked_countries.is_empty()
+        && (direct_country.is_none() || is_country_blocked(direct_country, blocked_countries));
+
+    let smart_country = smart_trace
+        .map(|t| t.country.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let smart_ip = smart_trace.map(|t| t.ip.clone());
+
+    // Layer 1: Smart DNS reverse-proxy IP attestation (reject origin passthrough IPs).
+    if let Some(resolved) = smart_dns_resolved
+        && let Err(reason) =
+            attest_smart_dns_proxy_ips(service, resolved, direct_country, blocked_countries)
+    {
+        let mut all_details = details.to_vec();
+        all_details.push(
+            EndpointProbeDetail::failed("smart-dns-attest", None, 0, reason.clone())
+                .with_failure_kind(ProbeFailureKind::GeoBlocked),
+        );
+        return ServiceProbeResult {
+            ok: false,
+            latency_ms: avg_latency,
+            exit_ip: smart_ip,
+            exit_country: smart_country,
+            details: all_details,
+            failure: Some(reason),
+        };
+    }
+
+    if details.is_empty() {
+        return ServiceProbeResult {
+            ok: false,
+            latency_ms: 0,
+            exit_ip: smart_ip,
+            exit_country: smart_country,
+            details: Vec::new(),
+            failure: Some("No service endpoints probed".to_string()),
+        };
+    }
+
+    // Layer 2a: Required HTTPS endpoints must succeed without geo-block markers.
+    if let Some(failed) = details.iter().find(|d| !d.ok && d.required) {
+        return ServiceProbeResult {
+            ok: false,
+            latency_ms: avg_latency,
+            exit_ip: smart_ip,
+            exit_country: smart_country,
+            details: details.to_vec(),
+            failure: Some(format!("{}: {}", failed.host, failed.detail)),
+        };
+    }
+
+    // Layer 2b: Check Smart DNS cdn-cgi/trace exit country (chatgpt.com / claude.ai).
+    if let Some(country) = &smart_country {
+        if is_country_blocked(Some(country.as_str()), blocked_countries) {
+            return ServiceProbeResult {
+                ok: false,
+                latency_ms: avg_latency,
+                exit_ip: smart_ip,
+                exit_country: Some(country.clone()),
+                details: details.to_vec(),
+                failure: Some(format!("Blocked exit country: {country}")),
+            };
+        }
+        return ServiceProbeResult {
+            ok: true,
+            latency_ms: avg_latency,
+            exit_ip: smart_ip,
+            exit_country: Some(country.clone()),
+            details: details.to_vec(),
+            failure: None,
+        };
+    }
+
+    // smart_trace did not return a country.
+    if direct_is_blocked_or_unknown {
+        let trace_mandatory =
+            matches!(service, AiService::Codex | AiService::Claude) || smart_dns_resolved.is_none();
+        if trace_mandatory {
+            return ServiceProbeResult {
+                ok: false,
+                latency_ms: avg_latency,
+                exit_ip: None,
+                exit_country: None,
+                details: details.to_vec(),
+                failure: Some(
+                    "Geo-blocked: Smart DNS exit-country verification failed (no country returned)"
+                        .to_string(),
+                ),
+            };
+        }
+    }
+
+    // If direct country is allowed (user outside blocked region), preserve direct trace metadata.
+    let (exit_ip, exit_country) = if !direct_is_blocked_or_unknown {
+        (
+            direct_trace.map(|t| t.ip.clone()),
+            direct_trace.map(|t| t.country.clone()),
+        )
+    } else {
+        (None, None)
+    };
+
+    ServiceProbeResult {
+        ok: true,
+        latency_ms: avg_latency,
+        exit_ip,
+        exit_country,
+        details: details.to_vec(),
+        failure: None,
     }
 }
 
@@ -828,24 +1241,37 @@ async fn fetch_exit_country(
     client: &reqwest::Client,
     cf_url: &str,
     ipinfo_url: &str,
+    fallback_trace_url: Option<&str>,
 ) -> Option<CloudflareTrace> {
     let mut cf_fut = std::pin::pin!(fetch_cf_country(client, cf_url));
     let mut ip_fut = std::pin::pin!(fetch_ipinfo_country(client, ipinfo_url));
 
-    tokio::select! {
+    let primary = tokio::select! {
         res = &mut cf_fut => {
             if let Some(trace) = res {
-                return Some(trace);
+                Some(trace)
+            } else {
+                ip_fut.await
             }
-            ip_fut.await
         }
         res = &mut ip_fut => {
             if let Some(trace) = res {
-                return Some(trace);
+                Some(trace)
+            } else {
+                cf_fut.await
             }
-            cf_fut.await
         }
+    };
+
+    if primary.is_some() {
+        return primary;
     }
+
+    if let Some(third_url) = fallback_trace_url {
+        return fetch_cf_country(client, third_url).await;
+    }
+
+    None
 }
 
 /// Checks direct TCP reachability to `host:port` within `timeout`, returning elapsed milliseconds.
@@ -853,6 +1279,36 @@ pub async fn probe_tcp_endpoint(
     host: &str,
     port: u16,
     timeout: Duration,
+) -> std::result::Result<u32, String> {
+    probe_tcp_endpoint_with_dns(host, port, timeout, None).await
+}
+
+/// Checks direct TCP reachability to `host:port` within `timeout`, resolving hostnames via clean
+/// DoH+DPI (`AsyncDnsCandidateResolver::resolve_clean`) first before OS `lookup_host`.
+pub async fn probe_tcp_endpoint_with_clean_dns(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    resolver: Option<std::sync::Arc<dyn AsyncDnsCandidateResolver>>,
+    dpi: &DpiStrategy,
+) -> std::result::Result<u32, String> {
+    let adapter = resolver.map(|r| CleanDnsLookupAdapter::new(r, dpi.clone()));
+    probe_tcp_endpoint_with_dns(
+        host,
+        port,
+        timeout,
+        adapter.as_ref().map(|a| a as &dyn AsyncDomainLookup),
+    )
+    .await
+}
+
+/// Checks direct TCP reachability to `host:port` within `timeout`, resolving hostnames via
+/// `dns_lookup` (e.g. clean DoH+DPI) first before falling back to OS `lookup_host`.
+pub async fn probe_tcp_endpoint_with_dns(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    dns_lookup: Option<&dyn AsyncDomainLookup>,
 ) -> std::result::Result<u32, String> {
     let trimmed = host.trim();
     if trimmed.is_empty() || port == 0 {
@@ -881,11 +1337,21 @@ pub async fn probe_tcp_endpoint(
     }
 
     let res = tokio::time::timeout(timeout, async {
-        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((normalized, port))
-            .await
-            .map_err(|e| format!("ошибка DNS для `{trimmed}`: {e}"))?
-            .take(8)
-            .collect();
+        let mut addrs: Vec<std::net::SocketAddr> = Vec::new();
+        if let Some(lookup) = dns_lookup
+            && let Ok(ips) = lookup.resolve(normalized).await
+        {
+            for ip in ips.into_iter().take(8) {
+                addrs.push(std::net::SocketAddr::new(ip, port));
+            }
+        }
+        if addrs.is_empty() {
+            addrs = tokio::net::lookup_host((normalized, port))
+                .await
+                .map_err(|e| format!("ошибка DNS для `{trimmed}`: {e}"))?
+                .take(8)
+                .collect();
+        }
         if addrs.is_empty() {
             return Err(format!("нет IP-адресов для `{trimmed}`"));
         }
