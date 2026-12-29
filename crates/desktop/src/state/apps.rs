@@ -320,6 +320,12 @@ impl AppCoordinator {
             ));
         }
         let app = self.resolve_app_entry(app_id).await?;
+        if !app.configured {
+            return Err(DesktopError::InvalidInput(format!(
+                "Клиент «{}» не настроен. Сначала нажмите «Настроить запуск».",
+                app.display_name
+            )));
+        }
         let port = self.bridge.bound_port();
         let app_name = app.display_name.clone();
         let pid = tokio::task::spawn_blocking(move || launch_via_proxy(&app, port))

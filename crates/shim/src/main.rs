@@ -330,18 +330,7 @@ fn apply_staged_update(staging_dir: &Path, install_dir: &Path) -> Result<(), Str
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let is_exec = matches!(
-                file_name,
-                "AgentAIProxy"
-                    | "AgentAIProxy-Recovery"
-                    | "agent-ai-proxy"
-                    | "agent-ai-shim"
-                    | "agent-ai-elevated-helper"
-                    | "agent-ai-recovery"
-                    | "xray"
-                    | "wireproxy"
-            ) || file_name.ends_with(".sh");
-            let mode = if is_exec {
+            let mode = if is_unix_executable_name(file_name) {
                 0o755
             } else {
                 std::fs::metadata(&src)
@@ -365,6 +354,22 @@ fn apply_staged_update(staging_dir: &Path, install_dir: &Path) -> Result<(), Str
     }
 
     Ok(())
+}
+
+#[cfg(any(unix, test))]
+fn is_unix_executable_name(file_name: &str) -> bool {
+    matches!(
+        file_name,
+        "AgentAIProxy"
+            | "AgentAIProxy-Recovery"
+            | "agent-ai-proxy"
+            | "agent-ai-shim"
+            | "agent-ai-elevated-helper"
+            | "agent-ai-recovery"
+            | "xray"
+            | "wireproxy"
+            | "usque"
+    ) || file_name.ends_with(".sh")
 }
 
 fn rollback_swapped(swapped: &[(PathBuf, Option<PathBuf>)]) {
@@ -573,5 +578,26 @@ mod tests {
         cleanup_staging_dir(&nested_child);
         assert!(!nested_parent.exists());
         assert!(keep_file.is_file());
+    }
+
+    #[test]
+    fn unix_executable_list_includes_usque_and_all_binaries() {
+        for name in [
+            "AgentAIProxy",
+            "AgentAIProxy-Recovery",
+            "agent-ai-shim",
+            "agent-ai-elevated-helper",
+            "xray",
+            "wireproxy",
+            "usque",
+            "restore-internet.sh",
+        ] {
+            assert!(
+                is_unix_executable_name(name),
+                "expected `{name}` to receive 0o755 during Unix --apply-update"
+            );
+        }
+        assert!(!is_unix_executable_name("README-LINUX.txt"));
+        assert!(!is_unix_executable_name("config.v1.json"));
     }
 }

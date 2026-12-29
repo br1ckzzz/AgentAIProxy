@@ -54,21 +54,28 @@ fn parse_args(args: &[String]) -> std::result::Result<RecoveryCliArgs, String> {
     Ok(parsed)
 }
 
+fn owned_process_targets_for_os(is_windows: bool) -> &'static [&'static str] {
+    if is_windows {
+        &[
+            "AgentAIProxy.exe",
+            "agent-ai-elevated-helper.exe",
+            "xray.exe",
+            "wireproxy.exe",
+            "usque.exe",
+        ]
+    } else {
+        &[
+            "AgentAIProxy",
+            "agent-ai-elevated-helper",
+            "xray",
+            "wireproxy",
+            "usque",
+        ]
+    }
+}
+
 fn stop_owned_processes(dry_run: bool, actions: &mut Vec<String>) {
-    #[cfg(windows)]
-    let targets = [
-        "AgentAIProxy.exe",
-        "agent-ai-elevated-helper.exe",
-        "xray.exe",
-        "wireproxy.exe",
-    ];
-    #[cfg(not(windows))]
-    let targets = [
-        "AgentAIProxy",
-        "agent-ai-elevated-helper",
-        "xray",
-        "wireproxy",
-    ];
+    let targets = owned_process_targets_for_os(cfg!(windows));
 
     if dry_run {
         actions.push(format!(
@@ -79,7 +86,7 @@ fn stop_owned_processes(dry_run: bool, actions: &mut Vec<String>) {
     }
 
     let mut stopped = Vec::new();
-    for name in targets {
+    for &name in targets {
         #[cfg(windows)]
         let ok = {
             let mut cmd = Command::new("taskkill.exe");
@@ -91,13 +98,21 @@ fn stop_owned_processes(dry_run: bool, actions: &mut Vec<String>) {
             cmd.status().is_ok_and(|s| s.success())
         };
         #[cfg(not(windows))]
-        let ok = Command::new("pkill")
-            .args(["-x", name])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+        let ok = {
+            // Linux `/proc/<pid>/comm` truncates process names to 15 bytes (`TASK_COMM_LEN - 1`),
+            // so `pkill -x` cannot match `agent-ai-elevated-helper` (24 bytes); use anchored `-f`.
+            let mut cmd = Command::new("pkill");
+            if name.len() <= 15 {
+                cmd.args(["-x", name]);
+            } else {
+                cmd.args(["-f", &format!("(^|/){name}($| )")]);
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
 
         if ok {
             stopped.push(name);
@@ -374,10 +389,23 @@ fn collect_install_dirs(paths: Option<&AppPaths>) -> Vec<PathBuf> {
 }
 
 fn normalize_path_for_dedup(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
+    #[cfg(windows)]
+    {
+        path.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() && raw.starts_with('/') {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
 }
 
 fn is_part_artifact_name(name: &str) -> bool {
@@ -673,5 +701,93 @@ mod tests {
         assert!(data_active.is_file(), "active sidecar must be preserved");
         assert!(active_exe.is_file(), "active app exe must be preserved");
         assert!(bin_active.is_file(), "active install bin must be preserved");
+    }
+
+    #[test]
+    fn owned_process_targets_include_usque_on_windows_and_linux() {
+        let win_targets = owned_process_targets_for_os(true);
+        assert!(win_targets.contains(&"usque.exe"));
+        assert!(win_targets.contains(&"xray.exe"));
+        assert!(win_targets.contains(&"wireproxy.exe"));
+        assert!(win_targets.contains(&"AgentAIProxy.exe"));
+        assert!(win_targets.contains(&"agent-ai-elevated-helper.exe"));
+
+        let linux_targets = owned_process_targets_for_os(false);
+        assert!(linux_targets.contains(&"usque"));
+        assert!(linux_targets.contains(&"xray"));
+        assert!(linux_targets.contains(&"wireproxy"));
+        assert!(linux_targets.contains(&"AgentAIProxy"));
+        assert!(linux_targets.contains(&"agent-ai-elevated-helper"));
+    }
+
+    #[test]
+    fn linux_xdg_full_uninstall_cleanup_removes_orphans_and_preserves_usque_and_config() {
+        let tmp = TestTempDir::new("linux-xdg-cleanup");
+        // Simulate Linux XDG layout: ~/.local/share/AgentAIProxy, ~/.config/AgentAIProxy, /opt/AgentAIProxy
+        let xdg_data = tmp.path().join(".local").join("share").join("AgentAIProxy");
+        let xdg_config = tmp.path().join(".config").join("AgentAIProxy");
+        let opt_install = tmp.path().join("opt").join("AgentAIProxy");
+
+        std::fs::create_dir_all(xdg_data.join("updates").join("staging-700")).unwrap();
+        std::fs::write(
+            xdg_data
+                .join("updates")
+                .join("AgentAIProxy-v0.7.0-linux-arm64.tar.gz"),
+            b"tgz",
+        )
+        .unwrap();
+        std::fs::create_dir_all(xdg_data.join("icon-cache")).unwrap();
+        std::fs::write(xdg_data.join("icon-cache").join("flatpak.png"), b"png").unwrap();
+        std::fs::create_dir_all(xdg_data.join("bin")).unwrap();
+        let usque_part = xdg_data.join("bin").join(".usque.bin.part.42.0");
+        let usque_active = xdg_data.join("bin").join("usque");
+        std::fs::write(&usque_part, b"part").unwrap();
+        std::fs::write(&usque_active, b"usque-elf").unwrap();
+
+        std::fs::create_dir_all(&xdg_config).unwrap();
+        let user_cfg = xdg_config.join("config.v1.json");
+        std::fs::write(&user_cfg, b"{}").unwrap();
+
+        std::fs::create_dir_all(opt_install.join("bin")).unwrap();
+        let app_active = opt_install.join("AgentAIProxy");
+        let app_prev = opt_install.join(".AgentAIProxy.prev.42.0");
+        let usque_inst_active = opt_install.join("bin").join("usque");
+        let usque_inst_new = opt_install.join("bin").join(".usque.new.42.1");
+        let xray_inst_part = opt_install.join("bin").join(".xray.part.42.2");
+        for f in [
+            &app_active,
+            &app_prev,
+            &usque_inst_active,
+            &usque_inst_new,
+            &xray_inst_part,
+        ] {
+            std::fs::write(f, b"elf").unwrap();
+        }
+
+        let mut actions = Vec::new();
+        let mut errors = Vec::new();
+        cleanup_full_uninstall_artifacts(
+            Some(&xdg_data),
+            std::slice::from_ref(&opt_install),
+            false,
+            &mut actions,
+            &mut errors,
+        );
+
+        assert!(errors.is_empty(), "unexpected cleanup errors: {errors:?}");
+        assert!(!xdg_data.join("updates").exists());
+        assert!(!xdg_data.join("icon-cache").exists());
+        assert!(!usque_part.exists());
+        assert!(!app_prev.exists());
+        assert!(!usque_inst_new.exists());
+        assert!(!xray_inst_part.exists());
+
+        assert!(usque_active.is_file(), "active Linux usque must remain");
+        assert!(app_active.is_file(), "active Linux GUI binary must remain");
+        assert!(
+            usque_inst_active.is_file(),
+            "active bundled Linux usque must remain"
+        );
+        assert!(user_cfg.is_file(), "XDG config.v1.json must be preserved");
     }
 }

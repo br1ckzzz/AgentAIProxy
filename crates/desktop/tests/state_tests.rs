@@ -2248,3 +2248,52 @@ async fn deep_strategy_sweep_is_non_mutating_and_apply_deep_sweep_result_applies
     .await
     .expect("test timed out");
 }
+
+#[tokio::test]
+async fn launch_app_rejects_unconfigured_client() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = AppCoordinator::new_for_test(tmp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        let verified_res = coord
+            .activate_and_verify_profile(
+                "direct",
+                agent_ai_proxy_core::AiService::Antigravity,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(verified_res.probe.ok);
+        assert!(verified_res.route.route_ready);
+
+        let dummy_exe = tmp.path().join("my-unconfigured-client.exe");
+        std::fs::write(&dummy_exe, b"stub").unwrap();
+        let added = coord
+            .add_custom_app(CustomAppInput {
+                id: Some("custom-unconfigured-test".to_string()),
+                display_name: "My Unconfigured Client".to_string(),
+                family: None,
+                exe_path: dummy_exe.to_string_lossy().into_owned(),
+                config_path: None,
+                is_cli: false,
+            })
+            .unwrap();
+        assert!(!added.configured);
+
+        let err = coord
+            .launch_app(&added.id)
+            .await
+            .expect_err("launch_app must reject an unconfigured client");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("My Unconfigured Client") && msg.contains("Настроить запуск"),
+            "unexpected error for unconfigured launch: {msg}"
+        );
+
+        coord.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}

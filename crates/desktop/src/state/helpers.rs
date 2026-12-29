@@ -434,21 +434,51 @@ pub fn derive_release_asset_name(
     {
         return seg.to_string();
     }
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
     if let Some(ver) = latest_version.map(str::trim).filter(|s| !s.is_empty()) {
         let stripped = ver
             .strip_prefix('v')
             .or_else(|| ver.strip_prefix('V'))
             .unwrap_or(ver);
         if cfg!(windows) {
-            return format!("AgentAIProxy-v{stripped}-windows-x64.zip");
+            return format!("AgentAIProxy-v{stripped}-windows-{arch}.zip");
         }
-        return format!("AgentAIProxy-v{stripped}-linux-x64.tar.gz");
+        return format!("AgentAIProxy-v{stripped}-linux-{arch}.tar.gz");
     }
     if cfg!(windows) {
-        "AgentAIProxy-windows-x64.zip".to_string()
+        format!("AgentAIProxy-windows-{arch}.zip")
     } else {
-        "AgentAIProxy-linux-x64.tar.gz".to_string()
+        format!("AgentAIProxy-linux-{arch}.tar.gz")
     }
+}
+
+fn wintun_zip_entry_matches(norm: &str, is_arm64: bool) -> bool {
+    let arch_suffix = if is_arm64 {
+        "arm64/wintun.dll"
+    } else {
+        "amd64/wintun.dll"
+    };
+    norm.ends_with(arch_suffix) || norm == "wintun.dll"
+}
+
+#[cfg(any(unix, test))]
+fn is_known_unix_executable(file_name: &str) -> bool {
+    matches!(
+        file_name,
+        "agent-ai-proxy"
+            | "AgentAIProxy"
+            | "AgentAIProxy-Recovery"
+            | "agent-ai-shim"
+            | "agent-ai-elevated-helper"
+            | "agent-ai-recovery"
+            | "xray"
+            | "wireproxy"
+            | "usque"
+    ) || file_name.ends_with(".sh")
 }
 
 pub(super) fn extract_sidecar_binary_from_zip(
@@ -543,7 +573,7 @@ pub(super) fn extract_sidecar_binary_from_zip(
             .replace('\\', "/")
             .to_ascii_lowercase();
         let matched = match kind {
-            SidecarKind::Wintun => norm.ends_with("amd64/wintun.dll") || norm == "wintun.dll",
+            SidecarKind::Wintun => wintun_zip_entry_matches(&norm, cfg!(target_arch = "aarch64")),
             SidecarKind::Xray | SidecarKind::Wireproxy | SidecarKind::Usque => rel_path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -664,7 +694,10 @@ pub(super) fn extract_zip_safely(archive_path: &Path, dest_dir: &Path) -> Result
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if let Some(mode) = entry.unix_mode() {
+            let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if is_known_unix_executable(file_name) {
+                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+            } else if let Some(mode) = entry.unix_mode() {
                 let perms = mode & 0o777;
                 if perms != 0 {
                     let _ =
@@ -760,19 +793,7 @@ fn extract_tar_gz_safely(tar_gz_path: &Path, dest_dir: &Path) -> Result<()> {
         {
             use std::os::unix::fs::PermissionsExt;
             let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let is_known_bin = matches!(
-                file_name,
-                "agent-ai-proxy"
-                    | "AgentAIProxy"
-                    | "AgentAIProxy-Recovery"
-                    | "agent-ai-shim"
-                    | "agent-ai-elevated-helper"
-                    | "agent-ai-recovery"
-                    | "xray"
-                    | "wireproxy"
-                    | "usque"
-            ) || file_name.ends_with(".sh");
-            let mode = if is_known_bin {
+            let mode = if is_known_unix_executable(file_name) {
                 0o755
             } else if let Some(m) = header_mode {
                 let masked = m & 0o777;
@@ -989,7 +1010,11 @@ pub(super) fn build_action_summary_message(
         if p.wintun_enabled {
             parts.push("Split-TUN включён".to_string());
         } else if p.wintun_note.is_some() {
-            parts.push("Split-TUN не запущен (нужен UAC)".to_string());
+            parts.push(if cfg!(windows) {
+                "Split-TUN не запущен (нужен UAC)".to_string()
+            } else {
+                "Split-TUN не запущен (нужны права polkit/root)".to_string()
+            });
         }
         if !p.configured_apps.is_empty() {
             parts.push(format!(
@@ -1091,5 +1116,121 @@ pub(super) fn format_warp_transport_label(outcome: &WarpStartOutcome) -> String 
             };
             format!("WARP AWG/WG ({hop_tag})://{}", outcome.endpoint)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wintun_zip_matcher_selects_matching_arch_or_flat_dll() {
+        assert!(wintun_zip_entry_matches(
+            "wintun/bin/amd64/wintun.dll",
+            false
+        ));
+        assert!(!wintun_zip_entry_matches(
+            "wintun/bin/arm64/wintun.dll",
+            false
+        ));
+        assert!(wintun_zip_entry_matches("wintun.dll", false));
+
+        assert!(wintun_zip_entry_matches(
+            "wintun/bin/arm64/wintun.dll",
+            true
+        ));
+        assert!(!wintun_zip_entry_matches(
+            "wintun/bin/amd64/wintun.dll",
+            true
+        ));
+        assert!(wintun_zip_entry_matches("wintun.dll", true));
+    }
+
+    #[test]
+    fn known_unix_executables_include_usque_and_all_runtime_binaries() {
+        for bin in [
+            "AgentAIProxy",
+            "AgentAIProxy-Recovery",
+            "agent-ai-shim",
+            "agent-ai-elevated-helper",
+            "xray",
+            "wireproxy",
+            "usque",
+            "restore-internet.sh",
+        ] {
+            assert!(
+                is_known_unix_executable(bin),
+                "expected `{bin}` to be marked executable on Unix"
+            );
+        }
+        assert!(!is_known_unix_executable("README-LINUX.txt"));
+        assert!(!is_known_unix_executable("config.v1.json"));
+    }
+
+    #[test]
+    fn extract_sidecar_binary_handles_usque_zip_tar_gz_and_wintun_arch() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Multi-arch wintun.zip selects current target_arch entry.
+        let wintun_zip = dir.path().join("wintun.zip");
+        {
+            let f = std::fs::File::create(&wintun_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("wintun/bin/amd64/wintun.dll", opts).unwrap();
+            zw.write_all(b"AMD64_DLL").unwrap();
+            zw.start_file("wintun/bin/arm64/wintun.dll", opts).unwrap();
+            zw.write_all(b"ARM64_DLL").unwrap();
+            zw.finish().unwrap();
+        }
+        let wintun_out = dir.path().join("wintun.dll");
+        extract_sidecar_binary_from_zip(
+            &wintun_zip,
+            SidecarKind::Wintun,
+            "wintun.dll",
+            &wintun_out,
+        )
+        .unwrap();
+        let expected_dll = if cfg!(target_arch = "aarch64") {
+            b"ARM64_DLL".as_slice()
+        } else {
+            b"AMD64_DLL".as_slice()
+        };
+        assert_eq!(std::fs::read(&wintun_out).unwrap(), expected_dll);
+
+        // 2. usque zip extraction.
+        let usque_zip = dir.path().join("usque.zip");
+        {
+            let f = std::fs::File::create(&usque_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("usque", opts).unwrap();
+            zw.write_all(b"USQUE_BIN_ZIP").unwrap();
+            zw.finish().unwrap();
+        }
+        let usque_zip_out = dir.path().join("usque-from-zip");
+        extract_sidecar_binary_from_zip(&usque_zip, SidecarKind::Usque, "usque", &usque_zip_out)
+            .unwrap();
+        assert_eq!(std::fs::read(&usque_zip_out).unwrap(), b"USQUE_BIN_ZIP");
+
+        // 3. usque tar.gz extraction.
+        let usque_tgz = dir.path().join("usque.tar.gz");
+        {
+            let f = std::fs::File::create(&usque_tgz).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tb = tar::Builder::new(enc);
+            let data = b"USQUE_BIN_TGZ";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tb.append_data(&mut header, "bin/usque", &data[..]).unwrap();
+            let enc = tb.into_inner().unwrap();
+            enc.finish().unwrap();
+        }
+        let usque_tgz_out = dir.path().join("usque-from-tgz");
+        extract_sidecar_binary_from_zip(&usque_tgz, SidecarKind::Usque, "usque", &usque_tgz_out)
+            .unwrap();
+        assert_eq!(std::fs::read(&usque_tgz_out).unwrap(), b"USQUE_BIN_TGZ");
     }
 }

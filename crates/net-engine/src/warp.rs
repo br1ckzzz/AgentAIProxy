@@ -1438,14 +1438,35 @@ fn drain_usque_pipe<R: Read>(mut reader: R, level: LogLevel, logger: Option<Arc<
     }
 }
 
+fn is_usque_udp_buffer_warning(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("failed to sufficiently increase receive buffer size")
+        || lower.contains("failed to sufficiently increase send buffer size")
+        || lower.contains("udp-buffer-sizes")
+}
+
+fn usque_stderr_log_level(line: &str) -> LogLevel {
+    if is_usque_udp_buffer_warning(line) {
+        // Non-fatal quic-go Linux `net.core.rmem_max` advisory — keep logs quiet.
+        LogLevel::Debug
+    } else {
+        LogLevel::Warn
+    }
+}
+
 fn emit_usque_line(bytes: &[u8], level: LogLevel, logger: Option<&Arc<LogRingBuffer>>) {
     let raw = String::from_utf8_lossy(bytes);
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return;
     }
+    let effective_level = if level == LogLevel::Warn {
+        usque_stderr_log_level(trimmed)
+    } else {
+        level
+    };
     let clean = redact_secrets(trimmed);
-    log_warp(logger, level, &format!("[usque] {clean}"));
+    log_warp(logger, effective_level, &format!("[usque] {clean}"));
 }
 
 // ============================================================================
@@ -2162,6 +2183,37 @@ mod tests {
             serde_json::to_string(&WarpTransportKind::WireGuard).unwrap(),
             "\"wire_guard\""
         );
+
+        let unix_cfg = Path::new("/home/user/.config/AgentAIProxy/usque-warp.json");
+        let unix_args: Vec<String> = build_usque_l4_socks_args(unix_cfg, 19444)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            unix_args,
+            vec![
+                "-c",
+                "/home/user/.config/AgentAIProxy/usque-warp.json",
+                "l4-socks",
+                "-b",
+                "127.0.0.1",
+                "-p",
+                "19444",
+                "-d",
+                "1.1.1.1"
+            ]
+        );
+    }
+
+    #[test]
+    fn usque_quic_udp_buffer_advisory_is_downgraded_to_debug_and_non_fatal() {
+        let linux_advisory = "failed to sufficiently increase receive buffer size (was: 208 kiB, wanted: 7168 kiB, got: 416 kiB). See https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes for details.";
+        assert!(is_usque_udp_buffer_warning(linux_advisory));
+        assert_eq!(usque_stderr_log_level(linux_advisory), LogLevel::Debug);
+
+        let real_err = "masque handshake failed: EOF";
+        assert!(!is_usque_udp_buffer_warning(real_err));
+        assert_eq!(usque_stderr_log_level(real_err), LogLevel::Warn);
     }
 
     #[tokio::test]

@@ -285,26 +285,33 @@ pub fn copy_text_to_clipboard(text: &str) -> std::result::Result<(), String> {
             ("xclip", &["-selection", "clipboard"]),
             ("xsel", &["--clipboard", "--input"]),
         ];
-        let mut last_err = "no clipboard utility found (wl-copy/xclip/xsel)".to_string();
-        for (bin, args) in candidates {
+        let mut last_err = "не найдена утилита буфера обмена (wl-copy / xclip / xsel)".to_string();
+        for &(bin, args) in candidates {
             match Command::new(bin)
-                .args(*args)
+                .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
             {
                 Ok(mut child) => {
-                    if let Some(mut stdin) = child.stdin.take()
-                        && let Err(e) = stdin.write_all(text.as_bytes())
-                    {
-                        last_err = format!("{bin} stdin write failed: {e}");
-                        continue;
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let write_res = stdin.write_all(text.as_bytes());
+                        drop(stdin);
+                        if let Err(e) = write_res {
+                            let _ = child.wait();
+                            last_err = format!("{bin} stdin write failed: {e}");
+                            continue;
+                        }
                     }
-                    if let Ok(status) = child.wait()
-                        && status.success()
-                    {
-                        return Ok(());
+                    match child.wait() {
+                        Ok(status) if status.success() => return Ok(()),
+                        Ok(status) => {
+                            last_err = format!("{bin} завершился со статусом {status}");
+                        }
+                        Err(e) => {
+                            last_err = format!("{bin} wait failed: {e}");
+                        }
                     }
                 }
                 Err(e) => {
@@ -314,6 +321,32 @@ pub fn copy_text_to_clipboard(text: &str) -> std::result::Result<(), String> {
         }
         Err(last_err)
     }
+}
+
+/// Formats a user-facing Russian error message when tray clipboard copy fails,
+/// suggesting `wl-clipboard` / `xclip` on Linux and always displaying the proxy address.
+pub fn format_clipboard_copy_error_ru(proxy_url: &str, detail: &str, is_linux: bool) -> String {
+    let host_port = proxy_url.strip_prefix("http://").unwrap_or(proxy_url);
+    if is_linux {
+        format!(
+            "Не удалось скопировать адрес прокси ({host_port}): установите wl-clipboard (Wayland) или xclip/xsel (X11) и скопируйте вручную: {proxy_url} ({detail})"
+        )
+    } else {
+        format!(
+            "Не удалось скопировать адрес прокси ({host_port}): {detail}. Скопируйте вручную: {proxy_url}"
+        )
+    }
+}
+
+/// Sends a best-effort desktop notification on Linux via `notify-send` when available.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn notify_linux_desktop(title: &str, body: &str) {
+    let _ = Command::new("notify-send")
+        .args(["--app-name=AgentAIProxy", title, body])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// Builds a concise single-line tooltip summarizing active route, exit country/latency, and modes.
@@ -355,7 +388,7 @@ pub fn format_tray_tooltip(route: &RouteStateSnapshot, available_update: Option<
         modes.push("PAC");
     }
     if route.split_wintun_enabled {
-        modes.push("Wintun");
+        modes.push(if cfg!(windows) { "Wintun" } else { "TUN" });
     }
     let mode_str = if modes.is_empty() {
         format!("127.0.0.1:{}", route.bridge_port)
@@ -653,10 +686,19 @@ pub fn setup_tray(app: &AppHandle, coordinator: Arc<AppCoordinator>) -> tauri::R
                                 );
                             }
                             Ok(Err(err)) => {
-                                coord.push_log(
-                                    "Tray",
-                                    &format!("Не удалось скопировать адрес прокси: {err}"),
+                                let msg = format_clipboard_copy_error_ru(
+                                    &proxy_url,
+                                    &err,
+                                    cfg!(all(unix, not(target_os = "macos"))),
                                 );
+                                coord.push_log("Tray", &msg);
+                                #[cfg(all(unix, not(target_os = "macos")))]
+                                {
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        notify_linux_desktop("AgentAIProxy", &msg);
+                                    })
+                                    .await;
+                                }
                             }
                             Err(err) => {
                                 coord.push_log(
@@ -865,5 +907,23 @@ mod tests {
             "Скопировать адрес прокси (127.0.0.1:18080)"
         );
         assert_eq!(format_proxy_clipboard_url(18080), "http://127.0.0.1:18080");
+    }
+
+    #[test]
+    fn clipboard_copy_error_message_includes_linux_packages_and_proxy_address() {
+        let linux_msg = format_clipboard_copy_error_ru(
+            "http://127.0.0.1:18080",
+            "xsel: No such file or directory",
+            true,
+        );
+        assert!(linux_msg.contains("wl-clipboard"));
+        assert!(linux_msg.contains("xclip"));
+        assert!(linux_msg.contains("127.0.0.1:18080"));
+        assert!(linux_msg.contains("http://127.0.0.1:18080"));
+
+        let win_msg =
+            format_clipboard_copy_error_ru("http://127.0.0.1:18080", "clip.exe failed", false);
+        assert!(win_msg.contains("127.0.0.1:18080"));
+        assert!(!win_msg.contains("wl-clipboard"));
     }
 }

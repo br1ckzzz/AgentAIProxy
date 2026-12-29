@@ -594,9 +594,14 @@ impl AppCoordinator {
         let effective_staging = unwrap_single_root_dir(&staging_dir);
         let install_dir = self.resolve_install_dir()?;
         let shim_exe = self.resolve_shim_exe()?;
+        let shim_name = if cfg!(windows) {
+            "agent-ai-shim.exe"
+        } else {
+            "agent-ai-shim"
+        };
         if !shim_exe.is_file() {
             return Err(DesktopError::NotFound(format!(
-                "agent-ai-shim.exe not found at `{}`",
+                "{shim_name} not found at `{}`",
                 shim_exe.display()
             )));
         }
@@ -959,6 +964,12 @@ impl AppCoordinator {
         if let Err(err) = tokio::fs::rename(&bin_tmp, &final_path).await {
             let _ = tokio::fs::remove_file(&bin_tmp).await;
             return Err(DesktopError::Io(err));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&final_path, std::fs::Permissions::from_mode(0o755));
         }
 
         if let Ok(meta) = tokio::fs::metadata(&final_path).await {
