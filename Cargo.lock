@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "agent-ai-proxy-app-manager"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "agent-ai-proxy-core",
  "agent-ai-proxy-dns-engine",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "agent-ai-proxy-core"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "agent-ai-proxy-desktop"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "agent-ai-proxy-app-manager",
  "agent-ai-proxy-core",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "agent-ai-proxy-dns-engine"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "agent-ai-proxy-core",
  "bytes",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "agent-ai-proxy-elevated-helper"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "agent-ai-proxy-core",
  "agent-ai-proxy-dns-engine",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "agent-ai-proxy-net-engine"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "agent-ai-proxy-core",
  "base64 0.22.1",
@@ -158,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "agent-ai-proxy-recovery"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "agent-ai-proxy-app-manager",
  "agent-ai-proxy-core",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "agent-ai-proxy-shim"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "agent-ai-proxy-app-manager",
  "agent-ai-proxy-core",
@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "agent-ai-proxy-wintun-engine"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "agent-ai-proxy-core",
  "agent-ai-proxy-dns-engine",

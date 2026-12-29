@@ -73,7 +73,10 @@ struct BundleProfile {
 }
 
 fn is_builtin_profile_id(id: &str) -> bool {
-    matches!(id, "public-pool" | "smart-dns-only" | "direct")
+    matches!(
+        id,
+        "public-pool" | "smart-dns-only" | "direct" | "builtin-warp"
+    )
 }
 
 /// Deterministic matching key for preserving a subscription node's `profile.id` across
@@ -115,6 +118,7 @@ fn subscription_node_stable_key(profile: &ProxyProfile) -> String {
         ProfileKind::PublicPool => "public-pool".to_string(),
         ProfileKind::SmartDnsOnly => "smart-dns-only".to_string(),
         ProfileKind::Direct => "direct".to_string(),
+        ProfileKind::BuiltInWarp => "builtin-warp".to_string(),
     }
 }
 
@@ -130,7 +134,10 @@ fn reassign_profile_secret_ref(profile: &mut ProxyProfile, new_secret_ref: Strin
         ProfileKind::Http { secret_ref, .. } | ProfileKind::Socks { secret_ref, .. } => {
             *secret_ref = Some(new_secret_ref);
         }
-        ProfileKind::PublicPool | ProfileKind::SmartDnsOnly | ProfileKind::Direct => {}
+        ProfileKind::PublicPool
+        | ProfileKind::SmartDnsOnly
+        | ProfileKind::Direct
+        | ProfileKind::BuiltInWarp => {}
     }
 }
 
@@ -339,7 +346,7 @@ impl AppCoordinator {
             .map(str::to_string)
             .unwrap_or_else(|| generate_profile_id(&proto, name));
 
-        if matches!(id.as_str(), "public-pool" | "smart-dns-only" | "direct") {
+        if is_builtin_profile_id(&id) {
             return Err(DesktopError::InvalidInput(format!(
                 "built-in profile `{id}` cannot be overwritten"
             )));
@@ -349,6 +356,7 @@ impl AppCoordinator {
             "direct" => ProfileKind::Direct,
             "smart_dns_only" | "smart_dns" => ProfileKind::SmartDnsOnly,
             "public_pool" => ProfileKind::PublicPool,
+            "built_in_warp" | "builtin_warp" | "warp" => ProfileKind::BuiltInWarp,
             "vless" | "vmess" | "trojan" | "ss" | "shadowsocks" | "xray" => {
                 if let Some(raw_uri) = input
                     .raw_uri
@@ -544,7 +552,7 @@ impl AppCoordinator {
     pub async fn delete_profile(&self, profile_id: &str) -> Result<bool> {
         let _route_guard = self.route_op_lock.lock().await;
         let target = profile_id.trim();
-        if matches!(target, "public-pool" | "smart-dns-only" | "direct") {
+        if is_builtin_profile_id(target) {
             return Err(DesktopError::InvalidInput(format!(
                 "built-in profile `{target}` cannot be deleted"
             )));
@@ -1033,6 +1041,15 @@ impl AppCoordinator {
                 });
                 continue;
             }
+            if matches!(p.kind, ProfileKind::BuiltInWarp) {
+                results.push(ProfilePingResult {
+                    profile_id: p.id.clone(),
+                    ok: true,
+                    latency_ms: p.last_latency_ms,
+                    detail: "UDP (Cloudflare WARP — проверяется при подключении)".to_string(),
+                });
+                continue;
+            }
             if let Some((host, port)) = profile_remote_endpoint(&p.kind) {
                 targets.push((p.id.clone(), host, port));
             }
@@ -1122,7 +1139,10 @@ impl AppCoordinator {
                 continue;
             }
             let bp = match &p.kind {
-                ProfileKind::Direct | ProfileKind::PublicPool | ProfileKind::SmartDnsOnly => {
+                ProfileKind::Direct
+                | ProfileKind::PublicPool
+                | ProfileKind::SmartDnsOnly
+                | ProfileKind::BuiltInWarp => {
                     continue;
                 }
                 ProfileKind::Http {
@@ -1530,6 +1550,8 @@ impl AppCoordinator {
             self.dns_router.clear_cache();
         }
         if dns_updated {
+            self.dns_candidate_resolver
+                .set_servers(updated_cfg.dns_servers.clone());
             self.dns_router.update_servers(
                 updated_cfg.dns_servers.clone(),
                 updated_cfg.active_dns_id.clone(),

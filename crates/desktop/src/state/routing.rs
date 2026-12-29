@@ -14,7 +14,8 @@ use agent_ai_proxy_core::{pinned_artifacts, verify_file_sha256};
 use agent_ai_proxy_elevated_helper::HelperRequest;
 use agent_ai_proxy_net_engine::amnezia::{ImportedAmneziaPayload, parse_amnezia_or_wireguard};
 use agent_ai_proxy_net_engine::autoroute::{
-    AutoRouteAttempt, AutoRouteProgress, AutoRouteRequest, AutoRouteResult, AutoRouter, RouteTier,
+    AsyncDnsCandidateResolver, AutoRouteAttempt, AutoRouteProgress, AutoRouteRequest,
+    AutoRouteResult, AutoRouter, RouteTier,
 };
 use agent_ai_proxy_net_engine::dpi_probe::probe_userspace_strategies;
 use agent_ai_proxy_net_engine::finder::{
@@ -27,6 +28,9 @@ use agent_ai_proxy_net_engine::probe::{
     probe_tcp_endpoint, verify_service_via_proxy,
 };
 use agent_ai_proxy_net_engine::upstream::UpstreamTarget;
+use agent_ai_proxy_net_engine::warp::{
+    WarpHopMode, WarpStartConfig, start_and_verify_builtin_warp,
+};
 use agent_ai_proxy_net_engine::xray_supervisor::XraySupervisor;
 use agent_ai_proxy_net_engine::xray_uri::parse_share_uri;
 use tauri::Emitter;
@@ -185,6 +189,45 @@ impl AppCoordinator {
                     Some(supervisor),
                     DpiStrategy::Off,
                 )
+            }
+            ProfileKind::BuiltInWarp => {
+                if self.is_test {
+                    (
+                        UpstreamTarget::Direct,
+                        "builtin-warp (test mode)".to_string(),
+                        None,
+                        DpiStrategy::Off,
+                    )
+                } else {
+                    let wp_bin = self.ensure_sidecar_ready(SidecarKind::Wireproxy).await?;
+                    let xray_bin = self.ensure_sidecar_ready(SidecarKind::Xray).await.ok();
+                    let warp_cfg = WarpStartConfig {
+                        wireproxy_bin: &wp_bin,
+                        xray_bin: xray_bin.as_deref(),
+                        allow_unpinned: false,
+                        secrets: self.secrets.as_ref(),
+                        service: AiService::Antigravity,
+                        blocked_countries: &cfg.blocked_countries,
+                        routing: Arc::clone(&self.routing),
+                        dpi: &cfg.dpi_strategy,
+                        probe_timeout: AUTO_ROUTE_PROBE_TIMEOUT,
+                        dns_resolver: Some(Arc::clone(&self.dns_candidate_resolver)
+                            as Arc<dyn AsyncDnsCandidateResolver>),
+                        logger: Some(Arc::clone(&self.logger)),
+                    };
+                    let outcome = start_and_verify_builtin_warp(&warp_cfg).await?;
+                    let port = outcome.supervisor.socks_port();
+                    let hop_tag = match outcome.hop_mode {
+                        WarpHopMode::OneHop => "1-hop",
+                        WarpHopMode::TwoHop => "2-hop",
+                    };
+                    (
+                        UpstreamTarget::Xray { socks_port: port },
+                        format!("warp({hop_tag})://{}", outcome.endpoint),
+                        Some(outcome.supervisor),
+                        DpiStrategy::Off,
+                    )
+                }
             }
             ProfileKind::PublicPool => {
                 let cache = TunnelCache::load(&self.paths.tunnel_cache_file()).unwrap_or_default();
@@ -353,7 +396,10 @@ impl AppCoordinator {
             .ok_or_else(|| DesktopError::NotFound(format!("profile `{profile_id}` not found")))?;
 
         let remote = profile_remote_endpoint(&profile.kind);
-        let is_udp_tunnel = matches!(profile.kind, ProfileKind::AmneziaWg { .. });
+        let is_udp_tunnel = matches!(
+            profile.kind,
+            ProfileKind::AmneziaWg { .. } | ProfileKind::BuiltInWarp
+        );
         // Fast TCP pre-check BEFORE mutating active route/bridge or downloading/starting Xray
         // (skip for UDP WireGuard/AmneziaWG profiles).
         if !is_udp_tunnel && let Some((host, port)) = &remote {
@@ -872,7 +918,11 @@ impl AppCoordinator {
             .profiles
             .iter()
             .any(|p| p.enabled && matches!(p.kind, ProfileKind::AmneziaWg { .. }));
-        let xray_bin = if has_enabled_xray {
+        let has_enabled_warp = cfg
+            .profiles
+            .iter()
+            .any(|p| p.enabled && matches!(p.kind, ProfileKind::BuiltInWarp));
+        let xray_bin = if (has_enabled_xray || has_enabled_warp) && !self.is_test {
             match self.ensure_sidecar_ready(SidecarKind::Xray).await {
                 Ok(p) => Some(p),
                 Err(err) => {
@@ -880,7 +930,7 @@ impl AppCoordinator {
                         LogLevel::Warn,
                         "AutoRoute",
                         format!(
-                            "Failed to prepare xray.exe sidecar; Xray profiles will be skipped: {err}"
+                            "Failed to prepare xray.exe sidecar; Xray/2-hop WARP profiles will be skipped: {err}"
                         ),
                     );
                     None
@@ -893,7 +943,7 @@ impl AppCoordinator {
                     .join(if cfg!(windows) { "xray.exe" } else { "xray" });
             p.is_file().then_some(p)
         };
-        let wireproxy_bin = if has_enabled_awg {
+        let wireproxy_bin = if (has_enabled_awg || has_enabled_warp) && !self.is_test {
             match self.ensure_sidecar_ready(SidecarKind::Wireproxy).await {
                 Ok(p) => Some(p),
                 Err(err) => {
@@ -901,7 +951,7 @@ impl AppCoordinator {
                         LogLevel::Warn,
                         "AutoRoute",
                         format!(
-                            "Failed to prepare wireproxy.exe sidecar; AmneziaWG profiles will be skipped: {err}"
+                            "Failed to prepare wireproxy.exe sidecar; AmneziaWG/WARP profiles will be skipped: {err}"
                         ),
                     );
                     None
@@ -972,6 +1022,13 @@ impl AppCoordinator {
             cfg.active_profile_id.clone()
         };
 
+        let preferred_dns_id = current_net_fp
+            .as_deref()
+            .and_then(|fp| cfg.recall_network_route(fp))
+            .and_then(|mem| mem.last_dns_id.clone())
+            .filter(|id| cfg.dns_servers.iter().any(|s| &s.id == id))
+            .or_else(|| cfg.active_dns_id.clone());
+
         let req = AutoRouteRequest {
             service,
             current_profile_id: preferred_current_id,
@@ -993,6 +1050,12 @@ impl AppCoordinator {
             xray_slot: Some(Arc::clone(&temp_xray_slot)),
             prefer_dpi_first: scoped_prefer_dpi,
             strict_proxy_only: scoped_strict_proxy,
+            dns_servers: cfg.dns_servers.clone(),
+            preferred_dns_id,
+            dns_candidate_resolver: (!self.is_test).then(|| {
+                Arc::clone(&self.dns_candidate_resolver) as Arc<dyn AsyncDnsCandidateResolver>
+            }),
+            node_stability_scores: self.node_stability_scores_24h(),
         };
 
         let app_handle = self.current_app_handle();
@@ -1034,8 +1097,16 @@ impl AppCoordinator {
             }
 
             let now_unix = unix_millis_u64() / 1000;
+            let mut dns_switched_to: Option<String> = None;
             let updated_cfg = {
                 let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
+                if let Some(ref dns_id) = res.selected_dns_id
+                    && c.dns_servers.iter().any(|s| &s.id == dns_id)
+                    && c.active_dns_id.as_deref() != Some(dns_id.as_str())
+                {
+                    c.active_dns_id = Some(dns_id.clone());
+                    dns_switched_to = Some(dns_id.clone());
+                }
                 if let Some(sel_id) = &res.selected_profile_id {
                     c.active_profile_id = Some(sel_id.clone());
                     if let Some(p) = c.profiles.iter_mut().find(|p| &p.id == sel_id) {
@@ -1050,6 +1121,18 @@ impl AppCoordinator {
                 c.clone()
             };
             self.persist_config(&updated_cfg)?;
+            if let Some(ref switched_dns) = dns_switched_to {
+                self.dns_router.update_servers(
+                    updated_cfg.dns_servers.clone(),
+                    updated_cfg.active_dns_id.clone(),
+                );
+                self.logger.push(
+                    LogLevel::Info,
+                    "DNS",
+                    format!("Автоподбор выбрал рабочий SmartDNS-сервер `{switched_dns}`"),
+                );
+                self.sync_elevated_runtime_if_active().await;
+            }
 
             // Update `flags.effective_active_profile_id` BEFORE rebuilding service route overrides
             // (Section A.1) so overrides compare against the newly selected main profile.
@@ -1118,14 +1201,27 @@ impl AppCoordinator {
         };
 
         let mut tunnels = if force_fresh {
-            TunnelFinder::scan_fresh(
-                &sources,
-                service,
-                &mut cache,
-                &cfg.blocked_countries,
-                on_progress,
-            )
-            .await?
+            if self.is_test {
+                TunnelFinder::scan_fresh(
+                    &sources,
+                    service,
+                    &mut cache,
+                    &cfg.blocked_countries,
+                    on_progress,
+                )
+                .await?
+            } else {
+                TunnelFinder::scan_fresh_with_dns(
+                    &sources,
+                    service,
+                    &mut cache,
+                    &cfg.blocked_countries,
+                    Some(self.dns_candidate_resolver.as_ref()),
+                    &cfg.dpi_strategy,
+                    on_progress,
+                )
+                .await?
+            }
         } else {
             TunnelFinder::scan(
                 &sources,

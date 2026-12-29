@@ -15,16 +15,21 @@ use agent_ai_proxy_app_manager::updater::UpdateStatus;
 use agent_ai_proxy_app_manager::windows_pac;
 use agent_ai_proxy_core::{
     AiService, AiServiceGroup, AntigravityAccount, AppConfig, AppPaths, AutostartBypassMode,
-    ConfigStore, DpiStrategy, LogLevel, LogRingBuffer, ProfileKind, RoutingConfig, SecretStore,
-    SidecarKind, ThemeMode, UiMode, WindowSize, redact_secrets,
+    ConfigStore, DnsProtocol, DnsRoutingScope, DnsServerConfig, DpiStrategy, LogLevel,
+    LogRingBuffer, ProfileKind, RoutingConfig, SecretStore, SidecarKind, ThemeMode, UiMode,
+    WindowSize, redact_secrets,
 };
-use agent_ai_proxy_dns_engine::{DomainDnsRouter, windows_dns};
+use agent_ai_proxy_dns_engine::client::parse_a_aaaa_answers;
+use agent_ai_proxy_dns_engine::{DomainDnsRouter, exchange_dns, is_bogus_answer, windows_dns};
 use agent_ai_proxy_elevated_helper::{ElevatedClient, HelperError, HelperRequest, HelperResponse};
 use agent_ai_proxy_net_engine::amnezia::{ImportedAmneziaPayload, parse_amnezia_or_wireguard};
-use agent_ai_proxy_net_engine::bridge::{AsyncDomainLookup, LocalProxyBridge};
+use agent_ai_proxy_net_engine::bridge::{
+    AsyncDnsCandidateResolver, AsyncDomainLookup, CleanDnsLookupAdapter, LocalProxyBridge,
+};
 use agent_ai_proxy_net_engine::finder::{TunnelCache, parse_proxy_uri_to_upstream};
 use agent_ai_proxy_net_engine::probe::probe_tcp_endpoint;
 use agent_ai_proxy_net_engine::upstream::UpstreamTarget;
+use agent_ai_proxy_net_engine::warp::{WarpStartConfig, start_and_verify_builtin_warp};
 use agent_ai_proxy_net_engine::xray_supervisor::XraySupervisor;
 use agent_ai_proxy_net_engine::xray_uri::parse_share_uri;
 use base64::Engine as _;
@@ -82,6 +87,227 @@ const ANTIGRAVITY_OAUTH_CLIENT_SECRET_KEY: &str = "antigravity:oauth:client_secr
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Builds a minimal RFC 1035 DNS Type-A (`QTYPE=1, QCLASS=1, RD=1`) query wire packet in pure safe Rust.
+fn build_dns_a_query_wire(domain: &str) -> std::result::Result<Vec<u8>, String> {
+    let clean = domain.trim().trim_end_matches('.');
+    if clean.is_empty() || clean.len() > 253 {
+        return Err(format!("invalid domain name `{domain}`"));
+    }
+    let txid = (ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u16;
+    let mut pkt = Vec::with_capacity(clean.len() + 18);
+    pkt.extend_from_slice(&txid.to_be_bytes());
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // Standard query, RD=1
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT=0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+    for label in clean.split('.') {
+        if label.is_empty() || label.len() > 63 || !label.is_ascii() {
+            return Err(format!("invalid DNS label `{label}` in `{domain}`"));
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0); // root label
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    Ok(pkt)
+}
+
+fn builtin_clean_doh_servers() -> Vec<DnsServerConfig> {
+    vec![
+        DnsServerConfig {
+            id: "clean-cloudflare".to_string(),
+            name: "Cloudflare DoH".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://cloudflare-dns.com/dns-query".to_string(),
+            bootstrap_ips: vec!["1.1.1.1".parse().unwrap(), "1.0.0.1".parse().unwrap()],
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: true,
+            routing_scope: DnsRoutingScope::FallbackOnly,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "clean-google".to_string(),
+            name: "Google DoH".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://dns.google/dns-query".to_string(),
+            bootstrap_ips: vec!["8.8.8.8".parse().unwrap(), "8.8.4.4".parse().unwrap()],
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: true,
+            routing_scope: DnsRoutingScope::FallbackOnly,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "clean-quad9".to_string(),
+            name: "Quad9 DoH".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://dns.quad9.net/dns-query".to_string(),
+            bootstrap_ips: vec!["9.9.9.9".parse().unwrap()],
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: true,
+            routing_scope: DnsRoutingScope::FallbackOnly,
+            built_in: true,
+        },
+        DnsServerConfig {
+            id: "clean-adguard".to_string(),
+            name: "AdGuard DoH".to_string(),
+            protocol: DnsProtocol::Doh,
+            endpoint: "https://dns.adguard-dns.com/dns-query".to_string(),
+            bootstrap_ips: vec!["94.140.14.14".parse().unwrap()],
+            port: Some(443),
+            sni_override: None,
+            use_dpi_desync: true,
+            routing_scope: DnsRoutingScope::FallbackOnly,
+            built_in: true,
+        },
+    ]
+}
+
+/// Adapter connecting `dns-engine::exchange_dns` + `DomainDnsRouter` to `net-engine`'s
+/// `AsyncDnsCandidateResolver` for Multi-SmartDNS Geo-Race, clean DoH+DPI resolution, and WARP bootstrap.
+pub(super) struct DesktopDnsCandidateResolver {
+    router: Arc<DomainDnsRouter>,
+    servers: RwLock<Vec<DnsServerConfig>>,
+}
+
+impl DesktopDnsCandidateResolver {
+    fn new(router: Arc<DomainDnsRouter>, servers: Vec<DnsServerConfig>) -> Self {
+        Self {
+            router,
+            servers: RwLock::new(servers),
+        }
+    }
+
+    pub(super) fn set_servers(&self, servers: Vec<DnsServerConfig>) {
+        *self.servers.write().unwrap_or_else(|p| p.into_inner()) = servers;
+    }
+
+    fn clean_servers(&self) -> Vec<DnsServerConfig> {
+        let mut out: Vec<DnsServerConfig> = self
+            .servers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|s| s.routing_scope == DnsRoutingScope::FallbackOnly)
+            .cloned()
+            .collect();
+        for fallback in builtin_clean_doh_servers() {
+            if !out
+                .iter()
+                .any(|s| s.endpoint.eq_ignore_ascii_case(&fallback.endpoint))
+            {
+                out.push(fallback);
+            }
+        }
+        out
+    }
+}
+
+impl AsyncDnsCandidateResolver for DesktopDnsCandidateResolver {
+    fn resolve_with_server<'a>(
+        &'a self,
+        server: &'a DnsServerConfig,
+        host: &'a str,
+        dpi: &'a DpiStrategy,
+    ) -> Pin<Box<dyn Future<Output = agent_ai_proxy_net_engine::Result<Vec<IpAddr>>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let trimmed = host.trim().trim_end_matches('.');
+            if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                return Ok(vec![ip]);
+            }
+            let wire = build_dns_a_query_wire(trimmed)
+                .map_err(agent_ai_proxy_net_engine::NetError::DnsFailed)?;
+            let eff_dpi = if server.use_dpi_desync && matches!(dpi, DpiStrategy::Off) {
+                DpiStrategy::AutoCombo
+            } else {
+                dpi.clone()
+            };
+            let resp = exchange_dns(server, &wire, &eff_dpi, Duration::from_secs(4))
+                .await
+                .map_err(|e| {
+                    agent_ai_proxy_net_engine::NetError::DnsFailed(format!(
+                        "{trimmed} via {}: {e}",
+                        server.id
+                    ))
+                })?;
+            let (ips, _) = parse_a_aaaa_answers(&resp).map_err(|e| {
+                agent_ai_proxy_net_engine::NetError::DnsFailed(format!(
+                    "parse DNS answer for {trimmed}: {e}"
+                ))
+            })?;
+            let clean_ips: Vec<IpAddr> = ips
+                .into_iter()
+                .filter(|ip| !is_bogus_answer(trimmed, &[*ip]))
+                .collect();
+            if clean_ips.is_empty() {
+                return Err(agent_ai_proxy_net_engine::NetError::DnsFailed(format!(
+                    "no valid A records for {trimmed} from {}",
+                    server.id
+                )));
+            }
+            Ok(clean_ips)
+        })
+    }
+
+    fn resolve_clean<'a>(
+        &'a self,
+        host: &'a str,
+        dpi: &'a DpiStrategy,
+    ) -> Pin<Box<dyn Future<Output = agent_ai_proxy_net_engine::Result<Vec<IpAddr>>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let trimmed = host.trim().trim_end_matches('.');
+            if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                return Ok(vec![ip]);
+            }
+            let wire = build_dns_a_query_wire(trimmed)
+                .map_err(agent_ai_proxy_net_engine::NetError::DnsFailed)?;
+            let eff_dpi = if matches!(dpi, DpiStrategy::Off) {
+                DpiStrategy::AutoCombo
+            } else {
+                dpi.clone()
+            };
+            let mut last_err = "no clean DoH servers available".to_string();
+            for server in self.clean_servers() {
+                match exchange_dns(&server, &wire, &eff_dpi, Duration::from_secs(3)).await {
+                    Ok(resp) => {
+                        if let Ok((ips, _)) = parse_a_aaaa_answers(&resp) {
+                            let valid: Vec<IpAddr> = ips
+                                .into_iter()
+                                .filter(|ip| !is_bogus_answer(trimmed, &[*ip]))
+                                .collect();
+                            if !valid.is_empty() {
+                                return Ok(valid);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        last_err = format!("{}: {err}", server.id);
+                    }
+                }
+            }
+            Err(agent_ai_proxy_net_engine::NetError::DnsFailed(format!(
+                "clean DoH resolution failed for {trimmed}: {last_err}"
+            )))
+        })
+    }
+
+    fn activate_server(&self, server_id: &str) {
+        let servers = self
+            .servers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        self.router
+            .update_servers(servers, Some(server_id.to_string()));
+    }
+}
+
 /// Adapter connecting `DomainDnsRouter` to `LocalProxyBridge`'s `AsyncDomainLookup` trait.
 struct RouterDomainLookup {
     router: Arc<DomainDnsRouter>,
@@ -138,6 +364,7 @@ pub struct AppCoordinator {
     routing: Arc<RwLock<RoutingConfig>>,
     dns_router: Arc<DomainDnsRouter>,
     dns_lookup: Arc<dyn AsyncDomainLookup>,
+    dns_candidate_resolver: Arc<DesktopDnsCandidateResolver>,
     bridge: Arc<LocalProxyBridge>,
     xray_slot: Arc<Mutex<Option<XraySupervisor>>>,
     secondary_xrays: Arc<Mutex<HashMap<AiServiceGroup, XraySupervisor>>>,
@@ -216,6 +443,10 @@ impl AppCoordinator {
         let dns_lookup: Arc<dyn AsyncDomainLookup> = Arc::new(RouterDomainLookup {
             router: Arc::clone(&dns_router),
         });
+        let dns_candidate_resolver = Arc::new(DesktopDnsCandidateResolver::new(
+            Arc::clone(&dns_router),
+            cfg.dns_servers.clone(),
+        ));
 
         let (
             initial_upstream,
@@ -223,7 +454,16 @@ impl AppCoordinator {
             initial_label,
             effective_active_profile_id,
             initial_xray,
-        ) = Self::resolve_initial_upstream(&cfg, &secrets, &paths, &logger, is_test).await;
+        ) = Self::resolve_initial_upstream(
+            &cfg,
+            &secrets,
+            &paths,
+            &routing,
+            &dns_candidate_resolver,
+            &logger,
+            is_test,
+        )
+        .await;
 
         let bridge = if is_test {
             LocalProxyBridge::start(
@@ -250,6 +490,17 @@ impl AppCoordinator {
             )
             .await?
         };
+        if !is_test {
+            let clean_dpi = if matches!(cfg.dpi_strategy, DpiStrategy::Off) {
+                DpiStrategy::AutoCombo
+            } else {
+                cfg.dpi_strategy.clone()
+            };
+            bridge.set_clean_dns_lookup(Some(Arc::new(CleanDnsLookupAdapter::new(
+                Arc::clone(&dns_candidate_resolver) as Arc<dyn AsyncDnsCandidateResolver>,
+                clean_dpi,
+            ))));
+        }
 
         let (windows_pac_enabled, windows_proxy_env_enabled, stale_nrpt_detected) = if is_test {
             (false, false, false)
@@ -295,6 +546,7 @@ impl AppCoordinator {
             routing,
             dns_router,
             dns_lookup,
+            dns_candidate_resolver,
             bridge: Arc::new(bridge),
             xray_slot: Arc::new(Mutex::new(initial_xray)),
             secondary_xrays: Arc::new(Mutex::new(HashMap::new())),
@@ -857,7 +1109,6 @@ impl AppCoordinator {
             .snapshot(now_secs)
     }
 
-    #[allow(dead_code)]
     pub(super) fn node_stability_scores_24h(&self) -> HashMap<String, u8> {
         let now_secs = unix_millis_u64() / 1000;
         self.stability
@@ -1644,6 +1895,8 @@ impl AppCoordinator {
         cfg: &AppConfig,
         secrets: &Arc<SecretStore>,
         paths: &AppPaths,
+        routing: &Arc<RwLock<RoutingConfig>>,
+        dns_resolver: &Arc<DesktopDnsCandidateResolver>,
         logger: &Arc<LogRingBuffer>,
         is_test: bool,
     ) -> (
@@ -1945,6 +2198,72 @@ impl AppCoordinator {
                     }
                 }
             }
+            ProfileKind::BuiltInWarp => {
+                if is_test {
+                    logger.push(
+                        LogLevel::Warn,
+                        "Startup",
+                        "Skipping BuiltInWarp startup in test mode; falling back to Direct + DPI Desync",
+                    );
+                    return direct_fallback();
+                }
+                let wp_bin = paths.local_bin_dir().join(if cfg!(windows) {
+                    "wireproxy.exe"
+                } else {
+                    "wireproxy"
+                });
+                let xray_bin =
+                    paths
+                        .local_bin_dir()
+                        .join(if cfg!(windows) { "xray.exe" } else { "xray" });
+                if !wp_bin.is_file() {
+                    logger.push(
+                        LogLevel::Warn,
+                        "Startup",
+                        "Persisted BuiltInWarp profile needs wireproxy sidecar on startup; falling back to Direct + DPI Desync",
+                    );
+                    return direct_fallback();
+                }
+                let warp_cfg = WarpStartConfig {
+                    wireproxy_bin: &wp_bin,
+                    xray_bin: xray_bin.is_file().then_some(xray_bin.as_path()),
+                    allow_unpinned: false,
+                    secrets: secrets.as_ref(),
+                    service: AiService::Antigravity,
+                    blocked_countries: &cfg.blocked_countries,
+                    routing: Arc::clone(routing),
+                    dpi: &cfg.dpi_strategy,
+                    probe_timeout: AUTO_ROUTE_PROBE_TIMEOUT,
+                    dns_resolver: Some(
+                        Arc::clone(dns_resolver) as Arc<dyn AsyncDnsCandidateResolver>
+                    ),
+                    logger: Some(Arc::clone(logger)),
+                };
+                match start_and_verify_builtin_warp(&warp_cfg).await {
+                    Ok(outcome) => {
+                        let socks_port = outcome.supervisor.socks_port();
+                        let label = format!("warp://{}", outcome.endpoint);
+                        (
+                            UpstreamTarget::Xray { socks_port },
+                            DpiStrategy::Off,
+                            label,
+                            Some(profile.id.clone()),
+                            Some(outcome.supervisor),
+                        )
+                    }
+                    Err(err) => {
+                        logger.push(
+                            LogLevel::Warn,
+                            "Startup",
+                            format!(
+                                "Could not start BuiltInWarp on startup ({}); falling back to Direct + DPI Desync",
+                                redact_secrets(&err.to_string())
+                            ),
+                        );
+                        direct_fallback()
+                    }
+                }
+            }
             ProfileKind::PublicPool => {
                 if !is_test {
                     let cache = TunnelCache::load(&paths.tunnel_cache_file()).unwrap_or_default();
@@ -1996,6 +2315,25 @@ impl AppCoordinator {
             ProfileKind::AmneziaWg { summary, .. } => {
                 format!("awg://{}:{}", summary.host, summary.port)
             }
+            ProfileKind::BuiltInWarp => "builtin-warp".to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod dns_wire_tests {
+    use super::*;
+
+    #[test]
+    fn builds_valid_rfc1035_type_a_query_wire_packet() {
+        let pkt = build_dns_a_query_wire("api.openai.com").unwrap();
+        // Header (12 bytes) + 3 "api" + 6 "openai" + 3 "com" + 0 + QTYPE(2) + QCLASS(2)
+        assert_eq!(pkt.len(), 12 + 1 + 3 + 1 + 6 + 1 + 3 + 1 + 4);
+        // RD=1, QDCOUNT=1
+        assert_eq!(&pkt[2..6], &[0x01, 0x00, 0x00, 0x01]);
+        // QTYPE=A (1), QCLASS=IN (1)
+        assert_eq!(&pkt[pkt.len() - 4..], &[0x00, 0x01, 0x00, 0x01]);
+        assert!(build_dns_a_query_wire("").is_err());
+        assert!(build_dns_a_query_wire("bad..host").is_err());
     }
 }

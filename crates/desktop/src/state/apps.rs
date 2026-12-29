@@ -41,11 +41,16 @@ impl AppCoordinator {
         let custom = self.list_custom_apps();
         let overrides = self.list_app_overrides();
         let backup_dir = self.paths.app_backups_dir();
+        let icon_cache_dir = self.paths.data_dir.join("icon-cache");
+        let is_test = self.is_test;
         tokio::task::spawn_blocking(move || {
             let scanned = scan_installed_apps(&custom);
             let mut entries = apply_app_overrides(scanned, &overrides);
             for entry in &mut entries {
                 entry.configured = backup_dir.join(&entry.id).join("manifest.json").is_file();
+            }
+            if !is_test {
+                agent_ai_proxy_app_manager::populate_app_icons(&mut entries, &icon_cache_dir);
             }
             entries
         })
@@ -226,6 +231,7 @@ impl AppCoordinator {
             configured: existing_manifest,
             custom: true,
             chromium_flag_only: false,
+            icon_data_url: None,
         };
 
         let mut list = list;

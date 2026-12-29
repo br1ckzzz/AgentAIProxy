@@ -75,6 +75,21 @@ pub(super) fn profile_to_view(profile: &ProxyProfile, active: bool) -> ProxyProf
             last_latency_ms: profile.last_latency_ms,
             last_country: profile.last_country.clone(),
         },
+        ProfileKind::BuiltInWarp => ProxyProfileView {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            kind_label: "built_in_warp".to_string(),
+            host: None,
+            port: None,
+            transport: Some("udp".to_string()),
+            security: Some("awg".to_string()),
+            sni: None,
+            has_secret: false,
+            enabled: profile.enabled,
+            active,
+            last_latency_ms: profile.last_latency_ms,
+            last_country: profile.last_country.clone(),
+        },
         ProfileKind::Http {
             host,
             port,
@@ -278,7 +293,10 @@ pub(super) fn profile_secret_ref(kind: &ProfileKind) -> Option<&str> {
             raw_config_secret_ref,
             ..
         } => Some(raw_config_secret_ref.as_str()),
-        ProfileKind::Direct | ProfileKind::PublicPool | ProfileKind::SmartDnsOnly => None,
+        ProfileKind::Direct
+        | ProfileKind::PublicPool
+        | ProfileKind::SmartDnsOnly
+        | ProfileKind::BuiltInWarp => None,
     }
 }
 
@@ -924,7 +942,10 @@ pub(super) fn profile_remote_endpoint(kind: &ProfileKind) -> Option<(String, u16
                 Some((summary.host.clone(), summary.port))
             }
         }
-        ProfileKind::Direct | ProfileKind::SmartDnsOnly | ProfileKind::PublicPool => None,
+        ProfileKind::Direct
+        | ProfileKind::SmartDnsOnly
+        | ProfileKind::PublicPool
+        | ProfileKind::BuiltInWarp => None,
     }
 }
 

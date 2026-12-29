@@ -12,11 +12,13 @@ use agent_ai_proxy_core::{
     redact_secrets,
 };
 use agent_ai_proxy_net_engine::amnezia::{ImportedAmneziaPayload, parse_amnezia_or_wireguard};
-use agent_ai_proxy_net_engine::bridge::LocalProxyBridge;
+use agent_ai_proxy_net_engine::bridge::{AsyncDnsCandidateResolver, LocalProxyBridge};
 use agent_ai_proxy_net_engine::probe::{
-    ProbeFailureKind, probe_routing_config, verify_service_via_proxy,
+    ProbeFailureKind, ProbeGeoMode, probe_routing_config, smart_dns_attestation_hosts,
+    verify_service_via_proxy_with_mode,
 };
 use agent_ai_proxy_net_engine::upstream::UpstreamTarget;
+use agent_ai_proxy_net_engine::warp::{WarpStartConfig, start_and_verify_builtin_warp};
 use agent_ai_proxy_net_engine::xray_supervisor::XraySupervisor;
 use agent_ai_proxy_net_engine::xray_uri::parse_share_uri;
 
@@ -99,7 +101,8 @@ impl AppCoordinator {
         };
 
         self.persist_config(&updated_cfg)?;
-        // Invalidate cached probe state for this group so fresh state is computed cleanly.
+        // Clear isolated Kill Switch & cached probe state for this group before applying new override.
+        self.bridge.clear_service_kill_switch(group);
         self.service_route_statuses
             .write()
             .unwrap_or_else(|p| p.into_inner())
@@ -138,6 +141,7 @@ impl AppCoordinator {
             .service_route_statuses
             .read()
             .unwrap_or_else(|p| p.into_inner());
+        let bridge_health = self.bridge.service_health_snapshot();
 
         ALL_SERVICE_GROUPS
             .iter()
@@ -191,7 +195,24 @@ impl AppCoordinator {
                 if let Some(entry) = cached.get(&group)
                     && entry.profile_id.as_deref() == Some(pid.as_str())
                 {
-                    return entry.clone();
+                    let mut out = entry.clone();
+                    if let Some(live) = bridge_health.get(&group)
+                        && (live.kill_switch_tripped || live.consecutive_failures >= 2)
+                        && !matches!(
+                            out.state,
+                            ServiceRouteHealthState::Failed | ServiceRouteHealthState::Degraded
+                        )
+                    {
+                        out.state = if live.kill_switch_tripped {
+                            ServiceRouteHealthState::Failed
+                        } else {
+                            ServiceRouteHealthState::Degraded
+                        };
+                        if let Some(ref err) = live.last_error {
+                            out.detail = Some(err.clone());
+                        }
+                    }
+                    return out;
                 }
 
                 let initial_state = match profile.map(|p| &p.kind) {
@@ -390,17 +411,37 @@ impl AppCoordinator {
         .await?;
 
         let rep_service = representative_service_for_group(group);
-        let probe = verify_service_via_proxy(
-            temp_bridge.bound_port(),
-            rep_service,
-            &cfg.blocked_countries,
-            SERVICE_ROUTE_PROBE_TIMEOUT,
-        )
-        .await;
+        let probe = if is_smart_dns {
+            let mut resolved_pairs = Vec::new();
+            for &host in smart_dns_attestation_hosts(rep_service) {
+                let ips = self.dns_router.resolve_a(host).await.unwrap_or_default();
+                resolved_pairs.push((host.to_string(), ips));
+            }
+            verify_service_via_proxy_with_mode(
+                temp_bridge.bound_port(),
+                rep_service,
+                &cfg.blocked_countries,
+                SERVICE_ROUTE_PROBE_TIMEOUT,
+                ProbeGeoMode::SmartDns,
+                Some(&resolved_pairs),
+            )
+            .await
+        } else {
+            verify_service_via_proxy_with_mode(
+                temp_bridge.bound_port(),
+                rep_service,
+                &cfg.blocked_countries,
+                SERVICE_ROUTE_PROBE_TIMEOUT,
+                ProbeGeoMode::FullTunnel,
+                None,
+            )
+            .await
+        };
         temp_bridge.shutdown();
 
         let checked_done = unix_millis_u64();
         let entry = if probe.ok {
+            self.bridge.clear_service_kill_switch(group);
             ServiceRouteStatusEntry {
                 group,
                 profile_id: Some(profile.id.clone()),
@@ -882,6 +923,152 @@ impl AppCoordinator {
                                     latency_ms: None,
                                     detail: Some(msg),
                                     last_checked_ms: None,
+                                },
+                            );
+                        }
+                    }
+                }
+                ProfileKind::BuiltInWarp => {
+                    if let Some(&existing_port) = profile_to_socks.get(profile_id) {
+                        next_upstreams.insert(
+                            group,
+                            UpstreamTarget::Xray {
+                                socks_port: existing_port,
+                            },
+                        );
+                        next_statuses.insert(
+                            group,
+                            preserved_prev.unwrap_or(ServiceRouteStatusEntry {
+                                group,
+                                profile_id: Some(profile.id.clone()),
+                                profile_name: profile.name.clone(),
+                                state: ServiceRouteHealthState::Starting,
+                                exit_country: profile.last_country.clone(),
+                                exit_ip: None,
+                                latency_ms: profile.last_latency_ms,
+                                detail: None,
+                                last_checked_ms: None,
+                            }),
+                        );
+                        continue;
+                    }
+                    if self.is_test {
+                        next_upstreams.insert(group, UpstreamTarget::Direct);
+                        next_statuses.insert(
+                            group,
+                            preserved_prev.unwrap_or(ServiceRouteStatusEntry {
+                                group,
+                                profile_id: Some(profile.id.clone()),
+                                profile_name: profile.name.clone(),
+                                state: ServiceRouteHealthState::Healthy,
+                                exit_country: profile.last_country.clone(),
+                                exit_ip: None,
+                                latency_ms: profile.last_latency_ms,
+                                detail: Some("test mode".to_string()),
+                                last_checked_ms: None,
+                            }),
+                        );
+                        continue;
+                    }
+                    if next_sidecars.len() >= MAX_SECONDARY_SIDECARS {
+                        let msg = format!(
+                            "Достигнут лимит доп. туннелей ({MAX_SECONDARY_SIDECARS}) — маршрут для `{group:?}` пропущен"
+                        );
+                        self.logger.push(LogLevel::Warn, "Routing", msg.clone());
+                        next_statuses.insert(
+                            group,
+                            ServiceRouteStatusEntry {
+                                group,
+                                profile_id: Some(profile.id.clone()),
+                                profile_name: profile.name.clone(),
+                                state: ServiceRouteHealthState::Failed,
+                                exit_country: None,
+                                exit_ip: None,
+                                latency_ms: None,
+                                detail: Some(msg),
+                                last_checked_ms: None,
+                            },
+                        );
+                        continue;
+                    }
+                    let wp_bin = match self.ensure_sidecar_ready(SidecarKind::Wireproxy).await {
+                        Ok(p) => p,
+                        Err(err) => {
+                            let redacted = redact_secrets(&err.to_string());
+                            next_statuses.insert(
+                                group,
+                                ServiceRouteStatusEntry {
+                                    group,
+                                    profile_id: Some(profile.id.clone()),
+                                    profile_name: profile.name.clone(),
+                                    state: ServiceRouteHealthState::Failed,
+                                    exit_country: None,
+                                    exit_ip: None,
+                                    latency_ms: None,
+                                    detail: Some(redacted),
+                                    last_checked_ms: None,
+                                },
+                            );
+                            continue;
+                        }
+                    };
+                    let xray_bin = self.ensure_sidecar_ready(SidecarKind::Xray).await.ok();
+                    let warp_cfg = WarpStartConfig {
+                        wireproxy_bin: &wp_bin,
+                        xray_bin: xray_bin.as_deref(),
+                        allow_unpinned: false,
+                        secrets: self.secrets.as_ref(),
+                        service: representative_service_for_group(group),
+                        blocked_countries: &cfg.blocked_countries,
+                        routing: Arc::clone(&self.routing),
+                        dpi: &cfg.dpi_strategy,
+                        probe_timeout: SERVICE_ROUTE_PROBE_TIMEOUT,
+                        dns_resolver: Some(Arc::clone(&self.dns_candidate_resolver)
+                            as Arc<dyn AsyncDnsCandidateResolver>),
+                        logger: Some(Arc::clone(&self.logger)),
+                    };
+                    match start_and_verify_builtin_warp(&warp_cfg).await {
+                        Ok(outcome) => {
+                            let socks_port = outcome.supervisor.socks_port();
+                            profile_to_socks.insert(profile_id.clone(), socks_port);
+                            next_upstreams.insert(group, UpstreamTarget::Xray { socks_port });
+                            next_sidecars.insert(group, outcome.supervisor);
+                            next_statuses.insert(
+                                group,
+                                ServiceRouteStatusEntry {
+                                    group,
+                                    profile_id: Some(profile.id.clone()),
+                                    profile_name: profile.name.clone(),
+                                    state: ServiceRouteHealthState::Healthy,
+                                    exit_country: outcome.probe.exit_country,
+                                    exit_ip: outcome.probe.exit_ip,
+                                    latency_ms: Some(outcome.probe.latency_ms),
+                                    detail: None,
+                                    last_checked_ms: Some(unix_millis_u64()),
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            let redacted = redact_secrets(&err.to_string());
+                            self.logger.push(
+                                LogLevel::Warn,
+                                "Routing",
+                                format!(
+                                    "Failed to start secondary BuiltInWarp for {group:?}: {redacted}"
+                                ),
+                            );
+                            next_statuses.insert(
+                                group,
+                                ServiceRouteStatusEntry {
+                                    group,
+                                    profile_id: Some(profile.id.clone()),
+                                    profile_name: profile.name.clone(),
+                                    state: ServiceRouteHealthState::Failed,
+                                    exit_country: None,
+                                    exit_ip: None,
+                                    latency_ms: None,
+                                    detail: Some(redacted),
+                                    last_checked_ms: Some(unix_millis_u64()),
                                 },
                             );
                         }

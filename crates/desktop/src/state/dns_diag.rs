@@ -11,7 +11,11 @@ use agent_ai_proxy_core::{
 use agent_ai_proxy_dns_engine::{DnsBenchRow, parse_mobileconfig, run_dns_benchmark, windows_dns};
 use agent_ai_proxy_elevated_helper::{HelperRequest, HelperResponse};
 use agent_ai_proxy_net_engine::TrafficEvent;
-use agent_ai_proxy_net_engine::probe::ServiceProbeResult;
+use agent_ai_proxy_net_engine::probe::{
+    ProbeGeoMode, ServiceProbeResult, smart_dns_attestation_hosts,
+    verify_service_via_proxy_with_mode,
+};
+use agent_ai_proxy_net_engine::upstream::UpstreamTarget;
 use tauri::Emitter;
 
 use crate::{DesktopError, Result};
@@ -61,6 +65,8 @@ impl AppCoordinator {
             cfg.clone()
         };
         self.persist_config(&updated)?;
+        self.dns_candidate_resolver
+            .set_servers(updated.dns_servers.clone());
         self.dns_router
             .update_servers(updated.dns_servers, updated.active_dns_id);
         self.sync_elevated_runtime_if_active().await;
@@ -91,6 +97,8 @@ impl AppCoordinator {
             cfg.clone()
         };
         self.persist_config(&updated)?;
+        self.dns_candidate_resolver
+            .set_servers(updated.dns_servers.clone());
         self.dns_router
             .update_servers(updated.dns_servers, updated.active_dns_id);
         self.sync_elevated_runtime_if_active().await;
@@ -139,6 +147,8 @@ impl AppCoordinator {
             cfg.clone()
         };
         self.persist_config(&updated)?;
+        self.dns_candidate_resolver
+            .set_servers(updated.dns_servers.clone());
         self.dns_router
             .update_servers(updated.dns_servers, updated.active_dns_id);
         self.sync_elevated_runtime_if_active().await;
@@ -490,7 +500,27 @@ impl AppCoordinator {
     ) -> Result<ServiceProbeResult> {
         let blocked = self.snapshot_config().blocked_countries;
         let port = self.bridge.bound_port();
-        let probe = run_service_diagnostics(port, service, &blocked).await;
+        let probe = if matches!(
+            self.bridge.current_upstream(),
+            UpstreamTarget::SmartDnsDirect { .. }
+        ) {
+            let mut resolved_pairs = Vec::new();
+            for &host in smart_dns_attestation_hosts(service) {
+                let ips = self.dns_router.resolve_a(host).await.unwrap_or_default();
+                resolved_pairs.push((host.to_string(), ips));
+            }
+            verify_service_via_proxy_with_mode(
+                port,
+                service,
+                &blocked,
+                AUTO_ROUTE_PROBE_TIMEOUT,
+                ProbeGeoMode::SmartDns,
+                Some(&resolved_pairs),
+            )
+            .await
+        } else {
+            run_service_diagnostics(port, service, &blocked).await
+        };
         let active_pid = {
             let mut flags = self.flags.write().unwrap_or_else(|p| p.into_inner());
             if probe.ok {
