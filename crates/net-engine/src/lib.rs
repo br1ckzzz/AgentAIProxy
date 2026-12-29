@@ -56,4 +56,13 @@ pub enum NetError {
 
 pub type Result<T> = std::result::Result<T, NetError>;
 
+pub use autoroute::{
+    DeepSweepCandidate, DeepSweepMode, DeepSweepProgress, DeepSweepRecommendation, DeepSweepResult,
+    DeepSweepStepResult, DeepSweepStepStatus, compose_deep_sweep_recommendation,
+};
 pub use bridge::{AsyncDnsCandidateResolver, ServiceUpstreamHealth, TrafficEvent};
+pub use warp::{
+    UsqueSupervisor, WARP_FAST_PROBE_TIMEOUT, WarpRaceOutcome, WarpTransportKind,
+    build_usque_l4_socks_args, build_usque_register_args, race_warp_endpoint_probes,
+    start_and_verify_builtin_warp_with_masque, start_usque_masque_socks,
+};

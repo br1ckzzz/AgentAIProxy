@@ -159,6 +159,8 @@ struct BridgeState {
     socks_port: Option<u16>,
     upstream: RwLock<UpstreamTarget>,
     service_upstreams: RwLock<HashMap<AiServiceGroup, UpstreamTarget>>,
+    service_dpis: RwLock<HashMap<AiServiceGroup, DpiStrategy>>,
+    service_dns_lookups: RwLock<HashMap<AiServiceGroup, Arc<dyn AsyncDomainLookup>>>,
     service_kill_switch_tripped: RwLock<HashMap<AiServiceGroup, bool>>,
     service_health: Mutex<HashMap<AiServiceGroup, ServiceHealthRecord>>,
     routing: Arc<RwLock<RoutingConfig>>,
@@ -252,6 +254,36 @@ impl BridgeState {
             return (override_target, Some(group));
         }
         (self.current_upstream(), None)
+    }
+
+    fn dpi_for_host(&self, host: &str) -> DpiStrategy {
+        let normalized = normalize_host(host);
+        if let Some(group) = service_group_for_host(&normalized)
+            && let Some(override_dpi) = self
+                .service_dpis
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&group)
+                .cloned()
+        {
+            return override_dpi;
+        }
+        self.current_dpi()
+    }
+
+    fn dns_lookup_for_host(&self, host: &str) -> Option<Arc<dyn AsyncDomainLookup>> {
+        let normalized = normalize_host(host);
+        if let Some(group) = service_group_for_host(&normalized)
+            && let Some(override_lookup) = self
+                .service_dns_lookups
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&group)
+                .cloned()
+        {
+            return Some(override_lookup);
+        }
+        self.dns_lookup.clone()
     }
 
     fn current_clean_dns(&self) -> Option<Arc<dyn AsyncDomainLookup>> {
@@ -760,6 +792,8 @@ impl LocalProxyBridge {
             socks_port: actual_socks_port,
             upstream: RwLock::new(upstream),
             service_upstreams: RwLock::new(HashMap::new()),
+            service_dpis: RwLock::new(HashMap::new()),
+            service_dns_lookups: RwLock::new(HashMap::new()),
             service_kill_switch_tripped: RwLock::new(HashMap::new()),
             service_health: Mutex::new(HashMap::new()),
             routing,
@@ -889,6 +923,65 @@ impl LocalProxyBridge {
                 .clear();
             self.state
                 .log(LogLevel::Info, "Cleared per-service route overrides");
+        }
+    }
+
+    /// Replaces the per-provider DPI strategy override map on the single local bridge port.
+    pub fn set_service_dpis(&self, map: HashMap<AiServiceGroup, DpiStrategy>) {
+        let count = map.len();
+        *self
+            .state
+            .service_dpis
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = map;
+        self.state.log(
+            LogLevel::Info,
+            format!("Updated per-service DPI overrides (active={count})"),
+        );
+    }
+
+    /// Clears all per-service DPI overrides so every AI host falls back to the global DPI strategy.
+    pub fn clear_service_dpis(&self) {
+        let mut guard = self
+            .state
+            .service_dpis
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if !guard.is_empty() {
+            guard.clear();
+            self.state
+                .log(LogLevel::Info, "Cleared per-service DPI overrides");
+        }
+    }
+
+    /// Replaces the per-provider Smart DNS lookup override map on the single local bridge port.
+    pub fn set_service_dns_lookups(
+        &self,
+        map: HashMap<AiServiceGroup, Arc<dyn AsyncDomainLookup>>,
+    ) {
+        let count = map.len();
+        *self
+            .state
+            .service_dns_lookups
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = map;
+        self.state.log(
+            LogLevel::Info,
+            format!("Updated per-service DNS lookup overrides (active={count})"),
+        );
+    }
+
+    /// Clears all per-service Smart DNS lookup overrides so every AI host falls back to global DNS.
+    pub fn clear_service_dns_lookups(&self) {
+        let mut guard = self
+            .state
+            .service_dns_lookups
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if !guard.is_empty() {
+            guard.clear();
+            self.state
+                .log(LogLevel::Info, "Cleared per-service DNS lookup overrides");
         }
     }
 
@@ -1571,7 +1664,7 @@ async fn dial_for_action(
             .await
         }
         RouteAction::SmartDns => {
-            let dpi = effective_smart_dns_dpi(&state.current_dpi());
+            let dpi = effective_smart_dns_dpi(&state.dpi_for_host(dest_host));
             let resolved_ips = resolve_smart_dns(state, dest_host).await?;
             dial_upstream_with_dns(
                 &UpstreamTarget::SmartDnsDirect { resolved_ips },
@@ -1590,7 +1683,7 @@ async fn dial_for_action(
                     upstream,
                     UpstreamTarget::Direct | UpstreamTarget::SmartDnsDirect { .. }
                 );
-            let mut dpi = state.current_dpi();
+            let mut dpi = state.dpi_for_host(dest_host);
             if let UpstreamTarget::SmartDnsDirect { resolved_ips } = &upstream {
                 dpi = effective_smart_dns_dpi(&dpi);
                 if resolved_ips.is_empty() {
@@ -1676,7 +1769,7 @@ async fn dial_for_action(
 }
 
 async fn resolve_smart_dns(state: &BridgeState, host: &str) -> Result<Vec<IpAddr>> {
-    let Some(lookup) = &state.dns_lookup else {
+    let Some(lookup) = state.dns_lookup_for_host(host) else {
         return Err(NetError::InvalidTarget(format!(
             "Smart DNS resolver is not configured for {host}"
         )));
@@ -1939,4 +2032,231 @@ async fn bind_localhost_with_fallback(
         }
     }
     Ok(TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_ai_proxy_core::dpi::TlsClientHelloInspector;
+
+    struct CountingLoopbackLookup {
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl AsyncDomainLookup for CountingLoopbackLookup {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>>> + Send + 'a>> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]) })
+        }
+    }
+
+    fn build_minimal_tls_client_hello(host: &str) -> Vec<u8> {
+        let host_bytes = host.as_bytes();
+        // Server Name Indication extension (type 0x0000)
+        let mut sni_ext = Vec::new();
+        let entry_len = 1 + 2 + host_bytes.len();
+        sni_ext.extend_from_slice(&(entry_len as u16).to_be_bytes());
+        sni_ext.push(0x00); // host_name
+        sni_ext.extend_from_slice(&(host_bytes.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(host_bytes);
+
+        let mut extensions = Vec::new();
+        extensions.extend_from_slice(&0x0000u16.to_be_bytes());
+        extensions.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&sni_ext);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+        body.extend_from_slice(&[0x11; 32]); // random
+        body.push(0x00); // session id len
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher suites
+        body.extend_from_slice(&[0x01, 0x00]); // compression
+        body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        body.extend_from_slice(&extensions);
+
+        let mut handshake = Vec::new();
+        handshake.push(0x01); // ClientHello
+        let hs_len = body.len();
+        handshake.push(((hs_len >> 16) & 0xff) as u8);
+        handshake.push(((hs_len >> 8) & 0xff) as u8);
+        handshake.push((hs_len & 0xff) as u8);
+        handshake.extend_from_slice(&body);
+
+        let mut record = Vec::new();
+        record.push(0x16); // Handshake
+        record.extend_from_slice(&[0x03, 0x01]); // TLS 1.0 record layer
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        assert!(TlsClientHelloInspector::find_sni(&record).is_some());
+        record
+    }
+
+    fn count_tls_handshake_records(buf: &[u8]) -> usize {
+        let mut count = 0;
+        let mut pos = 0;
+        while pos + 5 <= buf.len() && buf[pos] == 0x16 {
+            let rlen = u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]) as usize;
+            if pos + 5 + rlen > buf.len() {
+                break;
+            }
+            count += 1;
+            pos += 5 + rlen;
+        }
+        count
+    }
+
+    async fn connect_via_bridge(bridge_port: u16, host: &str, dest_port: u16) -> TcpStream {
+        let mut conn = TcpStream::connect((Ipv4Addr::LOCALHOST, bridge_port))
+            .await
+            .unwrap();
+        let req =
+            format!("CONNECT {host}:{dest_port} HTTP/1.1\r\nHost: {host}:{dest_port}\r\n\r\n");
+        conn.write_all(req.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            conn.read_exact(&mut b).await.unwrap();
+            head.push(b[0]);
+        }
+        assert!(
+            String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"),
+            "unexpected CONNECT response: {}",
+            String::from_utf8_lossy(&head)
+        );
+        conn
+    }
+
+    #[tokio::test]
+    async fn per_group_dns_and_dpi_isolation_work_independently_on_one_bridge() {
+        // Echo/recorder server that captures the raw bytes received per connection and echoes 2 bytes ("OK").
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let dest_port = listener.local_addr().unwrap().port();
+        let captured: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = captured.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let cap = captured_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    while let Ok(Ok(n)) =
+                        tokio::time::timeout(Duration::from_millis(120), sock.read(&mut tmp)).await
+                    {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    cap.lock().unwrap().push(buf);
+                    let _ = sock.write_all(b"OK").await;
+                });
+            }
+        });
+
+        let global_dns_hits = Arc::new(AtomicUsize::new(0));
+        let openai_dns_hits = Arc::new(AtomicUsize::new(0));
+        let google_dns_hits = Arc::new(AtomicUsize::new(0));
+
+        let global_lookup: Arc<dyn AsyncDomainLookup> = Arc::new(CountingLoopbackLookup {
+            hits: global_dns_hits.clone(),
+        });
+        let openai_lookup: Arc<dyn AsyncDomainLookup> = Arc::new(CountingLoopbackLookup {
+            hits: openai_dns_hits.clone(),
+        });
+        let google_lookup: Arc<dyn AsyncDomainLookup> = Arc::new(CountingLoopbackLookup {
+            hits: google_dns_hits.clone(),
+        });
+
+        let routing = Arc::new(RwLock::new(RoutingConfig::default()));
+        // Global upstream = SmartDnsDirect (empty resolved_ips -> resolves via DNS), global DPI = TlsRecordMultiChunk(12).
+        let bridge = LocalProxyBridge::start(
+            0,
+            None,
+            UpstreamTarget::SmartDnsDirect {
+                resolved_ips: Vec::new(),
+            },
+            routing,
+            DpiStrategy::TlsRecordMultiChunk { chunk_size: 12 },
+            Some(global_lookup),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Assign distinct per-group DNS lookups for OpenAi and Google, leaving Anthropic on global fallback.
+        let mut dns_map = HashMap::new();
+        dns_map.insert(AiServiceGroup::OpenAi, openai_lookup);
+        dns_map.insert(AiServiceGroup::Google, google_lookup);
+        bridge.set_service_dns_lookups(dns_map);
+
+        // Assign OpenAi -> TlsRecordSplit (2 TLS records), while Google uses global TlsRecordMultiChunk(12) (>2 records).
+        let mut dpi_map = HashMap::new();
+        dpi_map.insert(AiServiceGroup::OpenAi, DpiStrategy::TlsRecordSplit);
+        bridge.set_service_dpis(dpi_map);
+
+        let port = bridge.bound_port();
+
+        // 1. OpenAi host hits ONLY openai_dns_hits and splits ClientHello into exactly 2 TLS records.
+        let mut c1 = connect_via_bridge(port, "api.openai.com", dest_port).await;
+        c1.write_all(&build_minimal_tls_client_hello("api.openai.com"))
+            .await
+            .unwrap();
+        let mut ack = [0u8; 2];
+        c1.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"OK");
+
+        // 2. Google host hits ONLY google_dns_hits and splits via global TlsRecordMultiChunk(12) (>2 TLS records).
+        let mut c2 = connect_via_bridge(port, "cloudcode-pa.googleapis.com", dest_port).await;
+        c2.write_all(&build_minimal_tls_client_hello(
+            "cloudcode-pa.googleapis.com",
+        ))
+        .await
+        .unwrap();
+        c2.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"OK");
+
+        // 3. Anthropic host (no DNS override) falls back to global_dns_hits.
+        let mut c3 = connect_via_bridge(port, "api.anthropic.com", dest_port).await;
+        c3.write_all(&build_minimal_tls_client_hello("api.anthropic.com"))
+            .await
+            .unwrap();
+        c3.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"OK");
+
+        assert_eq!(openai_dns_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(google_dns_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(global_dns_hits.load(Ordering::SeqCst), 1);
+
+        {
+            let recs = captured.lock().unwrap();
+            assert_eq!(recs.len(), 3);
+            assert_eq!(
+                count_tls_handshake_records(&recs[0]),
+                2,
+                "OpenAi override TlsRecordSplit must produce exactly 2 TLS records"
+            );
+            assert!(
+                count_tls_handshake_records(&recs[1]) > 2,
+                "Google fallback TlsRecordMultiChunk(12) must produce >2 TLS records, got {}",
+                count_tls_handshake_records(&recs[1])
+            );
+        }
+
+        // Verify clearing overrides restores global fallback cleanly.
+        bridge.clear_service_dns_lookups();
+        bridge.clear_service_dpis();
+        let mut c4 = connect_via_bridge(port, "api.openai.com", dest_port).await;
+        c4.write_all(&build_minimal_tls_client_hello("api.openai.com"))
+            .await
+            .unwrap();
+        c4.read_exact(&mut ack).await.unwrap();
+        assert_eq!(openai_dns_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(global_dns_hits.load(Ordering::SeqCst), 2);
+
+        bridge.shutdown();
+    }
 }
